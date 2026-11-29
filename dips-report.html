@@ -1,4 +1,4 @@
-<title>딮스 설계 리포트</title>
+<title>디스 설계 리포트</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700;900&family=JetBrains+Mono:wght@500&display=swap">
 <style>
@@ -67,7 +67,7 @@ ul.q{padding-left:18px;margin:0}ul.q li{margin-bottom:6px}
 <header>
   <div class="dots"><i style="background:var(--c)"></i><i style="background:var(--m)"></i><i style="background:var(--y)"></i></div>
   <div class="eyebrow">WizHome · 프로젝트 DIPS</div>
-  <h1>딮스(DIPS)<br>설계 리포트</h1>
+  <h1>디스(DIPS)<br>설계 리포트</h1>
   <p class="lead" style="margin-top:14px">회원은 가벼운 미리보기로 편집하고, 인쇄용 결과물은 로컬 서버가 2TB 원본으로 만들어 보내주는 구조의 검토 결과입니다.</p>
   <div class="tts" id="tts" hidden>
     <button type="button" id="tts-btn">▶ 음성으로 듣기</button>
@@ -90,18 +90,18 @@ ul.q{padding-left:18px;margin:0}ul.q li{margin-bottom:6px}
 <section>
   <h2>실제 사이트 확인 결과 (wizhome.co.kr)</h2>
   <div class="tw"><table>
-    <tr><th>항목</th><th>확인 내용</th><th>딮스에 주는 의미</th></tr>
+    <tr><th>항목</th><th>확인 내용</th><th>디스에 주는 의미</th></tr>
     <tr><td>기술</td><td>Next.js 기반 신규 사이트</td><td>로그인 토큰(JWT) 연동을 직접 설계하기 쉽습니다.</td></tr>
     <tr><td>카테고리 13개</td><td>현수막디자인, 배경현수막, 기독교현수막, 배너디자인, 간판패키지, 명함, 전단지, 리플렛, 북커버, 메뉴판, 인쇄디자인, 편집디자인, 소스</td><td>1단계는 형식이 단순한 명함, 전단지, 현수막부터 시작하길 권합니다.</td></tr>
     <tr><td>상품 규모</td><td>목록 약 2,069쪽, 상품번호 3000xxxx, 형식 라벨 PSD와 EPS 확인 (홈 문구에는 AI, PSD, CDR)</td><td>PSD는 레이어 교체가 쉬워 1단계에 적합합니다. EPS와 CDR은 사전 변환이 필요합니다.</td></tr>
-    <tr><td>회원가입</td><td>이메일 가입. 카카오, 네이버, 구글 로그인은 "준비 중"</td><td>딮스는 별도 로그인 없이 같은 로그인 정보를 받아 쓰면 됩니다.</td></tr>
-    <tr><td>포인트</td><td>11,000원부터 충전, 충전일로부터 1년 사용, 일반 라이선스 상품에 사용</td><td>딮스 작업 1건을 포인트 차감 항목으로 추가할 수 있습니다.</td></tr>
-    <tr><td>구독</td><td>스탠다드 110,000원/년(하루 100컷), 프리미엄 330,000원/년, 골드 550,000원/년(무제한). 수동 갱신</td><td>프리미엄과 골드는 이름에 "편집/인쇄"가 있어 딮스를 먼저 여는 대상으로 맞습니다.</td></tr>
+    <tr><td>회원가입</td><td>이메일 가입. 카카오, 네이버, 구글 로그인은 "준비 중"</td><td>디스는 별도 로그인 없이 같은 로그인 정보를 받아 쓰면 됩니다.</td></tr>
+    <tr><td>포인트</td><td>11,000원부터 충전, 충전일로부터 1년 사용, 일반 라이선스 상품에 사용</td><td>디스 작업 1건을 포인트 차감 항목으로 추가할 수 있습니다.</td></tr>
+    <tr><td>구독</td><td>스탠다드 110,000원/년(하루 100컷), 프리미엄 330,000원/년, 골드 550,000원/년(무제한). 수동 갱신</td><td>프리미엄과 골드는 이름에 "편집/인쇄"가 있어 디스를 먼저 여는 대상으로 맞습니다.</td></tr>
     <tr><td>라이선스</td><td>일반: 자사 인쇄물, SNS 게시. 프리미엄: 온라인 전시, 대량 인쇄, 방송, 앱. 폰트 미포함. 문구는 법무 검토 전 가안</td><td>결과 파일에 어떤 라이선스가 적용되는지 작업 기록에 남겨야 합니다.</td></tr>
-    <tr><td>상품 상세</td><td>"포인트로 구매하기"와 "보관함에 담기"만 있음. 편집 버튼은 없음</td><td>이 자리에 "딮스로 편집" 버튼을 넣는 것이 가장 자연스럽습니다.</td></tr>
+    <tr><td>상품 상세</td><td>"포인트로 구매하기"와 "보관함에 담기"만 있음. 편집 버튼은 없음</td><td>이 자리에 "디스로 편집" 버튼을 넣는 것이 가장 자연스럽습니다.</td></tr>
   </table></div>
   <div class="note" style="margin-top:12px">
-    <b>폰트 문제가 딮스의 핵심 과제입니다.</b> 상품에 폰트가 포함되지 않으므로, 회원이 글꼴을 바꾸거나 글자를 고치면 로컬 서버에 같은 폰트가 있어야 결과가 일치합니다. 사용 가능한 폰트 목록(무료 상업용 폰트 위주)을 정하고, 미리보기와 로컬 서버에 같이 설치하는 방식을 권합니다.
+    <b>폰트 문제가 디스의 핵심 과제입니다.</b> 상품에 폰트가 포함되지 않으므로, 회원이 글꼴을 바꾸거나 글자를 고치면 로컬 서버에 같은 폰트가 있어야 결과가 일치합니다. 사용 가능한 폰트 목록(무료 상업용 폰트 위주)을 정하고, 미리보기와 로컬 서버에 같이 설치하는 방식을 권합니다.
   </div>
 </section>
 
@@ -109,9 +109,9 @@ ul.q{padding-left:18px;margin:0}ul.q li{margin-bottom:6px}
   <h2>전체 구조</h2>
   <div class="zones">
     <div class="zone z1"><div class="tag">회원 쪽</div><h3>브라우저</h3>
-      <ul><li>위즈홈 로그인 상태 그대로 딮스 진입 (SSO)</li><li>새 창/새 탭으로도 사용 가능</li><li>미리보기 이미지로만 편집</li><li>결과 파일은 만료형 링크로 다운로드</li></ul></div>
+      <ul><li>위즈홈 로그인 상태 그대로 디스 진입 (SSO)</li><li>새 창/새 탭으로도 사용 가능</li><li>미리보기 이미지로만 편집</li><li>결과 파일은 만료형 링크로 다운로드</li></ul></div>
     <div class="zone z2"><div class="tag">호스팅 서버</div><h3>편집 · 작업 접수</h3>
-      <ul><li>딮스 편집기 화면 (예: dips 하위 주소)</li><li>회원 확인, 포인트/권한, 작업 접수</li><li>미리보기·편집 데이터(JSON)만 보관</li><li>작업 대기열(큐)과 결과 링크 발급</li></ul></div>
+      <ul><li>디스 편집기 화면 (예: dips 하위 주소)</li><li>회원 확인, 포인트/권한, 작업 접수</li><li>미리보기·편집 데이터(JSON)만 보관</li><li>작업 대기열(큐)과 결과 링크 발급</li></ul></div>
     <div class="zone z3"><div class="tag">로컬 서버</div><h3>인쇄 작업 · 원본 보관</h3>
       <ul><li>2TB 원본 (300DPI, ai·eps·cdr·psd)</li><li>대기열에서 작업을 가져와 렌더링</li><li>결과 파일을 호스팅 저장소로 올림</li><li>외부 접속 없음 (밖으로만 통신)</li></ul></div>
   </div>
@@ -120,7 +120,7 @@ ul.q{padding-left:18px;margin:0}ul.q li{margin-bottom:6px}
 <section>
   <h2>작업 흐름</h2>
   <ol class="steps">
-    <li class="s1"><span class="n">1</span><div><b>템플릿 선택 → 딮스 열기</b><span class="d">위즈홈 로그인 정보로 자동 로그인합니다. 회원 등급, 포인트, 다운로드 권한을 여기서 확인합니다.</span></div></li>
+    <li class="s1"><span class="n">1</span><div><b>템플릿 선택 → 디스 열기</b><span class="d">위즈홈 로그인 정보로 자동 로그인합니다. 회원 등급, 포인트, 다운로드 권한을 여기서 확인합니다.</span></div></li>
     <li class="s2"><span class="n">2</span><div><b>미리보기로 편집</b><span class="d">호스팅에 있는 가벼운 이미지(1,500~2,500px)를 불러와 글자, 색, 로고를 바꿉니다. 결과는 파일이 아니라 "무엇을 어떻게 바꿨는지" 적은 JSON입니다.</span></div></li>
     <li class="s2"><span class="n">3</span><div><b>"인쇄용 만들기" 클릭 → 작업 접수</b><span class="d">편집 JSON이 대기열에 들어갑니다. 회원에게는 순번과 예상 시간이 보입니다.</span></div></li>
     <li class="s3"><span class="n">4</span><div><b>로컬 서버가 원본에 적용해 렌더링</b><span class="d">로컬 서버가 대기열을 주기적으로 확인해 작업을 가져옵니다(밖으로만 통신). 원본에 편집 내용을 적용해 300DPI 결과를 만듭니다.</span></div></li>
@@ -156,7 +156,7 @@ ul.q{padding-left:18px;margin:0}ul.q li{margin-bottom:6px}
     <tr><th>영역</th><th>선택</th><th>이유</th></tr>
     <tr><td>편집기 화면</td><td>Fabric.js + Vite</td><td>미리캔버스형 편집(텍스트, 이미지, 색)을 가장 적은 코드로 구현</td></tr>
     <tr><td>호스팅 API</td><td>Node(또는 Python FastAPI) + DB 1개</td><td>작업 접수, 권한 확인, 대기열 테이블. 별도 큐 서버 없이 시작 가능</td></tr>
-    <tr><td>로그인 연동</td><td>위즈홈 로그인 → 서명된 토큰(JWT) → 딮스</td><td>회원이 다시 로그인하지 않음. 기존 회원 DB는 건드리지 않음</td></tr>
+    <tr><td>로그인 연동</td><td>위즈홈 로그인 → 서명된 토큰(JWT) → 디스</td><td>회원이 다시 로그인하지 않음. 기존 회원 DB는 건드리지 않음</td></tr>
     <tr><td>로컬 작업기</td><td>Python 작업 프로그램 + libvips, Ghostscript, Inkscape</td><td>대용량 이미지와 벡터 변환을 서버에서 자동 처리</td></tr>
     <tr><td>결과 전달</td><td>호스팅 또는 R2/S3 + 만료 링크</td><td>로컬 서버가 직접 서비스하지 않으므로 안전하고 빠름</td></tr>
   </table></div>
@@ -187,7 +187,7 @@ ul.q{padding-left:18px;margin:0}ul.q li{margin-bottom:6px}
 <section>
   <h2>확정이 필요한 질문</h2>
   <ul class="q">
-    <li>딮스 이용은 어떤 등급부터 가능한가요? (프리미엄/골드 전용, 포인트 차감, 일반 라이선스 포함 여부)</li>
+    <li>디스 이용은 어떤 등급부터 가능한가요? (프리미엄/골드 전용, 포인트 차감, 일반 라이선스 포함 여부)</li>
     <li>편집에 쓸 폰트 목록은 어떻게 할까요? (상품에 폰트가 포함되지 않습니다.)</li>
     <li>상품 목록의 "원본 파일" 위치와 형식별 개수를 알려주세요. (PSD, EPS, AI, CDR 비율)</li>
     <li>1단계는 어떤 카테고리부터 시작할까요? (형식이 단순한 쪽을 권장합니다.)</li>
