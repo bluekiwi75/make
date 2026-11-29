@@ -431,6 +431,28 @@
     r.readAsText(f);
   });
 
+  /* ---------- 샘플 가져오기 ---------- */
+  function loadSample(s) {
+    return fabric.FabricImage.fromURL(s.src).then(function (fi) {
+      canvas.discardActiveObject();
+      canvas.clear();
+      canvas.set('backgroundColor', '#ffffff');
+      applySize(s.w, s.h, true);
+      fi.set({ left: 0, top: 0 });
+      canvas.add(fi);
+      canvas.requestRenderAll();
+      $('bg').value = '#ffffff';
+      syncPresetSelect(); syncPanel(); refreshLayers();
+      snapNow();
+      toast('샘플을 가져왔습니다 (' + s.w + '×' + s.h + ') · 취소로 되돌릴 수 있습니다');
+    });
+  }
+  $('load-sample').addEventListener('click', function () {
+    var list = window.DS_SAMPLES || [];
+    if (!list.length) { toast('등록된 샘플이 없습니다'); return; }
+    loadSample(list[0]).catch(function () { toast('샘플을 불러오지 못했습니다'); });
+  });
+
   /* ---------- 단축키 ---------- */
   document.addEventListener('keydown', function (e) {
     var tag = (e.target && e.target.tagName) || '';
