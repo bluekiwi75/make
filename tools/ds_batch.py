@@ -106,17 +106,41 @@ def work_pdf(pdf_path, out, oid, S):
 
 
 def _psd_text_extra(l):
-    """글자 레이어의 글꼴/크기/색을 가능한 만큼 읽는다 (실패해도 무시)"""
-    size = color = font = None
+    """글자 레이어의 글꼴/크기/색/회전/자간을 가능한 만큼 읽는다 (실패해도 무시).
+    크기는 글자 설정값에 변형(transform) 배율을 곱한 실제 크기이다."""
+    import math
+    r = {'size': None, 'fill': None, 'font': None, 'angle': 0.0, 'spacing': 0, 'caps': False,
+         'stroke': None, 'sw': 0, 'glow': None, 'glow_size': 0}
     try:
         ss = l.engine_dict['StyleRun']['RunArray'][0]['StyleSheet']['StyleSheetData']
-        size = float(ss['FontSize'])
+        fs = float(ss['FontSize'])
+        try:
+            t = l.transform                      # (xx, xy, yx, yy, tx, ty)
+            k = math.hypot(t[0], t[1]) or 1.0
+            r['angle'] = round(math.degrees(math.atan2(t[1], t[0])), 2)
+        except Exception:
+            k = 1.0
+        r['size'] = fs * k
+        try: r['spacing'] = int(ss.get('Tracking', 0) or 0)
+        except Exception: pass
+        r['caps'] = int(ss.get('FontCaps', 0) or 0) >= 1
         v = ss['FillColor']['Values']          # [A, R, G, B] (0~1)
-        color = '#%02x%02x%02x' % tuple(int(round(255 * float(c))) for c in v[1:4])
-        font = str(l.resource_dict['FontSet'][int(ss['Font'])]['Name']).strip("'\" ")
+        r['fill'] = '#%02x%02x%02x' % tuple(int(round(255 * float(c))) for c in v[1:4])
+        r['font'] = str(l.resource_dict['FontSet'][int(ss['Font'])]['Name']).strip("'\" ")
     except Exception:
         pass
-    return size, color, font
+    try:   # 레이어 효과: 바깥쪽 선(Stroke), 바깥 광선(OuterGlow)
+        def col(c):
+            return '#%02x%02x%02x' % tuple(int(round(float(c[k]))) for k in (b'Rd  ', b'Grn ', b'Bl  '))
+        for e in l.effects:
+            nm = type(e).__name__
+            if nm == 'Stroke' and e.enabled:
+                r['stroke'] = col(e.color); r['sw'] = float(e.size)
+            elif nm == 'OuterGlow' and e.enabled:
+                r['glow'] = col(e.color); r['glow_size'] = float(e.size)
+    except Exception:
+        pass
+    return r
 
 
 def work_psd(path, out, oid, S, max_px=2000):
@@ -133,10 +157,13 @@ def work_psd(path, out, oid, S, max_px=2000):
         w, h = round(l.width * s, 1), round(l.height * s, 1)
         if l.kind == 'type':
             n_text += 1
-            size, color, font = _psd_text_extra(l)
-            if font: fonts.add(font)
-            layers.append({'kind': 'text', 'name': l.name, 'text': (l.text or '').replace('\r', '\n'), 'x': x, 'y': y, 'w': w,
-                           'size': round((size * s) if size else max(h * 0.8, 8), 1), 'fill': color or '#000000',
+            ex = _psd_text_extra(l)
+            if ex['font']: fonts.add(ex['font'])
+            layers.append({'kind': 'text', 'name': l.name, 'text': ((l.text or '').upper() if ex['caps'] else (l.text or '')).replace('\r', '\n'), 'x': x, 'y': y, 'w': w, 'h': h,
+                           'stroke': ex['stroke'], 'sw': round(ex['sw'] * s, 2), 'glow': ex['glow'], 'glow_size': round(ex['glow_size'] * s, 2),
+                           'cx': round((l.left + l.width / 2.0) * s, 1), 'cy': round((l.top + l.height / 2.0) * s, 1),
+                           'angle': ex['angle'], 'spacing': ex['spacing'], 'font': ex['font'],
+                           'size': round((ex['size'] * s) if ex['size'] else max(h * 0.8, 8), 1), 'fill': ex['fill'] or '#000000',
                            'op': round(l.opacity / 255.0, 2) if l.opacity is not None else 1})
         else:
             if l.width <= 0 or l.height <= 0: continue

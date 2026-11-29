@@ -492,6 +492,17 @@
   });
 
   /* ---------- 샘플 가져오기 (배경 / 좌우 객체 / 텍스트를 레이어로 분리) ---------- */
+  /* PSD 글꼴 이름 -> 편집기 글꼴/굵기 (없는 글꼴은 노토 산스로 대체) */
+  function mapFont(name) {
+    var n = String(name || '');
+    var weight = /Black|Heavy/i.test(n) ? '900' : /Bold/i.test(n) ? '700' : /Light|Thin/i.test(n) ? '300' : /Medium/i.test(n) ? '500' : '400';
+    var family = DEFAULT_FONT;
+    if (/Myeongjo|Batang|Serif|Mincho/i.test(n)) family = /Batang/i.test(n) ? 'Gowun Batang' : 'Nanum Myeongjo';
+    else if (/Jua/i.test(n)) family = 'Jua';
+    else if (/Hyeon/i.test(n)) family = 'Do Hyeon';
+    else if (/BlackHan/i.test(n)) family = 'Black Han Sans';
+    return { family: family, weight: weight };
+  }
   function buildLayer(l) {
     if (l.kind === 'rect') {
       return new fabric.Rect({ left: l.x, top: l.y, width: l.w, height: l.h, fill: l.fill || 'transparent',
@@ -505,18 +516,49 @@
       return new fabric.Group(items, { dsName: l.name });
     }
     if (l.kind === 'text') {
-      return new fabric.Textbox(l.text, { left: l.x, top: l.y, width: Math.round(l.w * 1.3), fontSize: l.size,
-        fontFamily: DEFAULT_FONT, fontWeight: '700', fill: l.fill, lineHeight: 1, textAlign: 'left', dsName: l.name });
+      var f = l.font ? mapFont(l.font) : { family: DEFAULT_FONT, weight: '700' };
+      var o = { width: Math.round(l.w * 1.3) + 10, fontSize: l.size, fontFamily: f.family, fontWeight: f.weight, fill: l.fill,
+        lineHeight: 1, dsName: l.name, opacity: l.op == null ? 1 : l.op, charSpacing: l.spacing || 0 };
+      if (l.cx != null) {   /* PSD: 중심 기준으로 놓고 회전 적용 */
+        o.originX = 'center'; o.originY = 'center'; o.left = l.cx; o.top = l.cy; o.textAlign = 'center'; o.angle = l.angle || 0;
+        o.width = Math.round(l.w * 1.15) + 12;
+      } else { o.left = l.x; o.top = l.y; o.textAlign = 'left'; }
+      if (l.stroke && l.sw) { o.stroke = l.stroke; o.strokeWidth = l.sw * 2; o.paintFirst = 'stroke'; o.strokeLineJoin = 'round'; }
+      var t = new fabric.Textbox(l.text, o);
+      if (l.glow && l.glow_size) t.set('shadow', new fabric.Shadow({ color: l.glow, blur: l.glow_size * 1.5, offsetX: 0, offsetY: 0 }));
+      if (l.cx != null && l.size) {   /* 글꼴이 달라 폭이 어긋나면 원본 글자 폭에 맞춰 크기를 보정 */
+        var rad = (l.angle || 0) * Math.PI / 180;
+        var target = Math.max(10, (l.w - Math.abs(Math.sin(rad)) * l.size) / Math.max(0.5, Math.cos(rad)));
+        t.initDimensions();
+        var cur = t.calcTextWidth();
+        if (cur > 0) { var k = Math.min(1.25, Math.max(0.6, target / cur)); if (Math.abs(k - 1) > 0.03) { t.set('fontSize', l.size * k); t.initDimensions(); } }
+      }
+      return t;
     }
     return null;
   }
+  /* 이미지 레이어는 비동기로 불러온다 */
+  function buildLayerAsync(l) {
+    if (l.kind === 'image') {
+      return fabric.FabricImage.fromURL(l.src).then(function (fi) {
+        fi.set({ left: l.x, top: l.y, dsName: l.name, opacity: l.op == null ? 1 : l.op });
+        if (l.w && fi.width) fi.scaleToWidth(l.w);
+        return fi;
+      });
+    }
+    return Promise.resolve(buildLayer(l));
+  }
   function loadSample(s) {
-    return loadFont(DEFAULT_FONT).then(function () {
+    var fams = {}; s.layers.forEach(function (l) { if (l.kind === 'text') fams[(l.font ? mapFont(l.font).family : DEFAULT_FONT)] = 1; });
+    return Promise.all(Object.keys(fams).concat([DEFAULT_FONT]).map(loadFont)).then(function () {
       canvas.discardActiveObject();
       canvas.clear();
       canvas.set('backgroundColor', '#ffffff');
       applySize(s.w, s.h, true);
-      s.layers.forEach(function (l) { var o = buildLayer(l); if (o) canvas.add(o); });
+      return Promise.all(s.layers.map(buildLayerAsync)).then(function (objs) {
+        objs.forEach(function (o) { if (o) canvas.add(o); });
+      });
+    }).then(function () {
       canvas.requestRenderAll();
       $('bg').value = '#ffffff';
       syncPresetSelect(); syncPanel(); refreshLayers(); refreshTextLayout();
@@ -524,11 +566,16 @@
       toast('샘플을 레이어로 가져왔습니다 (' + s.layers.length + '개) · 취소로 되돌릴 수 있습니다');
     });
   }
-  $('load-sample').addEventListener('click', function () {
-    var list = window.DS_SAMPLES || [];
-    if (!list.length) { toast('등록된 샘플이 없습니다'); return; }
-    loadSample(list[0]).catch(function (e) { console.error(e); toast('샘플을 불러오지 못했습니다'); });
-  });
+  (function () {
+    var sel = $('load-sample'), list = window.DS_SAMPLES || [];
+    list.forEach(function (s, i) { var o = document.createElement('option'); o.value = i; o.textContent = s.name; sel.appendChild(o); });
+    sel.addEventListener('change', function () {
+      var s = list[parseInt(sel.value, 10)];
+      sel.value = '';
+      if (!s) return;
+      loadSample(s).catch(function (e) { console.error(e); toast('샘플을 불러오지 못했습니다'); });
+    });
+  })();
   $('ungroup').addEventListener('click', function () {
     var g = canvas.getActiveObject();
     if (!g || g.type !== 'group') return;
