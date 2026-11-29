@@ -1,0 +1,170 @@
+<title>딮스 설계 리포트</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700;900&family=JetBrains+Mono:wght@500&display=swap">
+<style>
+/* 레이아웃: 인쇄 교정지 느낌. 좌측 정렬 단일 컬럼 + CMY 3색 존 마커로 서버 구분 */
+:root{
+  --bg:#f6f6f3; --fg:#17181c; --mute:#5d6068; --line:#d9d9d2; --card:#ffffff;
+  --c:#0aa5c8; --m:#d6247e; --y:#e8b400; --ok:#1f8a4c; --warn:#b45309;
+  --font:'Noto Sans KR',system-ui,-apple-system,'Apple SD Gothic Neo','Malgun Gothic',sans-serif;
+  --mono:'JetBrains Mono',ui-monospace,Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#111215; --fg:#ececea; --mute:#a0a3ab; --line:#2c2e35; --card:#191b20;
+  --c:#37c3e6; --m:#f0579f; --y:#f2c94c; --ok:#4cc27f; --warn:#f0a050; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#111215; --fg:#ececea; --mute:#a0a3ab; --line:#2c2e35; --card:#191b20;
+  --c:#37c3e6; --m:#f0579f; --y:#f2c94c; --ok:#4cc27f; --warn:#f0a050; color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font-family:var(--font);line-height:1.7;font-size:15px;
+  padding-block:40px 80px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:880px;margin:0 auto;display:flex;flex-direction:column;gap:48px}
+h1{font-size:clamp(34px,7vw,56px);line-height:1.1;font-weight:900;margin:0;letter-spacing:-.02em;text-wrap:balance}
+h2{font-size:22px;margin:0 0 14px;font-weight:700;text-wrap:balance}
+h3{font-size:16px;margin:0 0 6px}
+p{margin:0 0 10px}
+.eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
+.dots{display:flex;gap:6px;margin-bottom:14px}
+.dots i{width:12px;height:12px;border-radius:50%}
+.lead{font-size:17px;color:var(--mute);max-width:62ch}
+.note{border:1px solid var(--line);border-left:4px solid var(--warn);background:var(--card);padding:12px 16px;font-size:14px}
+.zones{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.zone{background:var(--card);border:1px solid var(--line);padding:16px;border-top:5px solid var(--zc)}
+.zone ul{margin:8px 0 0;padding-left:18px;font-size:14px}
+.zone .tag{font-family:var(--mono);font-size:11px;color:var(--mute)}
+.z1{--zc:var(--m)}.z2{--zc:var(--c)}.z3{--zc:var(--y)}
+.steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.steps li{display:grid;grid-template-columns:34px minmax(0,1fr);gap:14px;padding:14px 0;border-top:1px solid var(--line)}
+.steps li:last-child{border-bottom:1px solid var(--line)}
+.n{font-family:var(--mono);font-weight:500;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-size:13px;color:#fff;background:var(--zc)}
+.s1{--zc:var(--m)}.s2{--zc:var(--c)}.s3{--zc:var(--y)}.s3 .n{color:#222}
+.steps b{display:block}
+.steps span.d{color:var(--mute);font-size:14px}
+.tw{overflow-x:auto;border:1px solid var(--line);background:var(--card)}
+table{border-collapse:collapse;width:100%;min-width:560px;font-size:14px}
+th,td{text-align:left;padding:10px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;font-family:var(--mono);color:var(--mute);font-weight:500}
+tr:last-child td{border-bottom:0}
+.pill{display:inline-block;font-size:12px;padding:1px 9px;border-radius:99px;border:1px solid currentColor;white-space:nowrap}
+.hi{color:var(--ok)}.mid{color:var(--warn)}.lo{color:var(--m)}
+.cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.box{background:var(--card);border:1px solid var(--line);padding:16px}
+code{font-family:var(--mono);font-size:13px;background:var(--card);border:1px solid var(--line);padding:0 5px}
+.phase{display:grid;grid-template-columns:90px minmax(0,1fr);gap:14px;padding:14px 0;border-top:1px solid var(--line)}
+.phase .t{font-family:var(--mono);font-size:13px;color:var(--mute)}
+ul.q{padding-left:18px;margin:0}ul.q li{margin-bottom:6px}
+@media(max-width:680px){.zones,.cols{grid-template-columns:1fr}.phase{grid-template-columns:1fr;gap:2px}}
+@media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+</style>
+
+<div class="wrap">
+
+<header>
+  <div class="dots"><i style="background:var(--c)"></i><i style="background:var(--m)"></i><i style="background:var(--y)"></i></div>
+  <div class="eyebrow">WizHome · 프로젝트 DIPS</div>
+  <h1>딮스(DIPS)<br>설계 리포트</h1>
+  <p class="lead" style="margin-top:14px">회원은 가벼운 미리보기로 편집하고, 인쇄용 결과물은 로컬 서버가 2TB 원본으로 만들어 보내주는 구조의 검토 결과입니다.</p>
+</header>
+
+<div class="note">
+  <b>확인 범위:</b> designfile.co.kr, wizhome.co.kr 두 주소 모두 이 작업 환경에서 접속되지 않아(DNS 해석 실패) 사이트 화면과 흐름은 직접 보지 못했습니다. 아래는 말씀해 주신 구조(호스팅 편집 → 로컬 인쇄 작업 → 파일 전달)를 기준으로 한 설계입니다. 메뉴, 로그인, 결제 방식은 정비가 끝나면 맞춰 조정하겠습니다.
+</div>
+
+<section>
+  <h2>결론</h2>
+  <p><b>구조는 실현 가능하고, 방향이 맞습니다.</b> 핵심은 하나입니다. <b>회원의 브라우저에는 원본을 절대 올리지 않고, 가벼운 미리보기로 "편집 명령"만 만든 뒤 로컬 서버가 그 명령을 원본에 적용하는 것</b>입니다. 15,000px 파일은 브라우저에서 편집하기 어렵고, 호스팅 서버로 옮기기에도 부담이 크기 때문입니다.</p>
+  <p>다만 미리캔버스처럼 <b>모든 요소를 자유롭게 편집하는 방식</b>과 <b>2TB의 ai·cdr 원본을 그대로 살리는 방식</b>은 서로 충돌합니다. 그래서 편집을 2단계로 나누기를 권합니다. 1단계는 템플릿마다 수정 가능한 항목만 여는 "항목 편집"(빠르고 안정적), 2단계는 자유 편집기입니다.</p>
+</section>
+
+<section>
+  <h2>전체 구조</h2>
+  <div class="zones">
+    <div class="zone z1"><div class="tag">회원 쪽</div><h3>브라우저</h3>
+      <ul><li>위즈홈 로그인 상태 그대로 딮스 진입 (SSO)</li><li>새 창/새 탭으로도 사용 가능</li><li>미리보기 이미지로만 편집</li><li>결과 파일은 만료형 링크로 다운로드</li></ul></div>
+    <div class="zone z2"><div class="tag">호스팅 서버</div><h3>편집 · 작업 접수</h3>
+      <ul><li>딮스 편집기 화면 (예: dips 하위 주소)</li><li>회원 확인, 포인트/권한, 작업 접수</li><li>미리보기·편집 데이터(JSON)만 보관</li><li>작업 대기열(큐)과 결과 링크 발급</li></ul></div>
+    <div class="zone z3"><div class="tag">로컬 서버</div><h3>인쇄 작업 · 원본 보관</h3>
+      <ul><li>2TB 원본 (300DPI, ai·eps·cdr·psd)</li><li>대기열에서 작업을 가져와 렌더링</li><li>결과 파일을 호스팅 저장소로 올림</li><li>외부 접속 없음 (밖으로만 통신)</li></ul></div>
+  </div>
+</section>
+
+<section>
+  <h2>작업 흐름</h2>
+  <ol class="steps">
+    <li class="s1"><span class="n">1</span><div><b>템플릿 선택 → 딮스 열기</b><span class="d">위즈홈 로그인 정보로 자동 로그인합니다. 회원 등급, 포인트, 다운로드 권한을 여기서 확인합니다.</span></div></li>
+    <li class="s2"><span class="n">2</span><div><b>미리보기로 편집</b><span class="d">호스팅에 있는 가벼운 이미지(1,500~2,500px)를 불러와 글자, 색, 로고를 바꿉니다. 결과는 파일이 아니라 "무엇을 어떻게 바꿨는지" 적은 JSON입니다.</span></div></li>
+    <li class="s2"><span class="n">3</span><div><b>"인쇄용 만들기" 클릭 → 작업 접수</b><span class="d">편집 JSON이 대기열에 들어갑니다. 회원에게는 순번과 예상 시간이 보입니다.</span></div></li>
+    <li class="s3"><span class="n">4</span><div><b>로컬 서버가 원본에 적용해 렌더링</b><span class="d">로컬 서버가 대기열을 주기적으로 확인해 작업을 가져옵니다(밖으로만 통신). 원본에 편집 내용을 적용해 300DPI 결과를 만듭니다.</span></div></li>
+    <li class="s2"><span class="n">5</span><div><b>결과 전달</b><span class="d">완성 파일을 호스팅(또는 클라우드 저장소)에 올리고, 회원에게 알림과 기간 제한 다운로드 링크를 보냅니다. 기간이 지나면 자동 삭제합니다.</span></div></li>
+  </ol>
+</section>
+
+<section>
+  <h2>원본 파일 형식별 난이도</h2>
+  <div class="tw"><table>
+    <tr><th>형식</th><th>자동 편집</th><th>권장 처리</th></tr>
+    <tr><td>고해상도 이미지 (JPG/PNG/TIF, 5,000~15,000px)</td><td><span class="pill hi">쉬움</span></td><td>libvips로 스트리밍 처리. 15,000px 이미지는 압축 해제 시 약 0.7GB라 일반 라이브러리는 메모리가 부족해집니다.</td></tr>
+    <tr><td>PSD</td><td><span class="pill hi">쉬움~보통</span></td><td>레이어(글자, 이미지 자리)를 읽어 교체. psd-tools 또는 Photoshop 스크립트.</td></tr>
+    <tr><td>AI / EPS</td><td><span class="pill mid">보통</span></td><td>PDF 호환 AI는 Ghostscript·Inkscape로 처리. 글자는 아웃라인 여부를 확인해야 합니다.</td></tr>
+    <tr><td>CDR</td><td><span class="pill lo">어려움</span></td><td>자동 편집 도구가 가장 약합니다. <b>사전에 SVG/PDF로 한 번 변환</b>해 두고, 원본은 별도 보관하길 권장합니다. 버전별 호환도 확인이 필요합니다.</td></tr>
+  </table></div>
+  <p style="margin-top:12px;color:var(--mute);font-size:14px">참고: 말씀하신 "deps"는 EPS로 이해했습니다. 아니라면 알려주세요.</p>
+</section>
+
+<section>
+  <h2>가볍고 빠르게 가는 핵심 전략</h2>
+  <div class="cols">
+    <div class="box"><h3>① 원본은 한 번만 "사전 변환"</h3><p>템플릿마다 미리보기 이미지, 수정 가능 항목 목록(글자, 색, 이미지 자리), 원본 경로를 한 번만 만들어 둡니다. 2TB 전체를 한꺼번에 하지 말고 <b>인기 상위 템플릿부터</b> 시작합니다.</p></div>
+    <div class="box"><h3>② 브라우저는 미리보기만</h3><p>자유 편집기(Fabric.js)도 미리보기 크기에서만 동작합니다. 최종 결과는 편집 JSON을 로컬 서버가 원본에 다시 적용해 만들기 때문에 <b>화질 손실이 없습니다</b>.</p></div>
+    <div class="box"><h3>③ 로컬 서버는 "당겨오기" 방식</h3><p>공유기 포트를 열지 않습니다. 로컬 서버가 호스팅 대기열을 주기적으로 확인해 작업을 가져가고 결과를 올립니다. 보안이 가장 단순하고 고정 IP도 필요 없습니다.</p></div>
+    <div class="box"><h3>④ 글꼴과 색상은 서버 쪽 약속</h3><p>미리보기의 글꼴이 로컬 서버에 없으면 결과가 달라집니다. 사용 글꼴을 목록화해 양쪽에 같이 설치하고, 인쇄용은 CMYK/ICC 프로파일 정책을 정해 둡니다.</p></div>
+  </div>
+</section>
+
+<section>
+  <h2>권장 구성</h2>
+  <div class="tw"><table>
+    <tr><th>영역</th><th>선택</th><th>이유</th></tr>
+    <tr><td>편집기 화면</td><td>Fabric.js + Vite</td><td>미리캔버스형 편집(텍스트, 이미지, 색)을 가장 적은 코드로 구현</td></tr>
+    <tr><td>호스팅 API</td><td>Node(또는 Python FastAPI) + DB 1개</td><td>작업 접수, 권한 확인, 대기열 테이블. 별도 큐 서버 없이 시작 가능</td></tr>
+    <tr><td>로그인 연동</td><td>위즈홈 로그인 → 서명된 토큰(JWT) → 딮스</td><td>회원이 다시 로그인하지 않음. 기존 회원 DB는 건드리지 않음</td></tr>
+    <tr><td>로컬 작업기</td><td>Python 작업 프로그램 + libvips, Ghostscript, Inkscape</td><td>대용량 이미지와 벡터 변환을 서버에서 자동 처리</td></tr>
+    <tr><td>결과 전달</td><td>호스팅 또는 R2/S3 + 만료 링크</td><td>로컬 서버가 직접 서비스하지 않으므로 안전하고 빠름</td></tr>
+  </table></div>
+</section>
+
+<section>
+  <h2>위험 요소와 대응</h2>
+  <div class="tw"><table>
+    <tr><th>위험</th><th>대응</th></tr>
+    <tr><td>로컬 서버 정전, 다운, 인터넷 끊김</td><td>작업은 대기열에 남으므로 복구 후 이어서 처리. UPS와 상태 감시 알림을 권장합니다.</td></tr>
+    <tr><td>동시 작업 폭주 (15,000px는 작업당 메모리 수 GB)</td><td>동시 처리 1~2건으로 제한하고, 회원별 대기 한도를 둡니다. 램 32GB 이상, 작업용 NVMe SSD 권장.</td></tr>
+    <tr><td>원본 유출, 무단 재배포</td><td>원본은 로컬에만 두고 미리보기에 워터마크를 넣습니다. 결과 링크는 만료형이며 다운로드 기록을 남깁니다.</td></tr>
+    <tr><td>2TB 원본 손상 / 분실</td><td>백업(3-2-1: 사본 3개, 매체 2종, 1개는 외부)을 필수로 권장합니다.</td></tr>
+    <tr><td>라이선스 범위</td><td>보유 라이선스가 "수정 후 인쇄용 파일 전달"까지 허용하는지 소스별로 한 번 점검하시길 권합니다. 회원 약관에는 사용 범위를 명시합니다.</td></tr>
+  </table></div>
+</section>
+
+<section>
+  <h2>단계별 진행안</h2>
+  <div>
+    <div class="phase"><div class="t">0단계</div><div><b>변환 파이프라인 검증.</b> 형식별 대표 템플릿 각 3개(JPG, PSD, AI, CDR)로 "원본 → 미리보기 + 수정 항목 + 렌더링"이 되는지 확인합니다. 여기서 CDR 가능 여부가 판가름 납니다.</div></div>
+    <div class="phase"><div class="t">1단계 MVP</div><div><b>항목 편집 + 로컬 렌더링 + 전달.</b> 템플릿 20~50개, 글자/색/로고 교체, 작업 접수, 결과 링크까지. 위즈홈 로그인 연동 포함.</div></div>
+    <div class="phase"><div class="t">2단계</div><div><b>자유 편집기, 포인트/구독 연동, 관리자 화면</b> (템플릿 등록, 작업 현황, 재처리).</div></div>
+    <div class="phase"><div class="t">3단계</div><div><b>카테고리 전체 확장,</b> 자동 변환 배치, 알림(이메일/카카오), 이용 통계.</div></div>
+  </div>
+</section>
+
+<section>
+  <h2>확정이 필요한 질문</h2>
+  <ul class="q">
+    <li>위즈홈 회원 시스템은 무엇으로 만들어졌나요? (그누보드, 자체 개발 등. 로그인 연동 방식이 달라집니다.)</li>
+    <li>딮스 이용은 무료인가요, 포인트/구독 차감인가요?</li>
+    <li>1단계는 어떤 카테고리부터 시작할까요? (형식이 단순한 쪽을 권장합니다.)</li>
+    <li>로컬 서버 사양(CPU, 램, 저장장치)과 인터넷 회선 상태를 알려주세요.</li>
+    <li>인쇄용 결과는 RGB로 충분한가요, CMYK/PDF까지 필요한가요?</li>
+    <li>"deps"는 EPS가 맞나요?</li>
+  </ul>
+</section>
+
+</div>
