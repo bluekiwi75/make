@@ -77,3 +77,6 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
   .side{width:auto;border-left:0;border-top:1px solid var(--line)}
 }
 @media (prefers-reduced-motion:reduce){#toast{transition:none}}
+.panel textarea{width:100%;border:1px solid var(--line);border-radius:6px;padding:7px 9px;background:#fff;color:var(--ink);resize:vertical;font:inherit;line-height:1.5}
+.panel textarea:focus-visible{outline:2px solid var(--brand);outline-offset:1px}
+.small{font-size:11px;margin:-4px 0 10px}

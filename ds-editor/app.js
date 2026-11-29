@@ -24,6 +24,8 @@
     selectionColor: 'rgba(47,91,255,.12)',
     selectionBorderColor: '#2f5bff'
   });
+  /* 캐시 비트맵을 쓰면 줌(축소) 상태에서 글자가 흐려지므로 끈다 */
+  fabric.InteractiveFabricObject.ownDefaults.objectCaching = false;
   fabric.InteractiveFabricObject.ownDefaults.cornerStyle = 'circle';
   fabric.InteractiveFabricObject.ownDefaults.cornerColor = '#2f5bff';
   fabric.InteractiveFabricObject.ownDefaults.cornerSize = 11;
@@ -182,6 +184,24 @@
     });
     loadFont(DEFAULT_FONT).then(function () { place(t); t.initDimensions(); canvas.requestRenderAll(); });
   }
+  function addBlankText() {
+    var size = Math.round(Math.min(W, H) * 0.07);
+    var t = new fabric.Textbox('', {
+      width: Math.round(W * 0.5), fontSize: size, fontFamily: DEFAULT_FONT, fontWeight: '700',
+      fill: '#17181c', textAlign: 'left', lineHeight: 1.25, dsName: '새 텍스트'
+    });
+    loadFont(DEFAULT_FONT).then(function () {
+      place(t);
+      t.enterEditing();
+      canvas.requestRenderAll();
+      toast('바로 입력하세요. 다 쓰면 바깥을 눌러 마칩니다');
+    });
+  }
+  /* 비어 있는 텍스트 박스는 편집을 마칠 때 지운다 */
+  canvas.on('text:editing:exited', function (e) {
+    var t = e && e.target;
+    if (isText(t) && !String(t.text || '').trim()) { canvas.remove(t); canvas.requestRenderAll(); refreshLayers(); }
+  });
   function addShape(kind) {
     var b = base(), o;
     if (kind === 'rect') o = new fabric.Rect({ width: b * 1.4, height: b, fill: '#2f5bff', rx: 0, ry: 0 });
@@ -193,42 +213,69 @@
   document.querySelectorAll('[data-add]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       var k = btn.getAttribute('data-add');
-      if (k === 'text') addText(); else addShape(k);
+      if (k === 'text') addText(); else if (k === 'blank') addBlankText(); else addShape(k);
     });
   });
 
-  /* 이미지: 긴 변 2000px로 줄여 가볍게 넣는다 (원본은 로컬 서버가 처리) */
+  /* 그림: 긴 변 2000px로 줄여 가볍게 넣는다 (원본은 로컬 서버가 처리) */
+  function isImg(f) { return f && /^image\//.test(f.type); }
+  function readImage(file) {
+    return new Promise(function (res, rej) {
+      var url = URL.createObjectURL(file), img = new Image();
+      img.onload = function () {
+        var max = 2000, s = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+        var c = document.createElement('canvas');
+        c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        res(c.toDataURL(file.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.92));
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); rej(new Error('read')); };
+      img.src = url;
+    });
+  }
   function addImageFile(file) {
-    if (!file || !/^image\//.test(file.type)) { toast('이미지 파일만 추가할 수 있습니다'); return; }
-    var url = URL.createObjectURL(file);
-    var img = new Image();
-    img.onload = function () {
-      var max = 2000, s = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
-      var c = document.createElement('canvas');
-      c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
-      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-      URL.revokeObjectURL(url);
-      var data = c.toDataURL(file.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.9);
-      fabric.FabricImage.fromURL(data).then(function (fi) {
-        var fit = Math.min(W * 0.7 / fi.width, H * 0.7 / fi.height, 1);
-        fi.scale(fit);
-        place(fi);
-      });
-    };
-    img.onerror = function () { URL.revokeObjectURL(url); toast('이미지를 읽지 못했습니다'); };
-    img.src = url;
+    if (!isImg(file)) { toast('그림 파일(JPG, PNG, GIF, WEBP)만 첨부할 수 있습니다'); return Promise.resolve(); }
+    return readImage(file).then(function (data) { return fabric.FabricImage.fromURL(data); }).then(function (fi) {
+      fi.set('dsName', file.name.slice(0, 30));
+      fi.scale(Math.min(W * 0.7 / fi.width, H * 0.7 / fi.height, 1));
+      place(fi);
+    }).catch(function () { toast('그림을 읽지 못했습니다'); });
+  }
+  function addImageFiles(files) {
+    var list = Array.prototype.slice.call(files || []).filter(isImg);
+    if (!list.length) { toast('그림 파일(JPG, PNG, GIF, WEBP)만 첨부할 수 있습니다'); return; }
+    list.reduce(function (p, f) { return p.then(function () { return addImageFile(f); }); }, Promise.resolve())
+      .then(function () { toast('그림 ' + list.length + '장을 첨부했습니다'); });
+  }
+  function replaceImage(file) {
+    var old = canvas.getActiveObject();
+    if (!old || old.type !== 'image' || !isImg(file)) return;
+    readImage(file).then(function (data) { return fabric.FabricImage.fromURL(data); }).then(function (fi) {
+      var idx = canvas.getObjects().indexOf(old);
+      fi.set({ left: old.left, top: old.top, angle: old.angle, opacity: old.opacity, dsName: old.dsName || file.name.slice(0, 30) });
+      fi.scaleToWidth(old.getScaledWidth());
+      canvas.remove(old);
+      canvas.insertAt(idx, fi);
+      canvas.setActiveObject(fi);
+      canvas.requestRenderAll(); snap(); refreshLayers(); syncPanel();
+      toast('그림을 교체했습니다 (위치와 크기 유지)');
+    }).catch(function () { toast('그림을 읽지 못했습니다'); });
   }
   $('add-image').addEventListener('click', function () { $('img-file').click(); });
-  $('img-file').addEventListener('change', function (e) {
-    addImageFile(e.target.files[0]); e.target.value = '';
-  });
+  $('img-file').addEventListener('change', function (e) { addImageFiles(e.target.files); e.target.value = ''; });
+  $('replace-img').addEventListener('click', function () { $('img-replace').click(); });
+  $('img-replace').addEventListener('change', function (e) { replaceImage(e.target.files[0]); e.target.value = ''; });
   var stage = $('stage');
   stage.addEventListener('dragover', function (e) { e.preventDefault(); stage.classList.add('drag'); });
   stage.addEventListener('dragleave', function () { stage.classList.remove('drag'); });
   stage.addEventListener('drop', function (e) {
     e.preventDefault(); stage.classList.remove('drag');
-    var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (f) addImageFile(f);
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addImageFiles(e.dataTransfer.files);
+  });
+  document.addEventListener('paste', function (e) {
+    var fs = e.clipboardData && e.clipboardData.files;
+    if (fs && fs.length) { e.preventDefault(); addImageFiles(fs); }
   });
 
   $('bg').addEventListener('input', function (e) {
@@ -252,6 +299,7 @@
     $('p-text').hidden = !text;
     var isGroup = o.type === 'group' && list.length === 1;
     $('p-group').hidden = !isGroup;
+    $('p-image').hidden = !(o.type === 'image' && list.length === 1);
     $('p-style').hidden = o.type === 'group';
     var line = o.type === 'line';
     $('l-fill').hidden = line || o.type === 'image';
@@ -260,6 +308,7 @@
     $('sw').value = o.strokeWidth || 0;
     $('op').value = Math.round((o.opacity == null ? 1 : o.opacity) * 100);
     if (text) {
+      if (document.activeElement !== $('txt')) $('txt').value = o.text || '';
       $('font').value = o.fontFamily;
       if ($('font').value !== o.fontFamily) {
         var opt = document.createElement('option');
@@ -278,6 +327,13 @@
   });
   canvas.on('object:scaling', function () { /* 크기 조절 중에는 패널 갱신 생략 */ });
 
+  $('txt').addEventListener('input', function (e) {
+    var o = canvas.getActiveObject();
+    if (!isText(o)) return;
+    o.set('text', e.target.value); o.initDimensions(); o.dirty = true;
+    canvas.requestRenderAll(); snap(); refreshLayersSoon();
+  });
+  canvas.on('text:changed', function () { syncPanel(); });
   $('fill').addEventListener('input', function (e) { setProp('fill', e.target.value); });
   $('stroke').addEventListener('input', function (e) {
     setProp('stroke', e.target.value);
