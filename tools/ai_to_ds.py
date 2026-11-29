@@ -45,13 +45,27 @@ def text_segments(page):
                 stack.append(t)
     return segs
 
-def main():
-    src, dst = sys.argv[1], sys.argv[2]
-    S = float(sys.argv[3]) if len(sys.argv) > 3 else 4.0
-    pg = pdfplumber.open(src).pages[0]
+def convert(src, S=4.0):
+    """PDF(또는 PDF 호환 AI) 1페이지 -> 레이어 dict. 반환: (data, info)"""
+    pdf = pdfplumber.open(src)
+    pg = pdf.pages[0]
     H = float(pg.height)
-    area = pg.rects[0]
-    X0, T0, X1, B1 = area['x0'], area['top'], area['x1'], area['bottom']
+    # 작업 영역: 1) 첫 사각형(클리핑 영역) 2) 아트보드(ArtBox/TrimBox) 3) 페이지 전체
+    if pg.rects:
+        area = pg.rects[0]
+        X0, T0, X1, B1 = area['x0'], area['top'], area['x1'], area['bottom']
+    else:
+        box = None
+        try:
+            pp = PdfReader(src).pages[0]
+            for k in ('/ArtBox', '/TrimBox'):
+                if k in pp:
+                    b = [float(v) for v in pp[k]]
+                    if (b[2] - b[0]) < float(pg.width) - 1 or (b[3] - b[1]) < float(pg.height) - 1:
+                        box = (b[0], float(pg.height) - b[3], b[2], float(pg.height) - b[1]); break
+        except Exception:
+            box = None
+        X0, T0, X1, B1 = box or (0.0, 0.0, float(pg.width), float(pg.height))
     W, Hh = round((X1 - X0) * S), round((B1 - T0) * S)
     # pdfplumber의 경로 좌표는 이미 위쪽 기준(top-based)이다
     P = lambda x, y: (round((x - X0) * S, 2), round((y - T0) * S, 2))
@@ -108,7 +122,7 @@ def main():
         layers.append({'kind': 'group', 'name': name, 'paths': g['paths']})
 
     # 텍스트
-    segs = text_segments(pg.pdf.pages[0] if False else PdfReader(src).pages[0])
+    segs = text_segments(PdfReader(src).pages[0])
     chars = pg.chars; pos = 0; runs = []
     for s in segs:
         cs = chars[pos:pos + s['n']]; pos += s['n']
@@ -124,8 +138,23 @@ def main():
         layers.append({'kind': 'text', 'name': '텍스트 %d' % (i + 1), 'text': r['text'].strip(),
                        'x': x, 'y': y, 'w': round((r['x1'] - r['x']) * S, 2), 'size': round(r['size'] * S, 2),
                        'fill': cmyk_hex(r['fill'])})
-    json.dump({'w': W, 'h': Hh, 'scale': S, 'layers': layers}, open(dst, 'w', encoding='utf8'), ensure_ascii=False)
-    print('saved', dst, W, Hh, [(l['kind'], l['name']) for l in layers])
+    info = {'paths': sum(len(l['paths']) for l in layers if l['kind'] == 'group'),
+            'texts': sum(1 for l in layers if l['kind'] == 'text'),
+            'rasters': len(pg.images), 'page_pt': [float(pg.width), float(pg.height)],
+            'area_pt': [round(X0, 2), round(T0, 2), round(X1, 2), round(B1, 2)],
+            'fonts': sorted({c['fontname'].split('+')[-1] for c in pg.chars}),
+            'pages': len(pdf.pages)}
+    pdf.close()
+    return {'w': W, 'h': Hh, 'scale': S, 'layers': layers}, info
+
+
+def main():
+    src, dst = sys.argv[1], sys.argv[2]
+    S = float(sys.argv[3]) if len(sys.argv) > 3 else 4.0
+    data, info = convert(src, S)
+    json.dump(data, open(dst, 'w', encoding='utf8'), ensure_ascii=False)
+    print('saved', dst, data['w'], data['h'], info)
+
 
 if __name__ == '__main__':
     main()
