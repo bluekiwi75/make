@@ -75,19 +75,23 @@ def main():
     # 배경: 사각형
     names = ['배경', '하단 띠', '받침']
     rects = pg.rects
-    # 곡선(패스)을 위치로 분류
-    groups = {'좌측 객체': [], '중앙 리본': [], '우측 객체': []}
-    for c in pg.curves:
+    # 곡선(패스)을 위치로 분류. 우측 객체는 반투명 장식(뒤)과 불투명 개체(앞)로 다시 나눈다.
+    groups = {}   # 이름 -> {'first': 처음 등장 순서, 'paths': [...]}
+    def add(name, idx, p):
+        g = groups.setdefault(name, {'first': idx, 'paths': []})
+        g['first'] = min(g['first'], idx); g['paths'].append(p)
+    for idx, c in enumerate(pg.curves):
         cx = (c['x0'] + c['x1']) / 2
-        g = '좌측 객체' if cx < X0 + (X1 - X0) * 0.27 else ('우측 객체' if cx > X0 + (X1 - X0) * 0.78 else '중앙 리본')
+        region = 'L' if cx < X0 + (X1 - X0) * 0.27 else ('R' if cx > X0 + (X1 - X0) * 0.78 else 'C')
         fill = cmyk_hex(c.get('non_stroking_color')) if c.get('fill') else None
         stroke = cmyk_hex(c.get('stroking_color')) if c.get('stroke') else None
         sc = c.get('non_stroking_color')
         # 50% 투명 형태(우측 장식)는 연한 갈색 계열 색으로 구분
         op = 0.5 if (sc and len(sc) == 4 and abs(sc[0] - 0.027) < .001 and sc[3] in (0.42, 0.22)) else 1
-        groups[g].append({'d': path_d(c['path']), 'fill': fill, 'stroke': stroke,
-                          'sw': round((c.get('linewidth') or 0) * S, 2) if stroke else 0,
-                          'op': op, 'eo': bool(c.get('evenodd'))})
+        name = '좌측 객체' if region == 'L' else ('중앙 리본' if region == 'C' else ('우측 장식 (뒤)' if op < 1 else '우측 커피콩 (앞)'))
+        add(name, idx, {'d': path_d(c['path']), 'fill': fill, 'stroke': stroke,
+                        'sw': round((c.get('linewidth') or 0) * S, 2) if stroke else 0,
+                        'op': op, 'eo': bool(c.get('evenodd'))})
     for i, r in enumerate(rects):
         x, y = P(r['x0'], r['top'])
         w, h = round((r['x1'] - r['x0']) * S, 2), round((r['bottom'] - r['top']) * S, 2)
@@ -97,11 +101,11 @@ def main():
                 'x': x, 'y': y, 'w': w, 'h': h, 'fill': fill, 'stroke': stroke,
                 'sw': round((r.get('linewidth') or 0) * S, 2) if stroke else 0}
         if i < 2: layers.append(item)
-        else: groups['좌측 객체'].append({'d': 'M %s %s L %s %s L %s %s L %s %s Z' % (x, y, x + w, y, x + w, y + h, x, y + h),
+        else: add('좌측 객체', 10 ** 6, {'d': 'M %s %s L %s %s L %s %s L %s %s Z' % (x, y, x + w, y, x + w, y + h, x, y + h),
                                          'fill': fill, 'stroke': stroke, 'sw': item['sw'], 'op': 1, 'eo': False})
-    # 그리기 순서 유지를 위해 그룹은 배경 위, 텍스트 아래에 쌓는다 (우측 장식 → 좌측 → 리본)
-    for name in ('우측 객체', '좌측 객체', '중앙 리본'):
-        if groups[name]: layers.append({'kind': 'group', 'name': name, 'paths': groups[name]})
+    # 원본의 그리기 순서(처음 등장한 순서)대로 쌓는다
+    for name, g in sorted(groups.items(), key=lambda kv: kv[1]['first']):
+        layers.append({'kind': 'group', 'name': name, 'paths': g['paths']})
 
     # 텍스트
     segs = text_segments(pg.pdf.pages[0] if False else PdfReader(src).pages[0])
