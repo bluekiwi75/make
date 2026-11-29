@@ -377,24 +377,44 @@
   var refreshLayersSoon = debounce(refreshLayers, 80);
 
   /* ---------- 저장 / 내보내기 ---------- */
-  function download(name, href) {
-    var a = document.createElement('a');
-    a.href = href; a.download = name;
-    document.body.appendChild(a); a.click(); a.remove();
+  function dataUrlToBlob(u) {
+    var p = u.split(','), mime = /:(.*?);/.exec(p[0])[1], bin = atob(p[1]), n = bin.length, a = new Uint8Array(n);
+    for (var i = 0; i < n; i++) a[i] = bin.charCodeAt(i);
+    return new Blob([a], { type: mime });
+  }
+  /* 아티팩트 뷰어에서는 downloads 기능, 일반 브라우저에서는 a[download]로 저장 */
+  function saveFile(name, blob) {
+    var cap = (window.claude && typeof window.claude.use === 'function') ? window.claude.use('downloads') : Promise.resolve(null);
+    return Promise.resolve(cap).then(function (d) {
+      if (d && d.save) {
+        return d.save({ filename: name, data: blob }).then(function () { return true; }, function (e) {
+          if (e && e.code === 'declined') return false;
+          throw e;
+        });
+      }
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url; a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+      return true;
+    });
+  }
+  function saveFailed(e) {
+    toast(e && e.code === 'host_unavailable' ? '이 앱에서는 저장할 수 없습니다. 브라우저에서 열어 주세요' : '저장하지 못했습니다');
   }
   $('export').addEventListener('click', function () {
     canvas.discardActiveObject(); canvas.requestRenderAll();
-    var url = canvas.toDataURL({ format: 'png', multiplier: 1 / zoom });
-    download('ds-design-' + W + 'x' + H + '.png', url);
-    toast('PNG를 저장했습니다 (' + W + '×' + H + ')');
+    var blob = dataUrlToBlob(canvas.toDataURL({ format: 'png', multiplier: 1 / zoom }));
+    saveFile('ds-design-' + W + 'x' + H + '.png', blob).then(function (ok) {
+      if (ok) toast('PNG를 저장했습니다 (' + W + '×' + H + ')');
+    }, saveFailed);
   });
   $('save-json').addEventListener('click', function () {
     var payload = { app: 'ds-editor', version: 1, width: W, height: H, canvas: canvas.toJSON() };
-    var blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
-    var url = URL.createObjectURL(blob);
-    download('ds-edit.json', url);
-    setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
-    toast('편집 JSON을 저장했습니다');
+    saveFile('ds-edit.json', new Blob([JSON.stringify(payload)], { type: 'application/json' })).then(function (ok) {
+      if (ok) toast('편집 JSON을 저장했습니다');
+    }, saveFailed);
   });
   $('load-json').addEventListener('click', function () { $('json-file').click(); });
   $('json-file').addEventListener('change', function (e) {
