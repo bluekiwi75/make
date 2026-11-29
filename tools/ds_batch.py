@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""디스(DS) 일괄 변환기: 원본 디자인 파일(AI/EPS/PDF/PSD/CDR)을 편집기용 레이어 JSON으로 미리 만들어 둔다.
+"""디스(DS) 일괄 변환기: 원본 AI·PSD 파일을 편집기용 레이어 JSON으로 미리 만들어 둔다.
 
-로컬 서버에서 실행합니다. 중간에 멈춰도 이어서 실행되고(SQLite 기록), 실패한 파일은 사유와 함께 남습니다.
+내 노트북(로컬)에서 실행합니다. 원본(PSD 100MB 이상 포함)은 그대로 두고, 웹용 축소본은 프로그램이 자동으로 만듭니다. 중간에 멈춰도 이어서 실행되고(SQLite 기록), 실패한 파일은 사유와 함께 남습니다.
 
   1) 점검     python3 -I tools/ds_batch.py scan   원본폴더 --db ds.sqlite
   2) 시험     python3 -I tools/ds_batch.py run    원본폴더 결과폴더 --db ds.sqlite --pilot 200
   3) 전체     python3 -I tools/ds_batch.py run    원본폴더 결과폴더 --db ds.sqlite --workers 4
   4) 보고서   python3 -I tools/ds_batch.py report 결과폴더 --db ds.sqlite   (결과폴더/report.html, failures.csv)
 
-필요: Python 3.9+, pdfplumber, pypdf, poppler-utils(pdftoppm), ghostscript(EPS·PS형 AI), psd-tools(PSD, 선택)
+필요: Python 3.9+, pdfplumber, pypdf, psd-tools, poppler(pdftoppm). 선택: ghostscript(PDF 호환 없이 저장된 옛 AI)
 원본 파일은 읽기만 하며 수정하지 않습니다.
 """
-import argparse, csv, hashlib, html, json, os, random, signal, sqlite3, subprocess, sys, tempfile, time
+import argparse, csv, hashlib, html, json, os, random, shutil, signal, sqlite3, subprocess, sys, tempfile, time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-EXTS = ('ai', 'eps', 'pdf', 'psd', 'cdr')
+EXTS = ('ai', 'psd')   # 벡터는 AI, 래스터 레이어는 PSD만 대상 (EPS·CDR·PDF 제외)
 SCHEMA = """CREATE TABLE IF NOT EXISTS files(
   path TEXT PRIMARY KEY, ext TEXT, kind TEXT, size INTEGER, status TEXT DEFAULT 'pending',
   note TEXT, secs REAL, paths INTEGER, texts INTEGER, rasters INTEGER, fonts TEXT, out_id TEXT, updated REAL)"""
@@ -29,20 +29,17 @@ def db_open(p):
 
 
 def sniff(path, ext):
-    """파일 종류를 헤더로 판별: ai_pdf(PDF 호환 AI), ai_ps(PS형 AI), eps, psd, cdr, pdf, other"""
+    """파일 종류를 헤더로 판별: ai_pdf(PDF 호환 AI), ai_ps(옛 PS형 AI), psd, other"""
     try:
         with open(path, 'rb') as f:
             head = f.read(16)
     except OSError:
         return 'unreadable'
-    if ext in ('ai', 'pdf'):
-        if head.startswith(b'%PDF'): return 'ai_pdf' if ext == 'ai' else 'pdf'
+    if ext == 'ai':
+        if head.startswith(b'%PDF'): return 'ai_pdf'
         if head.startswith(b'%!PS'): return 'ai_ps'
         return 'other'
-    if ext == 'eps':
-        return 'eps' if (head.startswith(b'%!PS') or head[:4] == b'\xc5\xd0\xd3\xc6') else 'other'
     if ext == 'psd': return 'psd' if head.startswith(b'8BPS') else 'other'
-    if ext == 'cdr': return 'cdr'
     return 'other'
 
 
@@ -68,7 +65,7 @@ def cmd_scan(a):
         print('%-5s %-8s %8d %10.1f' % (ext, kind, c, (sz or 0) / 1e9))
     total = con.execute('SELECT COUNT(*),SUM(size) FROM files').fetchone()
     print('합계 %d개, %.1f GB' % (total[0], (total[1] or 0) / 1e9))
-    print('자동 변환 가능(예상): AI(PDF호환)/PDF/EPS/PS형AI/PSD(시험적). CDR은 AI·PDF로 내보낸 뒤 변환하세요.')
+    print('변환 대상: AI(PDF 호환), PSD. ai_ps는 PDF 호환 없이 저장된 옛 AI로 Ghostscript가 있어야 변환됩니다.')
 
 
 # ---------------------------------------------------------------- 변환(작업자)
@@ -108,64 +105,86 @@ def work_pdf(pdf_path, out, oid, S):
     return ('partial' if note else 'ok'), note, info
 
 
-def work_psd(path, out, oid, S):
+def _psd_text_extra(l):
+    """글자 레이어의 글꼴/크기/색을 가능한 만큼 읽는다 (실패해도 무시)"""
+    size = color = font = None
+    try:
+        ss = l.engine_dict['StyleRun']['RunArray'][0]['StyleSheet']['StyleSheetData']
+        size = float(ss['FontSize'])
+        v = ss['FillColor']['Values']          # [A, R, G, B] (0~1)
+        color = '#%02x%02x%02x' % tuple(int(round(255 * float(c))) for c in v[1:4])
+        font = str(l.resource_dict['FontSet'][int(ss['Font'])]['Name']).strip("'\" ")
+    except Exception:
+        pass
+    return size, color, font
+
+
+def work_psd(path, out, oid, S, max_px=2000):
+    """PSD(100MB 이상 포함): 레이어별로 웹용 크기(긴 변 max_px)로 줄여 저장한다. 원본은 수정하지 않는다."""
     from psd_tools import PSDImage
     psd = PSDImage.open(path)
     W, H = psd.width, psd.height
-    s = min(1.0, 2000.0 / max(W, H))
+    s = min(1.0, float(max_px) / max(W, H))
     os.makedirs(os.path.join(out, 'assets', oid), exist_ok=True)
-    layers, n_text, n_img = [], 0, 0
+    layers, fonts, n_text, n_img = [], set(), 0, 0
     for i, l in enumerate(psd.descendants()):
         if l.is_group() or not l.visible: continue
         x, y = round(l.left * s, 1), round(l.top * s, 1)
         w, h = round(l.width * s, 1), round(l.height * s, 1)
         if l.kind == 'type':
             n_text += 1
-            size = round(max(h * 0.8, 8), 1)
-            try:
-                size = round(float(l.engine_dict['StyleRun']['RunArray'][0]['StyleSheet']['StyleSheetData']['FontSize']) * s, 1)
-            except Exception: pass
-            layers.append({'kind': 'text', 'name': l.name, 'text': l.text.replace('\r', '\n'), 'x': x, 'y': y, 'w': w, 'size': size, 'fill': '#000000'})
+            size, color, font = _psd_text_extra(l)
+            if font: fonts.add(font)
+            layers.append({'kind': 'text', 'name': l.name, 'text': (l.text or '').replace('\r', '\n'), 'x': x, 'y': y, 'w': w,
+                           'size': round((size * s) if size else max(h * 0.8, 8), 1), 'fill': color or '#000000',
+                           'op': round(l.opacity / 255.0, 2) if l.opacity is not None else 1})
         else:
+            if l.width <= 0 or l.height <= 0: continue
             im = l.topil()
             if im is None: continue
             if s < 1: im = im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))))
             fn = os.path.join('assets', oid, '%d.png' % i)
-            im.save(os.path.join(out, fn)); n_img += 1
-            layers.append({'kind': 'image', 'name': l.name, 'x': x, 'y': y, 'w': w, 'h': h, 'src': fn})
+            im.save(os.path.join(out, fn), optimize=False); n_img += 1
+            layers.append({'kind': 'image', 'name': l.name, 'x': x, 'y': y, 'w': w, 'h': h, 'src': fn.replace(os.sep, '/'),
+                           'op': round(l.opacity / 255.0, 2) if l.opacity is not None else 1})
+            del im
     if not layers:  # 레이어가 없는 PSD는 합성 이미지 한 장으로 가져온다
         im = psd.topil()
         if im is not None:
             if s < 1: im = im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))))
             fn = os.path.join('assets', oid, 'flat.png'); im.save(os.path.join(out, fn)); n_img += 1
-            layers.append({'kind': 'image', 'name': '합성 이미지', 'x': 0, 'y': 0, 'w': round(W * s), 'h': round(H * s), 'src': fn})
-    data = {'w': round(W * s), 'h': round(H * s), 'scale': s, 'layers': layers}
+            layers.append({'kind': 'image', 'name': '합성 이미지', 'x': 0, 'y': 0, 'w': round(W * s), 'h': round(H * s), 'src': fn.replace(os.sep, '/')})
+    data = {'w': round(W * s), 'h': round(H * s), 'scale': s, 'orig': [W, H], 'layers': layers}
     with open(os.path.join(out, 'layers', oid + '.json'), 'w', encoding='utf8') as f:
         json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
-    try:
-        pv = psd.topil() if W * H < 100e6 else None
-        if pv is None: raise RuntimeError('큰 파일: 합성 생략')
-        pv.thumbnail((800, 800)); pv.convert('RGB').save(os.path.join(out, 'preview', oid + '.png'))
-    except Exception: pass
-    info = {'paths': 0, 'texts': n_text, 'rasters': n_img, 'fonts': []}
-    return 'ok', 'PSD(시험적): 글자 %d, 이미지 레이어 %d' % (n_text, n_img), info
+    pv_note = ''
+    try:  # 미리보기: 파일에 저장된 합성 이미지(빠름). 아주 크면 내장 썸네일만 사용
+        pv = psd.topil() if W * H <= 180e6 else None
+        if pv is None: raise RuntimeError('크기가 커서 합성 미리보기 생략')
+        pv.thumbnail((800, 800)); pv.convert('RGB').save(os.path.join(out, 'preview', oid + '.png')); del pv
+    except Exception as e:
+        pv_note = ' / 미리보기 없음'
+    info = {'paths': 0, 'texts': n_text, 'rasters': n_img, 'fonts': sorted(fonts), 'px': [W, H]}
+    return 'ok', '글자 %d, 이미지 레이어 %d, 원본 %dx%d를 %dx%d로 축소%s' % (n_text, n_img, W, H, data['w'], data['h'], pv_note), info
 
 
 def convert_one(job):
-    path, ext, kind, out, S, timeout = job
+    path, ext, kind, out, S, timeout, max_px = job
     oid = hashlib.sha1(path.encode('utf8', 'replace')).hexdigest()[:12]
     t0 = time.time()
-    signal.signal(signal.SIGALRM, _alarm); signal.setitimer(signal.ITIMER_REAL, timeout)
+    use_alarm = hasattr(signal, 'SIGALRM')     # 윈도우에는 없음: 그땐 외부 프로그램 제한 시간만 적용
+    if use_alarm:
+        signal.signal(signal.SIGALRM, _alarm); signal.setitimer(signal.ITIMER_REAL, timeout)
     tmp = None
     try:
-        if kind == 'cdr':
-            return path, oid, 'skip', 'CDR은 AI/PDF로 내보낸 뒤 변환 필요', {}, time.time() - t0
         if kind == 'psd':
-            st, note, info = work_psd(path, out, oid, S)
-        elif kind in ('ai_pdf', 'pdf'):
+            st, note, info = work_psd(path, out, oid, S, max_px)
+        elif kind == 'ai_pdf':
             st, note, info = work_pdf(path, out, oid, S)
-        elif kind in ('eps', 'ai_ps'):
-            tmp = tempfile.mkstemp(suffix='.pdf')[1]
+        elif kind == 'ai_ps':
+            if not shutil.which('gs'):
+                return path, oid, 'skip', 'PDF 호환 없이 저장된 옛 AI (Ghostscript 필요)', {}, time.time() - t0
+            fd, tmp = tempfile.mkstemp(suffix='.pdf'); os.close(fd)
             sh(['gs', '-q', '-dNOPAUSE', '-dBATCH', '-dSAFER', '-sDEVICE=pdfwrite', '-dEPSCrop', '-sOutputFile=' + tmp, path], timeout)
             st, note, info = work_pdf(tmp, out, oid, S)
         else:
@@ -173,10 +192,12 @@ def convert_one(job):
         return path, oid, st, note, info, time.time() - t0
     except Timeout:
         return path, oid, 'fail', '시간 초과(%ds)' % timeout, {}, time.time() - t0
+    except MemoryError:
+        return path, oid, 'fail', '메모리 부족(PSD가 너무 큼: --psd-workers를 줄이세요)', {}, time.time() - t0
     except Exception as e:
         return path, oid, 'fail', ('%s: %s' % (type(e).__name__, e))[:200], {}, time.time() - t0
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        if use_alarm: signal.setitimer(signal.ITIMER_REAL, 0)
         if tmp and os.path.exists(tmp): os.remove(tmp)
 
 
@@ -199,20 +220,25 @@ def cmd_run(a):
             rows += random.sample(v, min(n, len(v)))
     if a.limit: rows = rows[:a.limit]
     print('변환 대상 %d개, 작업자 %d개' % (len(rows), a.workers))
-    jobs = [(p, e, k, a.out, a.scale, a.timeout) for p, e, k in rows]
-    t0 = time.time(); done = 0
+    jobs = [(p, e, k, a.out, a.scale, a.timeout, a.max_px) for p, e, k in rows]
+    ai_jobs = [j for j in jobs if j[1] != 'psd']
+    psd_jobs = [j for j in jobs if j[1] == 'psd']
+    t0 = time.time(); done = 0; total = len(jobs)
     try:
-        with ProcessPoolExecutor(max_workers=a.workers) as ex:
-            futs = [ex.submit(convert_one, j) for j in jobs]
-            for f in as_completed(futs):
-                p, oid, st, note, info, secs = f.result()
-                con.execute('UPDATE files SET status=?,note=?,secs=?,paths=?,texts=?,rasters=?,fonts=?,out_id=?,updated=? WHERE path=?',
-                            (st, note, round(secs, 3), info.get('paths'), info.get('texts'), info.get('rasters'),
-                             json.dumps(info.get('fonts', []), ensure_ascii=False), oid, time.time(), p))
-                done += 1
-                if done % 25 == 0:
-                    con.commit(); el = time.time() - t0
-                    print('  %d/%d  경과 %.0f초  남은 시간 약 %.0f분' % (done, len(jobs), el, el / done * (len(jobs) - done) / 60))
+        # AI는 가볍게 여러 개를, PSD(큰 파일)는 메모리를 아끼려 적은 수의 작업자로 따로 돌린다
+        for batch, nw in ((ai_jobs, a.workers), (psd_jobs, a.psd_workers)):
+            if not batch: continue
+            with ProcessPoolExecutor(max_workers=max(1, nw)) as ex:
+                futs = [ex.submit(convert_one, j) for j in batch]
+                for f in as_completed(futs):
+                    p, oid, st, note, info, secs = f.result()
+                    con.execute('UPDATE files SET status=?,note=?,secs=?,paths=?,texts=?,rasters=?,fonts=?,out_id=?,updated=? WHERE path=?',
+                                (st, note, round(secs, 3), info.get('paths'), info.get('texts'), info.get('rasters'),
+                                 json.dumps(info.get('fonts', []), ensure_ascii=False), oid, time.time(), p))
+                    done += 1
+                    if done % 25 == 0 or batch is psd_jobs:
+                        con.commit(); el = time.time() - t0
+                        print('  %d/%d  경과 %.0f초  남은 시간 약 %.0f분' % (done, total, el, el / done * (total - done) / 60))
     except KeyboardInterrupt:
         print('\n중단됨. 같은 명령을 다시 실행하면 이어서 진행합니다.')
     con.commit()
@@ -263,8 +289,10 @@ def main():
     sp = ap.add_subparsers(dest='cmd', required=True)
     p = sp.add_parser('scan'); p.add_argument('src'); p.add_argument('--db', default='ds.sqlite'); p.set_defaults(f=cmd_scan)
     p = sp.add_parser('run'); p.add_argument('src'); p.add_argument('out'); p.add_argument('--db', default='ds.sqlite')
-    p.add_argument('--workers', type=int, default=max(1, (os.cpu_count() or 2) - 1)); p.add_argument('--limit', type=int)
-    p.add_argument('--pilot', type=int, help='확장자 비율대로 N개만 시험 변환'); p.add_argument('--ext', help='예: ai,eps')
+    p.add_argument('--workers', type=int, default=max(1, (os.cpu_count() or 2) - 1), help='AI 작업자 수')
+    p.add_argument('--psd-workers', type=int, default=2, help='PSD 작업자 수 (큰 PSD는 메모리를 많이 써서 적게)')
+    p.add_argument('--max-px', type=int, default=2000, help='PSD 레이어를 웹용으로 줄일 긴 변 크기(px)'); p.add_argument('--limit', type=int)
+    p.add_argument('--pilot', type=int, help='확장자 비율대로 N개만 시험 변환'); p.add_argument('--ext', help='예: ai 또는 psd')
     p.add_argument('--scale', type=float, default=4.0); p.add_argument('--timeout', type=int, default=120)
     p.add_argument('--retry-failed', action='store_true'); p.set_defaults(f=cmd_run)
     p = sp.add_parser('report'); p.add_argument('out'); p.add_argument('--db', default='ds.sqlite'); p.set_defaults(f=cmd_report)
