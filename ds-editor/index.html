@@ -78,11 +78,13 @@
           <button data-align="right" type="button">오른쪽</button>
         </div>
       </div>
-      <div class="row">
-        <label id="l-fill">채우기 <input id="fill" type="color"></label>
-        <label>테두리 <input id="stroke" type="color"></label>
+      <div id="p-style">
+        <div class="row">
+          <label id="l-fill">채우기 <input id="fill" type="color"></label>
+          <label>테두리 <input id="stroke" type="color"></label>
+        </div>
+        <label>테두리 두께 <input id="sw" type="range" min="0" max="60" step="1"></label>
       </div>
-      <label>테두리 두께 <input id="sw" type="range" min="0" max="60" step="1"></label>
       <label>투명도 <input id="op" type="range" min="5" max="100" step="1"></label>
       <div class="row seg">
         <button id="c-h" type="button">가로 가운데</button>
@@ -97,6 +99,9 @@
       <div class="row seg">
         <button id="dup" type="button">복제</button>
         <button id="del" type="button" class="danger">삭제</button>
+      </div>
+      <div class="row seg" id="p-group" hidden>
+        <button id="ungroup" type="button">그룹 해제 (개별 편집)</button>
       </div>
     </section>
 

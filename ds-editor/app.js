@@ -17,6 +17,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var W = 1080, H = 1080, zoom = 1;
 
+  fabric.FabricObject.customProperties = ['dsName'];
   var canvas = new fabric.Canvas('c', {
     preserveObjectStacking: true,
     backgroundColor: '#ffffff',
@@ -249,6 +250,9 @@
     var o = list[0];
     var text = list.every(isText);
     $('p-text').hidden = !text;
+    var isGroup = o.type === 'group' && list.length === 1;
+    $('p-group').hidden = !isGroup;
+    $('p-style').hidden = o.type === 'group';
     var line = o.type === 'line';
     $('l-fill').hidden = line || o.type === 'image';
     $('fill').value = hex(o.fill, '#000000');
@@ -351,7 +355,7 @@
   $('dup').addEventListener('click', duplicateSelected);
 
   /* ---------- 레이어 목록 ---------- */
-  var ICONS = { textbox: 'T', text: 'T', 'i-text': 'T', rect: '▭', circle: '◯', triangle: '△', line: '╱', image: '▣' };
+  var ICONS = { group: '▦', path: '✎', textbox: 'T', text: 'T', 'i-text': 'T', rect: '▭', circle: '◯', triangle: '△', line: '╱', image: '▣' };
   function refreshLayers() {
     var ol = $('layers');
     ol.innerHTML = '';
@@ -367,8 +371,8 @@
       if (active.indexOf(o) >= 0) li.className = 'sel';
       var ic = document.createElement('span'); ic.className = 'ic'; ic.textContent = ICONS[o.type] || '◇';
       var nm = document.createElement('span'); nm.className = 'nm';
-      nm.textContent = isText(o) ? (o.text || '').replace(/\s+/g, ' ').slice(0, 24) || '텍스트' :
-        ({ rect: '사각형', circle: '원', triangle: '삼각형', line: '선', image: '이미지' }[o.type] || o.type);
+      nm.textContent = isText(o) ? (o.text || '').replace(/\s+/g, ' ').slice(0, 24) || '텍스트' : o.dsName ? o.dsName :
+        ({ rect: '사각형', circle: '원', triangle: '삼각형', line: '선', image: '이미지', group: '그룹', path: '패스' }[o.type] || o.type);
       li.appendChild(ic); li.appendChild(nm);
       li.addEventListener('click', function () { canvas.setActiveObject(o); canvas.requestRenderAll(); syncPanel(); refreshLayers(); });
       ol.appendChild(li);
@@ -431,26 +435,53 @@
     r.readAsText(f);
   });
 
-  /* ---------- 샘플 가져오기 ---------- */
+  /* ---------- 샘플 가져오기 (배경 / 좌우 객체 / 텍스트를 레이어로 분리) ---------- */
+  function buildLayer(l) {
+    if (l.kind === 'rect') {
+      return new fabric.Rect({ left: l.x, top: l.y, width: l.w, height: l.h, fill: l.fill || 'transparent',
+        stroke: l.stroke || null, strokeWidth: l.sw || 0, dsName: l.name });
+    }
+    if (l.kind === 'group') {
+      var items = l.paths.map(function (p) {
+        return new fabric.Path(p.d, { fill: p.fill || 'transparent', stroke: p.stroke || null, strokeWidth: p.sw || 0,
+          opacity: p.op == null ? 1 : p.op, fillRule: p.eo ? 'evenodd' : 'nonzero', strokeLineJoin: 'round' });
+      });
+      return new fabric.Group(items, { dsName: l.name });
+    }
+    if (l.kind === 'text') {
+      return new fabric.Textbox(l.text, { left: l.x, top: l.y, width: Math.round(l.w * 1.3), fontSize: l.size,
+        fontFamily: DEFAULT_FONT, fontWeight: '700', fill: l.fill, lineHeight: 1, textAlign: 'left', dsName: l.name });
+    }
+    return null;
+  }
   function loadSample(s) {
-    return fabric.FabricImage.fromURL(s.src).then(function (fi) {
+    return loadFont(DEFAULT_FONT).then(function () {
       canvas.discardActiveObject();
       canvas.clear();
       canvas.set('backgroundColor', '#ffffff');
       applySize(s.w, s.h, true);
-      fi.set({ left: 0, top: 0 });
-      canvas.add(fi);
+      s.layers.forEach(function (l) { var o = buildLayer(l); if (o) canvas.add(o); });
       canvas.requestRenderAll();
       $('bg').value = '#ffffff';
-      syncPresetSelect(); syncPanel(); refreshLayers();
+      syncPresetSelect(); syncPanel(); refreshLayers(); refreshTextLayout();
       snapNow();
-      toast('샘플을 가져왔습니다 (' + s.w + '×' + s.h + ') · 취소로 되돌릴 수 있습니다');
+      toast('샘플을 레이어로 가져왔습니다 (' + s.layers.length + '개) · 취소로 되돌릴 수 있습니다');
     });
   }
   $('load-sample').addEventListener('click', function () {
     var list = window.DS_SAMPLES || [];
     if (!list.length) { toast('등록된 샘플이 없습니다'); return; }
-    loadSample(list[0]).catch(function () { toast('샘플을 불러오지 못했습니다'); });
+    loadSample(list[0]).catch(function (e) { console.error(e); toast('샘플을 불러오지 못했습니다'); });
+  });
+  $('ungroup').addEventListener('click', function () {
+    var g = canvas.getActiveObject();
+    if (!g || g.type !== 'group') return;
+    var kids = g.removeAll();
+    canvas.discardActiveObject();
+    canvas.remove(g);
+    kids.forEach(function (k, i) { k.set('dsName', (g.dsName || '개체') + ' ' + (i + 1)); canvas.add(k); k.setCoords(); });
+    canvas.requestRenderAll(); snap(); refreshLayers(); syncPanel();
+    toast('그룹을 풀었습니다. 조각을 개별로 선택해 편집하세요');
   });
 
   /* ---------- 단축키 ---------- */
