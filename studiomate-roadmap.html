@@ -1,0 +1,348 @@
+<title>스튜디오메이트 진행 체크</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Noto+Sans+KR:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap">
+<style>
+/* 레이아웃: 상단 전체 진행률 + 단계 막대 → 지금 할 일 → 단계별 접이식 체크리스트(설계→개발→테스트→시범→확대→출시) → 지표·위험 표 */
+:root{
+  --bg:#f3f6f6; --surface:#ffffff; --fg:#13201f; --muted:#5a6b69; --line:#d8e1e0;
+  --accent:#0b7a70; --accent-soft:#d9f0ec; --warn:#a85a00; --warn-soft:#fbead2;
+  --bad:#b3261e; --bad-soft:#fbdedb; --track:#e3eae9;
+  --f-body:"Noto Sans KR",system-ui,sans-serif; --f-head:"Space Grotesk","Noto Sans KR",sans-serif; --f-mono:"IBM Plex Mono",ui-monospace,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0c1514; --surface:#142120; --fg:#e4f0ee; --muted:#9bb2af; --line:#25403d;
+  --accent:#4fd1c0; --accent-soft:#12403b; --warn:#f0b35c; --warn-soft:#3b2a10;
+  --bad:#ff8d85; --bad-soft:#42201d; --track:#1d3331; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0c1514; --surface:#142120; --fg:#e4f0ee; --muted:#9bb2af; --line:#25403d;
+  --accent:#4fd1c0; --accent-soft:#12403b; --warn:#f0b35c; --warn-soft:#3b2a10;
+  --bad:#ff8d85; --bad-soft:#42201d; --track:#1d3331; color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font:400 15px/1.65 var(--f-body);margin:0;
+  padding-block:32px 64px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:880px;margin:0 auto;display:flex;flex-direction:column;gap:28px}
+h1,h2,h3{font-family:var(--f-head);line-height:1.25;text-wrap:balance;margin:0}
+h1{font-size:clamp(26px,5vw,36px);font-weight:700}
+h2{font-size:22px;font-weight:700}
+h3{font-size:17px;font-weight:700}
+p{margin:0}
+.eyebrow{font:500 12px/1 var(--f-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent);margin-bottom:10px}
+.muted{color:var(--muted)}
+.note{font-size:13px;color:var(--muted)}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:14px;min-width:0}
+.overall{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.big{font:700 40px/1 var(--f-head);font-variant-numeric:tabular-nums}
+.bar{height:10px;border-radius:99px;background:var(--track);overflow:hidden}
+.bar>i{display:block;height:100%;background:var(--accent);width:0;transition:width .3s}
+.stages{display:flex;gap:4px;flex-wrap:wrap}
+.stage{flex:1 1 90px;min-width:0;text-align:left;font:500 12px/1.35 var(--f-body);background:var(--track);color:var(--fg);border:0;border-radius:8px;padding:8px 10px;cursor:pointer;position:relative;overflow:hidden}
+.stage .fill{position:absolute;inset:0 auto 0 0;background:var(--accent-soft);width:0;transition:width .3s}
+.stage span{position:relative;display:block}
+.stage .pct{font:500 11px var(--f-mono);color:var(--muted)}
+.stage:focus-visible,button:focus-visible,summary:focus-visible,input:focus-visible+.box{outline:3px solid var(--warn);outline-offset:2px}
+.next{background:var(--accent-soft);border-radius:10px;padding:14px 16px;display:flex;flex-direction:column;gap:2px}
+.next b{font:500 12px/1.4 var(--f-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--accent)}
+.status{font-size:13px;padding:8px 12px;border-radius:8px;background:var(--warn-soft);color:var(--warn)}
+.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:space-between}
+button.t{font:500 13px var(--f-body);border:1px solid var(--line);background:var(--surface);color:var(--fg);padding:7px 12px;border-radius:8px;cursor:pointer}
+button.t[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--surface)}
+details{background:var(--surface);border:1px solid var(--line);border-radius:12px;min-width:0}
+summary{list-style:none;cursor:pointer;padding:16px 18px;display:grid;grid-template-columns:1fr auto;gap:4px 12px;align-items:center}
+summary::-webkit-details-marker{display:none}
+summary .meta{grid-column:1/-1;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+summary .cnt{font:500 13px var(--f-mono);font-variant-numeric:tabular-nums;color:var(--muted)}
+summary .mini{height:6px;grid-column:1/-1}
+.tag{font:500 11px/1 var(--f-mono);padding:4px 7px;border-radius:99px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}
+.tag.test{background:var(--warn-soft);color:var(--warn)}
+.tag.live{background:var(--bad-soft);color:var(--bad)}
+.body{padding:2px 18px 18px;display:flex;flex-direction:column;gap:14px}
+.goal{font-size:14px;color:var(--muted)}
+.list{display:flex;flex-direction:column;gap:2px;margin:0;padding:0;list-style:none}
+.item label{display:grid;grid-template-columns:22px 1fr;gap:10px;padding:8px 6px;border-radius:8px;cursor:pointer;align-items:start}
+.item label:hover{background:var(--bg)}
+.item input{position:absolute;opacity:0;pointer-events:none}
+.box{width:22px;height:22px;border:2px solid var(--muted);border-radius:6px;display:grid;place-items:center;margin-top:1px;background:var(--surface)}
+.box::after{content:"";width:10px;height:5px;border-left:2.5px solid var(--surface);border-bottom:2.5px solid var(--surface);transform:rotate(-45deg) translate(1px,-1px);opacity:0}
+input:checked+.box{background:var(--accent);border-color:var(--accent)}
+input:checked+.box::after{opacity:1}
+input:checked~.txt{color:var(--muted);text-decoration:line-through}
+input:disabled~.txt{opacity:.7}
+.gate{border-top:1px dashed var(--line);padding-top:12px}
+.gate h4{margin:0 0 4px;font:500 12px/1.4 var(--f-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--warn)}
+.gate .box{border-color:var(--warn)}
+.gate input:checked+.box{background:var(--warn);border-color:var(--warn)}
+.tbl{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;min-width:560px;font-size:14px}
+th,td{text-align:left;padding:10px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font:500 12px/1.4 var(--f-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+tr:last-child td{border-bottom:0}
+code{font-family:var(--f-mono);font-size:.9em;background:var(--accent-soft);color:var(--accent);padding:1px 5px;border-radius:4px}
+.hidden-done .item.done{display:none}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+
+<div class="wrap" id="app">
+
+<header>
+  <div class="eyebrow">STUDIOMATE · 설계부터 실사용까지</div>
+  <h1>스튜디오메이트 진행 체크</h1>
+  <p class="muted" style="margin-top:10px;max-width:62ch">설계, 개발, 내부 테스트, 시범 운영, 확대, 정식 출시 순서입니다. 항목을 눌러 완료 표시를 하면 모든 사람의 화면에 같이 저장됩니다. 각 단계 끝의 "다음 단계로 넘어가는 조건"을 모두 채워야 다음으로 갑니다.</p>
+</header>
+
+<div class="panel" aria-live="polite">
+  <div class="overall"><span class="big" id="pct">0%</span><span class="muted" id="count">0 / 0 완료</span><span class="note" id="eta"></span></div>
+  <div class="bar"><i id="bar"></i></div>
+  <div class="stages" id="stages"></div>
+  <div class="next"><b>지금 할 일</b><span id="next">불러오는 중…</span></div>
+  <div class="status" id="status" hidden></div>
+</div>
+
+<div class="tools">
+  <h2>단계별 체크리스트</h2>
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="t" id="toggleDone" aria-pressed="false">완료 항목 숨기기</button>
+    <button class="t" id="toggleAll">모두 펼치기</button>
+  </div>
+</div>
+
+<div id="phases" style="display:flex;flex-direction:column;gap:12px"></div>
+
+<section style="display:flex;flex-direction:column;gap:12px">
+  <h2>시범 운영 중 확인할 지표</h2>
+  <div class="tbl"><table>
+    <tr><th>지표</th><th>목표</th><th>보는 방법</th></tr>
+    <tr><td>예약 응답 시간</td><td>p95 1초 이하</td><td>서버 로그, 오픈 시각 집중 확인</td></tr>
+    <tr><td>초과 예약(정원 넘어 확정)</td><td>0건</td><td>수업별 확정 인원과 정원 비교, 매일 자동 점검</td></tr>
+    <tr><td>"안 한 예약이 보인다" 문의</td><td>0건</td><td>문의 분류 태그</td></tr>
+    <tr><td>수강권 횟수 문의</td><td>주 2건 이하</td><td>원장과 화면 값 대조</td></tr>
+    <tr><td>대기 → 승급 성공</td><td>취소 발생 건의 80% 이상</td><td>승급 알림 후 10분 내 응답 비율</td></tr>
+    <tr><td>노쇼율</td><td>도입 전보다 감소</td><td>출석 체크 대비 예약 건수</td></tr>
+  </table></div>
+</section>
+
+<section style="display:flex;flex-direction:column;gap:12px">
+  <h2>위험과 대비</h2>
+  <div class="tbl"><table>
+    <tr><th>위험</th><th>대비</th></tr>
+    <tr><td>오픈 시각에 접속이 몰려 느려짐</td><td>부하 테스트로 미리 확인, 잔여석 캐시, 대기 토큰. 파일럿은 오픈 시각을 분산해 시작</td></tr>
+    <tr><td>예약 데이터 오류로 회원 불만</td><td>파일럿 기간 전화·메신저 예약 병행. 원장 기록으로 언제든 재계산</td></tr>
+    <tr><td>문제가 커졌을 때 되돌리기</td><td>기존 방식 복귀 절차를 파일럿 전에 문서화하고 한 번 연습</td></tr>
+    <tr><td>개인정보 유출</td><td>다른 회원 정보 접근 차단 점검, 최소한의 정보만 수집, 백업 암호화</td></tr>
+    <tr><td>스튜디오 운영자가 쓰기 어려움</td><td>관리자 교육과 1페이지 사용 안내, 첫 주 매일 현장 확인</td></tr>
+  </table></div>
+</section>
+
+</div>
+
+<script>
+(function(){
+  /* 단계와 항목: id는 저장 키이므로 바꾸지 않습니다. */
+  var PHASES=[
+    {id:"p1",name:"설계 확정",weeks:"약 1주",type:"design",tag:"설계",goal:"무엇을 어떻게 만들지 정하고, 파일럿 스튜디오와 합의합니다.",
+     items:[
+      "파일럿 스튜디오 1~2곳과 종목(필라테스, 요가, PT) 확정",
+      "기능 명세서: 회원 화면, 관리자 화면, 예약 규칙",
+      "예약 정책: 오픈 시각, 취소 마감 시간, 대기 승급 응답 시간(10분), 노쇼 처리",
+      "예약 상태 5가지(PENDING, CONFIRMED, WAITLISTED, CANCELED, FAILED)와 화면 문구 확정",
+      "DB 설계: studios, members, classes, reservations, waitlist, passes, ledger",
+      "API 설계: 수업 목록, 예약, 취소, 내 예약, 수강권 원장",
+      "기술 스택 결정: 웹 또는 네이티브, 서버, DB, 캐시",
+      "환경 분리: 개발, 스테이징, 운영",
+      "기존 스튜디오메이트 데이터 이전 또는 병행 운영 방식 결정",
+      "개인정보 수집 항목과 동의 문구 정리"],
+     gate:["파일럿 스튜디오가 명세와 예약 정책에 동의했다","일정과 담당자가 정해졌다"]},
+    {id:"p2",name:"핵심 개발 P0",weeks:"약 2.5주",type:"design",tag:"개발",goal:"예약 → 취소 → 환급 흐름을 끝까지 동작하게 만듭니다.",
+     items:[
+      "회원 가입과 로그인",
+      "관리자: 수업 등록과 수정",
+      "수강권 발급과 원장(ledger) 기록",
+      "예약 처리: 잔여석 원자 차감, 멱등키",
+      "예약 상태 머신 구현, 서버 확정 후에만 '예약 완료' 표시",
+      "취소 처리와 수강권 환급",
+      "정원 초과 시 대기 등록",
+      "수업 목록 캐시와 오픈 전 프리로드, 카운트다운",
+      "로딩 스켈레톤 화면",
+      "서버 로그와 오류 알림 설정"],
+     gate:["스테이징에서 예약 → 취소 → 환급이 끝까지 동작한다"]},
+    {id:"p3",name:"편의 개발 P1",weeks:"약 1주",type:"design",tag:"개발",goal:"혼동 불만을 줄이는 화면과 알림을 붙입니다.",
+     items:[
+      "내 수업 화면: 예정 / 지난 / 취소 탭",
+      "수강권 화면: 남은 횟수, 만료일, 사용·환급 기록",
+      "예약 완료 화면의 '캘린더에 추가'(.ics) 버튼",
+      "대기 자동 승급과 알림 발송",
+      "수업 전날, 1시간 전 리마인더",
+      "관리자: 출석 체크와 일/주/월 예약 현황"],
+     gate:["설계 문서의 P0, P1 항목이 모두 구현됐다"]},
+    {id:"p4",name:"내부 테스트",weeks:"약 1주",type:"test",tag:"테스트",goal:"사용자에게 내놓기 전에 직접 깨뜨려 봅니다.",
+     items:[
+      "시나리오 테스트: 예약, 취소, 대기, 승급 (정상과 경계 상황)",
+      "부하 테스트: 정원 10명 수업에 100명이 동시에 예약, 초과 확정 0건",
+      "잔여석 캐시와 DB가 어긋났을 때 복구되는지 확인",
+      "버튼 중복 탭, 네트워크 끊김에서도 예약이 두 번 생기지 않는지 확인",
+      "iOS, Android, 주요 브라우저 확인",
+      "권한 점검: 다른 회원의 예약과 개인정보가 보이지 않는지",
+      "백업과 복구 연습",
+      "기존 방식으로 되돌리는 절차 문서화와 연습"],
+     gate:["치명적 버그 0건, 초과 예약 0건","예약 응답 p95 1초 이하"]},
+    {id:"p5",name:"시범 운영",weeks:"3~4주",type:"test",tag:"테스트 운영",goal:"실제 스튜디오 1~2곳, 회원 20~50명이 쓰면서 문제를 찾습니다.",
+     items:[
+      "파일럿 스튜디오 관리자·강사 교육",
+      "회원 안내문 배포: 설치, 로그인, 예약 방법",
+      "전화·메신저 예약 병행 시작",
+      "첫 주 매일 오류 로그 확인과 문의 수집",
+      "주간 회고: 문의와 불만을 분류하고 수정 항목 정하기",
+      "지표 측정 시작(위 표)",
+      "수정 사항 배포와 회원 공지",
+      "파일럿 회원 만족도 확인(간단한 설문 또는 인터뷰)"],
+     gate:["2주 연속 지표 목표 달성","치명적 문의 0건","스튜디오가 '계속 쓰겠다'고 확인했다"]},
+    {id:"p6",name:"확대 운영",weeks:"약 4주",type:"live",tag:"실사용 준비",goal:"스튜디오 5~10곳으로 늘리면서 운영 체계를 만듭니다.",
+     items:[
+      "스튜디오 온보딩 체크리스트와 사용 가이드 작성",
+      "고객 문의 창구와 응대 기준 정하기",
+      "모니터링 대시보드와 장애 알림 연결",
+      "수강생이 많은 수업, 오픈이 몰리는 수업 부하 재점검",
+      "요금제와 정산 방식 확정",
+      "병행 운영하던 전화·메신저 예약 단계적 종료"],
+     gate:["지표가 유지된다","운영 인력으로 문의 대응이 가능하다"]},
+    {id:"p7",name:"정식 출시",weeks:"약 1~2주",type:"live",tag:"실사용",goal:"누구나 쓸 수 있게 공개하고 개선을 이어갑니다.",
+     items:[
+      "앱스토어 심사와 배포, 또는 웹 공개",
+      "이용약관과 개인정보처리방침 게시",
+      "출시 공지와 기존 회원 안내",
+      "출시 후 4주 주간 지표 점검",
+      "월간 개선 회의 시작",
+      "다음 개선(P2) 계획: 결제, 캘린더 구독, 관리자 대시보드"],
+     gate:["출시 후 4주간 지표가 유지된다"]}
+  ];
+
+  var $=function(id){return document.getElementById(id)};
+  var done={}, db=null, col=null, writable=true, firstSnap=true;
+  var rows=[]; // {id,phase,text,gate,el,input}
+
+  function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
+
+  function setStatus(msg){var s=$('status');if(msg){s.textContent=msg;s.hidden=false}else s.hidden=true}
+
+  function buildItem(phase,id,text,isGate){
+    var li=el('li','item'+(isGate?' gate-item':''));
+    var lab=el('label');
+    var inp=document.createElement('input');inp.type='checkbox';inp.id='c-'+id;
+    var box=el('span','box');box.setAttribute('aria-hidden','true');
+    var txt=el('span','txt',text);
+    lab.appendChild(inp);lab.appendChild(box);lab.appendChild(txt);li.appendChild(lab);
+    var row={id:id,phase:phase.id,text:text,gate:isGate,el:li,input:inp};
+    rows.push(row);
+    inp.addEventListener('change',function(){toggle(row)});
+    return li;
+  }
+
+  function toggle(row){
+    var want=row.input.checked;
+    done[row.id]=want; refresh();
+    if(!col){setStatus('저장소에 연결되지 않아 이 화면에서만 표시됩니다. 새로고침하면 사라집니다.');return}
+    row.input.disabled=true;
+    var p=want?col.doc(row.id).set({done:true,at:Date.now()}):col.doc(row.id).delete();
+    p.then(function(){row.input.disabled=false}).catch(function(e){
+      row.input.disabled=false;
+      done[row.id]=!want; row.input.checked=!want; refresh();
+      if(e&&e.code==='invalid_argument'){writable=false;setStatus('체크를 저장할 권한이 없습니다. 소유자에게 Contributor 이상 권한을 요청하세요. (보기만 가능)');lockAll()}
+      else setStatus('저장하지 못했습니다. 잠시 후 다시 눌러 주세요.');
+    });
+  }
+
+  function lockAll(){rows.forEach(function(r){r.input.disabled=true})}
+
+  function build(){
+    var host=$('phases'), stages=$('stages');
+    PHASES.forEach(function(ph,i){
+      var d=document.createElement('details');d.id='ph-'+ph.id;
+      var s=document.createElement('summary');
+      var h=el('h3',null,(i+1)+'. '+ph.name);
+      var cnt=el('span','cnt','0/0');cnt.id='cnt-'+ph.id;
+      var meta=el('div','meta');
+      meta.appendChild(el('span','tag '+(ph.type==='test'?'test':ph.type==='live'?'live':''),ph.tag));
+      meta.appendChild(el('span','note',ph.weeks));
+      var mini=el('div','bar mini');var mi=document.createElement('i');mi.id='mi-'+ph.id;mini.appendChild(mi);
+      s.appendChild(h);s.appendChild(cnt);s.appendChild(meta);s.appendChild(mini);
+      d.appendChild(s);
+      var b=el('div','body');
+      b.appendChild(el('p','goal',ph.goal));
+      var ul=el('ul','list');
+      ph.items.forEach(function(t,k){ul.appendChild(buildItem(ph,ph.id+'-t'+(k+1),t,false))});
+      b.appendChild(ul);
+      var g=el('div','gate');g.appendChild(el('h4',null,'다음 단계로 넘어가는 조건'));
+      var gu=el('ul','list');
+      ph.gate.forEach(function(t,k){gu.appendChild(buildItem(ph,ph.id+'-g'+(k+1),t,true))});
+      g.appendChild(gu);b.appendChild(g);d.appendChild(b);host.appendChild(d);
+      var st=el('button','stage');st.type='button';
+      var fill=el('i','fill');fill.id='sf-'+ph.id;
+      var l1=el('span',null,(i+1)+'. '+ph.name);var l2=el('span','pct','0%');l2.id='sp-'+ph.id;
+      st.appendChild(fill);st.appendChild(l1);st.appendChild(l2);
+      st.addEventListener('click',function(){d.open=true;d.scrollIntoView({behavior:'smooth',block:'start'})});
+      stages.appendChild(st);
+    });
+  }
+
+  function refresh(){
+    var total=rows.length,n=0,nextRow=null;
+    rows.forEach(function(r){
+      var v=!!done[r.id];r.input.checked=v;r.el.classList.toggle('done',v);
+      if(v)n++;else if(!nextRow)nextRow=r;
+    });
+    var pct=total?Math.round(n/total*100):0;
+    $('pct').textContent=pct+'%';$('count').textContent=n+' / '+total+' 완료';$('bar').style.width=pct+'%';
+    PHASES.forEach(function(ph){
+      var pr=rows.filter(function(r){return r.phase===ph.id});
+      var pd=pr.filter(function(r){return done[r.id]}).length;
+      var pp=pr.length?Math.round(pd/pr.length*100):0;
+      $('cnt-'+ph.id).textContent=pd+'/'+pr.length;
+      $('mi-'+ph.id).style.width=pp+'%';
+      $('sf-'+ph.id).style.width=pp+'%';
+      $('sp-'+ph.id).textContent=pp+'%';
+    });
+    var cur=nextRow?PHASES.filter(function(p){return p.id===nextRow.phase})[0]:null;
+    $('next').textContent=nextRow?(cur.name+' · '+nextRow.text):'모든 항목을 마쳤습니다.';
+    var left=PHASES.filter(function(p){return rows.some(function(r){return r.phase===p.id&&!done[r.id]})});
+    $('eta').textContent=left.length?('남은 단계 '+left.length+'개'):'';
+  }
+
+  build();refresh();
+  // 첫 미완료 단계를 펼침
+  function openCurrent(){
+    var first=null;
+    for(var i=0;i<rows.length;i++){if(!done[rows[i].id]){first=rows[i].phase;break}}
+    var d=document.getElementById('ph-'+(first||PHASES[PHASES.length-1].id));if(d)d.open=true;
+  }
+  openCurrent();
+
+  $('toggleDone').addEventListener('click',function(){
+    var on=this.getAttribute('aria-pressed')!=='true';
+    this.setAttribute('aria-pressed',on?'true':'false');
+    $('phases').classList.toggle('hidden-done',on);
+    this.textContent=on?'완료 항목 보이기':'완료 항목 숨기기';
+  });
+  $('toggleAll').addEventListener('click',function(){
+    var ds=document.querySelectorAll('#phases details');
+    var anyClosed=Array.prototype.some.call(ds,function(d){return !d.open});
+    Array.prototype.forEach.call(ds,function(d){d.open=anyClosed});
+    this.textContent=anyClosed?'모두 접기':'모두 펼치기';
+  });
+
+  // 저장소 연결: 한 번만 구독
+  var timer=setTimeout(function(){setStatus('저장된 체크를 아직 불러오지 못했습니다. 표시가 최신이 아닐 수 있습니다.')},10000);
+  (window.claude&&window.claude.use?window.claude.use('db'):Promise.resolve(null)).then(function(d){
+    if(!d){clearTimeout(timer);setStatus('저장소에 연결되지 않아 체크가 저장되지 않습니다. 이 화면에서만 표시됩니다.');return}
+    db=d;col=db.collection('progress');
+    col.onSnapshot(function(snap){
+      if(!snap.metadata.fromCache){clearTimeout(timer);if(!writable)return;setStatus('')}
+      var m={};snap.docs.forEach(function(x){var v=x.data();if(v&&v.done)m[x.id]=true});
+      done=m;refresh();
+      if(firstSnap&&!snap.metadata.fromCache){firstSnap=false;openCurrent()}
+    },function(e){
+      clearTimeout(timer);
+      setStatus(e&&e.code==='revoked'?'접근 권한이 바뀌어 저장된 체크를 볼 수 없습니다.':'저장된 체크를 불러오지 못했습니다.');
+    });
+  }).catch(function(){clearTimeout(timer);setStatus('저장소에 연결되지 않아 체크가 저장되지 않습니다.')});
+})();
+</script>
