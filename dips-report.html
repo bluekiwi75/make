@@ -53,6 +53,11 @@ code{font-family:var(--mono);font-size:13px;background:var(--card);border:1px so
 .phase{display:grid;grid-template-columns:90px minmax(0,1fr);gap:14px;padding:14px 0;border-top:1px solid var(--line)}
 .phase .t{font-family:var(--mono);font-size:13px;color:var(--mute)}
 ul.q{padding-left:18px;margin:0}ul.q li{margin-bottom:6px}
+.tts{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:18px}
+.tts button,.tts select{font:inherit;font-size:14px;color:var(--fg);background:var(--card);border:1px solid var(--line);padding:8px 14px;cursor:pointer}
+.tts button.on{background:var(--m);border-color:var(--m);color:#fff}
+.tts button:focus-visible,.tts select:focus-visible{outline:2px solid var(--c);outline-offset:2px}
+.tts .st{font-size:13px;color:var(--mute)}
 @media(max-width:680px){.zones,.cols{grid-template-columns:1fr}.phase{grid-template-columns:1fr;gap:2px}}
 @media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
 </style>
@@ -64,6 +69,12 @@ ul.q{padding-left:18px;margin:0}ul.q li{margin-bottom:6px}
   <div class="eyebrow">WizHome · 프로젝트 DIPS</div>
   <h1>딮스(DIPS)<br>설계 리포트</h1>
   <p class="lead" style="margin-top:14px">회원은 가벼운 미리보기로 편집하고, 인쇄용 결과물은 로컬 서버가 2TB 원본으로 만들어 보내주는 구조의 검토 결과입니다.</p>
+  <div class="tts" id="tts" hidden>
+    <button type="button" id="tts-btn">▶ 음성으로 듣기</button>
+    <label class="st" for="tts-rate">속도</label>
+    <select id="tts-rate"><option value="0.9">느리게</option><option value="1.05" selected>보통</option><option value="1.25">빠르게</option></select>
+    <span class="st" id="tts-st" aria-live="polite"></span>
+  </div>
 </header>
 
 <div class="note">
@@ -187,3 +198,46 @@ ul.q{padding-left:18px;margin:0}ul.q li{margin-bottom:6px}
 </section>
 
 </div>
+
+<script>
+(function(){
+  var ss=window.speechSynthesis;
+  if(!ss||typeof SpeechSynthesisUtterance==='undefined')return;
+  var box=document.getElementById('tts'),btn=document.getElementById('tts-btn'),
+      rate=document.getElementById('tts-rate'),st=document.getElementById('tts-st');
+  box.hidden=false;
+  var playing=false,token=0;
+  function chunks(){
+    var out=[],nodes=document.querySelectorAll('header h1,header .lead,.note,section');
+    nodes.forEach(function(n){
+      if(n.tagName==='SECTION'&&n.querySelector('.note'))return;
+      var t=(n.innerText||'').replace(/\s*\n\s*/g,'. ').replace(/\.\s*\./g,'.');
+      t.split(/(?<=[.?!])\s+/).forEach(function(s){
+        s=s.trim();while(s.length>160){out.push(s.slice(0,160));s=s.slice(160)}
+        if(s)out.push(s);
+      });
+    });
+    return out;
+  }
+  function stop(){token++;ss.cancel();playing=false;btn.classList.remove('on');btn.textContent='▶ 음성으로 듣기';st.textContent=''}
+  function play(){
+    var list=chunks(),my=++token,i=0;
+    playing=true;btn.classList.add('on');btn.textContent='■ 멈추기';
+    var voices=ss.getVoices().filter(function(v){return /^ko/i.test(v.lang)});
+    function next(){
+      if(my!==token)return;
+      if(i>=list.length){stop();st.textContent='끝';return}
+      var u=new SpeechSynthesisUtterance(list[i]);
+      u.lang='ko-KR';u.rate=parseFloat(rate.value);
+      if(voices[0])u.voice=voices[0];
+      st.textContent=(i+1)+' / '+list.length;
+      u.onend=function(){i++;next()};
+      u.onerror=function(){if(my===token){stop();st.textContent='이 기기에서 음성을 재생할 수 없습니다'}};
+      ss.speak(u);
+    }
+    next();
+  }
+  btn.addEventListener('click',function(){playing?stop():play()});
+  window.addEventListener('pagehide',stop);
+})();
+</script>
