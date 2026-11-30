@@ -1,0 +1,13 @@
+{
+  "name": "studiomate-mvp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node src/index.js",
+    "seed": "node src/seed.js",
+    "test": "bash test/run.sh"
+  },
+  "dependencies": { "pg": "^8.13.0" }
+}

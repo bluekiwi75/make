@@ -1,0 +1,256 @@
+import http from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { sign, verify, normalizePhone } from './auth.js';
+import { ApiError, toResponse } from './errors.js';
+
+const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css' };
+const TOKEN_DAYS = 30;
+
+export function createServer(pool, { secret, otpMode = 'off', tz = 'Asia/Seoul' } = {}) {
+  if (!secret) throw new Error('secret is required');
+  const routes = [];
+  const route = (method, pattern, handler, { auth = true, admin = false } = {}) =>
+    routes.push({ method, re: new RegExp(`^${pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`), handler, auth, admin });
+
+  const q = (sql, params) => pool.query(sql, params).then((r) => r.rows);
+  const need = (cond) => { if (!cond) throw new ApiError('BAD_REQUEST'); };
+  const isUuid = (s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s ?? '');
+
+  // 문자 인증: 업체 연동 전에는 otpMode='dev'에서만 000000 을 받는다.
+  function checkCode(code) {
+    if (otpMode !== 'dev') throw new ApiError('OTP_NOT_CONFIGURED');
+    if (code !== '000000') throw new ApiError('BAD_CODE');
+  }
+  const issue = (m) => sign({ sub: m.id, studio: m.studio_id, role: m.role,
+    exp: Math.floor(Date.now() / 1000) + TOKEN_DAYS * 86400 }, secret);
+
+  /* ---------- 인증 ---------- */
+  route('POST', '/auth/signup', async ({ body }) => {
+    need(isUuid(body.studioId) && body.name?.trim() && body.phone);
+    checkCode(body.code);
+    const phone = normalizePhone(body.phone);
+    need(phone.length >= 9);
+    const studio = await q('select id from studios where id = $1', [body.studioId]);
+    if (!studio.length) throw new ApiError('NOT_FOUND');
+    const dup = await q('select 1 from members where studio_id = $1 and phone = $2', [body.studioId, phone]);
+    if (dup.length) throw new ApiError('PHONE_TAKEN');
+    const [m] = await q(`insert into members (studio_id, name, phone) values ($1, $2, $3)
+                         returning id, studio_id, role, name`, [body.studioId, body.name.trim(), phone]);
+    return { status: 201, body: { token: issue(m), name: m.name, role: m.role } };
+  }, { auth: false });
+
+  route('POST', '/auth/login', async ({ body }) => {
+    need(body.phone);
+    checkCode(body.code);
+    const rows = await q('select id, studio_id, role, name from members where phone = $1 order by created_at limit 2',
+      [normalizePhone(body.phone)]);
+    if (!rows.length) throw new ApiError('NO_MEMBER');
+    return { body: { token: issue(rows[0]), name: rows[0].name, role: rows[0].role } };
+  }, { auth: false });
+
+  /* ---------- 회원 ---------- */
+  route('GET', '/classes', async ({ user, query }) => {
+    const from = query.get('from') || new Date().toISOString();
+    const to = query.get('to') || new Date(Date.now() + 7 * 864e5).toISOString();
+    need(!isNaN(Date.parse(from)) && !isNaN(Date.parse(to)));
+    const rows = await q(`
+      select c.id, c.name, c.instructor, c.starts_at, c.ends_at, c.capacity, c.confirmed_count,
+             c.cancel_cutoff_minutes,
+             (select count(*)::int from reservations w where w.class_id = c.id and w.status = 'WAITLISTED') as waitlist_count,
+             r.id as my_reservation_id, r.status as my_status
+      from classes c
+      left join reservations r on r.class_id = c.id and r.member_id = $1 and r.status in ('CONFIRMED','WAITLISTED')
+      where c.studio_id = $2 and c.starts_at >= $3 and c.starts_at < $4
+      order by c.starts_at`, [user.sub, user.studio, from, to]);
+    return { body: { classes: rows.map(classDto) } };
+  });
+
+  route('POST', '/reservations', async ({ user, body, headers }) => {
+    const idem = headers['idempotency-key'];
+    need(idem && idem.length <= 100 && isUuid(body.classId));
+    const prior = await q('select 1 from reservations where member_id = $1 and idem_key = $2', [user.sub, idem]);
+    const [r] = await q('select * from reserve_class($1, $2, $3)', [user.sub, body.classId, idem]);
+    return { status: prior.length ? 200 : 201, body: {
+      reservationId: r.reservation_id, status: r.status,
+      ...(r.status === 'WAITLISTED' ? { waitlistPosition: r.waitlist_position } : {}) } };
+  });
+
+  route('DELETE', '/reservations/:id', async ({ user, params }) => {
+    need(isUuid(params.id));
+    const [r] = await q('select * from cancel_reservation($1, $2, false)', [user.sub, params.id]);
+    return { body: { status: r.status, refunded: r.refunded, promotedReservationId: r.promoted_reservation } };
+  });
+
+  route('GET', '/me/reservations', async ({ user, query }) => {
+    const tab = query.get('tab') || 'upcoming';
+    const where = {
+      upcoming: `r.status in ('CONFIRMED','WAITLISTED') and c.starts_at > now()`,
+      past: `r.status = 'CONFIRMED' and c.starts_at <= now()`,
+      canceled: `r.status = 'CANCELED'`,
+    }[tab];
+    need(where);
+    const rows = await q(`
+      select r.id, r.status, r.canceled_at, c.id as class_id, c.name, c.instructor, c.starts_at, c.cancel_cutoff_minutes,
+        case when r.status = 'WAITLISTED' then
+          (select count(*)::int from reservations w where w.class_id = r.class_id
+             and w.status = 'WAITLISTED' and w.waitlist_seq <= r.waitlist_seq) end as waitlist_position
+      from reservations r join classes c on c.id = r.class_id
+      where r.member_id = $1 and ${where}
+      order by c.starts_at ${tab === 'upcoming' ? 'asc' : 'desc'} limit 100`, [user.sub]);
+    return { body: { reservations: rows.map((r) => ({
+      id: r.id, status: r.status, classId: r.class_id, name: r.name, instructor: r.instructor,
+      startsAt: r.starts_at, cancelCutoffMinutes: r.cancel_cutoff_minutes,
+      ...(r.waitlist_position ? { waitlistPosition: r.waitlist_position } : {}),
+      ...(r.canceled_at ? { canceledAt: r.canceled_at } : {}) })) } };
+  });
+
+  route('GET', '/me/pass', async ({ user }) => {
+    const rows = await q(`select pass_id, name, expires_on, remaining from pass_balance
+                          where member_id = $1 and expires_on >= current_date and starts_on <= current_date
+                          order by expires_on`, [user.sub]);
+    return { body: { totalRemaining: rows.reduce((a, r) => a + r.remaining, 0),
+      passes: rows.map((r) => ({ id: r.pass_id, name: r.name, expiresOn: r.expires_on, remaining: r.remaining })) } };
+  });
+
+  /* ---------- 관리자 ---------- */
+  const A = { admin: true };
+
+  route('POST', '/admin/classes', async ({ user, body }) => {
+    need(body.name?.trim() && body.instructor?.trim() && Number.isInteger(body.capacity) && body.capacity > 0);
+    need(!isNaN(Date.parse(body.startsAt)) && !isNaN(Date.parse(body.endsAt)));
+    const cutoff = body.cancelCutoffMinutes ?? 120;
+    need(Number.isInteger(cutoff) && cutoff >= 0);
+    const [c] = await q(`insert into classes (studio_id, name, instructor, starts_at, ends_at, capacity, cancel_cutoff_minutes)
+                         values ($1,$2,$3,$4,$5,$6,$7) returning *`,
+      [user.studio, body.name.trim(), body.instructor.trim(), body.startsAt, body.endsAt, body.capacity, cutoff]);
+    return { status: 201, body: classDto(c) };
+  }, A);
+
+  route('PATCH', '/admin/classes/:id', async ({ user, params, body }) => {
+    need(isUuid(params.id));
+    const client = await pool.connect();
+    try {
+      await client.query('begin');
+      const { rows: [c] } = await client.query('select * from classes where id = $1 and studio_id = $2 for update',
+        [params.id, user.studio]);
+      if (!c) throw new ApiError('NOT_FOUND');
+      const next = {
+        name: body.name ?? c.name, instructor: body.instructor ?? c.instructor,
+        starts_at: body.startsAt ?? c.starts_at, ends_at: body.endsAt ?? c.ends_at,
+        capacity: body.capacity ?? c.capacity,
+      };
+      need(Number.isInteger(next.capacity) && next.capacity > 0);
+      if (next.capacity < c.confirmed_count) throw new ApiError('CAPACITY_BELOW_CONFIRMED');
+      await client.query(`update classes set name=$2, instructor=$3, starts_at=$4, ends_at=$5, capacity=$6 where id=$1`,
+        [c.id, next.name, next.instructor, next.starts_at, next.ends_at, next.capacity]);
+      const { rows: [f] } = await client.query('select fill_open_seats($1) as n', [c.id]);
+      const { rows: [out] } = await client.query('select * from classes where id = $1', [c.id]);
+      await client.query('commit');
+      return { body: { ...classDto(out), promoted: f.n } };
+    } catch (e) { await client.query('rollback').catch(() => {}); throw e; }
+    finally { client.release(); }
+  }, A);
+
+  route('GET', '/admin/classes/today', async ({ user }) => {
+    const rows = await q(`
+      select c.*, (select count(*)::int from reservations w where w.class_id = c.id and w.status = 'WAITLISTED') as waitlist_count
+      from classes c
+      where c.studio_id = $1
+        and (c.starts_at at time zone $2)::date = (now() at time zone $2)::date
+      order by c.starts_at`, [user.studio, tz]);
+    return { body: { classes: rows.map(classDto) } };
+  }, A);
+
+  route('GET', '/admin/classes/:id/reservations', async ({ user, params }) => {
+    need(isUuid(params.id));
+    const rows = await q(`
+      select r.id, r.status, r.waitlist_seq, m.name, m.phone
+      from reservations r join members m on m.id = r.member_id join classes c on c.id = r.class_id
+      where r.class_id = $1 and c.studio_id = $2 and r.status in ('CONFIRMED','WAITLISTED')
+      order by r.status, r.waitlist_seq, r.requested_at`, [params.id, user.studio]);
+    return { body: { reservations: rows.map((r) => ({ id: r.id, status: r.status, name: r.name, phone: r.phone })) } };
+  }, A);
+
+  route('GET', '/admin/members', async ({ user }) => {
+    const rows = await q(`select m.id, m.name, m.phone, m.role, coalesce(sum(b.remaining), 0)::int as remaining
+                          from members m left join pass_balance b on b.member_id = m.id and b.expires_on >= current_date
+                          where m.studio_id = $1 group by m.id order by m.name`, [user.studio]);
+    return { body: { members: rows } };
+  }, A);
+
+  route('POST', '/admin/members/:id/passes', async ({ user, params, body }) => {
+    need(isUuid(params.id) && body.name?.trim() && Number.isInteger(body.count) && body.count > 0);
+    need(/^\d{4}-\d{2}-\d{2}$/.test(body.expiresOn ?? ''));
+    const m = await q('select 1 from members where id = $1 and studio_id = $2', [params.id, user.studio]);
+    if (!m.length) throw new ApiError('NOT_FOUND');
+    const [r] = await q('select grant_pass($1, $2, $3, $4) as id', [params.id, body.name.trim(), body.count, body.expiresOn]);
+    return { status: 201, body: { passId: r.id } };
+  }, A);
+
+  route('DELETE', '/admin/reservations/:id', async ({ user, params }) => {
+    need(isUuid(params.id));
+    const own = await q(`select r.member_id from reservations r join classes c on c.id = r.class_id
+                         where r.id = $1 and c.studio_id = $2`, [params.id, user.studio]);
+    if (!own.length) throw new ApiError('RESERVATION_NOT_FOUND');
+    const [r] = await q('select * from cancel_reservation($1, $2, true)', [own[0].member_id, params.id]);
+    return { body: { status: r.status, refunded: r.refunded, promotedReservationId: r.promoted_reservation } };
+  }, A);
+
+  /* ---------- 서버 ---------- */
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://x');
+    const send = (status, body) => {
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const rt = routes.find((r) => r.method === req.method && r.re.test(url.pathname));
+      if (!rt) {
+        if (req.method === 'GET') {
+          const name = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+          const file = path.normalize(path.join(PUBLIC, name));
+          if (file.startsWith(PUBLIC + path.sep) && TYPES[path.extname(file)]) {
+            try {
+              const data = await readFile(file);
+              res.writeHead(200, { 'content-type': TYPES[path.extname(file)] }); return res.end(data);
+            } catch { /* 없으면 404 */ }
+          }
+        }
+        return send(404, { code: 'NOT_FOUND', message: '찾을 수 없어요' });
+      }
+      let user = null;
+      if (rt.auth) {
+        user = verify((req.headers.authorization || '').replace(/^Bearer /, ''), secret);
+        if (!user) throw new ApiError('UNAUTHORIZED');
+        if (rt.admin && user.role !== 'admin') throw new ApiError('FORBIDDEN');
+      }
+      let body = {};
+      if (req.method === 'POST' || req.method === 'PATCH') {
+        let raw = ''; for await (const ch of req) { raw += ch; if (raw.length > 64e3) throw new ApiError('BAD_REQUEST'); }
+        try { body = raw ? JSON.parse(raw) : {}; } catch { throw new ApiError('BAD_REQUEST'); }
+        if (body === null || typeof body !== 'object') throw new ApiError('BAD_REQUEST');
+      }
+      const out = await rt.handler({ user, body, params: rt.re.exec(url.pathname).groups ?? {},
+        query: url.searchParams, headers: req.headers });
+      send(out.status ?? 200, out.body);
+    } catch (e) {
+      const r = toResponse(e);
+      if (r.status === 500) console.error(e);
+      send(r.status, r.body);
+    }
+  });
+  return server;
+}
+
+function classDto(c) {
+  return {
+    id: c.id, name: c.name, instructor: c.instructor,
+    startsAt: c.starts_at, endsAt: c.ends_at, capacity: c.capacity,
+    confirmedCount: c.confirmed_count, cancelCutoffMinutes: c.cancel_cutoff_minutes,
+    ...(c.waitlist_count != null ? { waitlistCount: c.waitlist_count } : {}),
+    ...('my_status' in c ? { myStatus: c.my_status ?? null, myReservationId: c.my_reservation_id ?? null } : {}),
+  };
+}

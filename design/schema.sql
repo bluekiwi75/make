@@ -101,17 +101,23 @@ begin
   return v_id;
 end $$;
 
--- 사용할 수 있는 수강권 한 장을 잠그고 돌려준다. 만료가 가까운 것부터. 없으면 null.
+-- 사용할 수 있는 수강권 한 장을 돌려준다. 만료가 가까운 것부터. 없으면 null.
+-- 먼저 회원의 수강권 행을 모두 잠근 뒤(기다리던 요청은 앞 요청이 끝난 다음에 이어짐),
+-- 별도 문장으로 잔여를 계산한다. 잠금과 계산을 한 문장에 쓰면 기다린 쪽이 예전 잔액을 봐서
+-- 같은 회원이 마지막 1회로 두 수업을 동시에 예약할 수 있다.
 create function lock_usable_pass(p_member uuid) returns uuid
-language sql as $$
-  select p.id from passes p
+language plpgsql as $$
+declare v uuid;
+begin
+  perform 1 from passes where member_id = p_member order by id for update;
+  select p.id into v from passes p
   where p.member_id = p_member
     and p.starts_on <= current_date and p.expires_on >= current_date
     and (select coalesce(sum(delta), 0) from pass_ledger l where l.pass_id = p.id) > 0
   order by p.expires_on, p.created_at
-  limit 1
-  for update of p
-$$;
+  limit 1;
+  return v;
+end $$;
 
 -- 예약. 수업 행을 잠가서 정원 판정을 한 줄로 세운다.
 -- 오류는 예외 메시지로 돌려준다: CLASS_NOT_FOUND, CLASS_STARTED, ALREADY_RESERVED, NO_PASS, WRONG_STUDIO
@@ -225,4 +231,32 @@ begin
   end if;
 
   return query select 'CANCELED'::text, v_refund, v_promoted;
+end $$;
+
+-- 정원을 늘렸을 때처럼 빈자리가 생기면 대기자를 순서대로 승급한다. 승급한 인원을 돌려준다.
+-- 수강권이 없는 대기자는 건너뛴다.
+create function fill_open_seats(p_class uuid) returns int
+language plpgsql as $$
+declare
+  c classes%rowtype;
+  w reservations%rowtype;
+  v_pass uuid;
+  n int := 0;
+begin
+  select * into c from classes where id = p_class for update;
+  if not found then raise exception 'CLASS_NOT_FOUND'; end if;
+  for w in select * from reservations x
+           where x.class_id = c.id and x.status = 'WAITLISTED' order by x.waitlist_seq
+  loop
+    exit when c.confirmed_count + n >= c.capacity;
+    v_pass := lock_usable_pass(w.member_id);
+    if v_pass is not null then
+      update reservations set status = 'CONFIRMED', waitlist_seq = null, pass_id = v_pass
+        where id = w.id;
+      insert into pass_ledger (pass_id, type, delta, reservation_id) values (v_pass, 'USE', -1, w.id);
+      n := n + 1;
+    end if;
+  end loop;
+  update classes set confirmed_count = confirmed_count + n where id = c.id;
+  return n;
 end $$;

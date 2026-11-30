@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>스튜디오메이트</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700&display=swap">
+<style id="css"></style></head>
+<body><div class="wrap" id="app"></div><nav class="nav" id="nav" hidden></nav>
+<script type="module">
+import { $, el, api, getToken, setToken, fmtTime, fmtDay, dayKey, toast, baseCss } from './common.js';
+$('#css').textContent = baseCss;
+const app = $('#app'), nav = $('#nav');
+const state = { tab: 'classes', day: null, classes: [], pass: null, busy: new Set() };
+const studio = new URLSearchParams(location.search).get('studio') || (() => { try { return localStorage.getItem('studiomate.studio'); } catch { return null; } })();
+if (studio) try { localStorage.setItem('studiomate.studio', studio); } catch {}
+
+/* ---------- 로그인 / 가입 ---------- */
+function renderLogin() {
+  nav.hidden = true; app.replaceChildren();
+  app.appendChild(el('h1', null, '스튜디오메이트'));
+  const form = el('form'); form.style.cssText = 'display:flex;flex-direction:column;gap:12px';
+  let signup = false;
+  const phone = Object.assign(el('input'), { type: 'tel', id: 'phone', autocomplete: 'tel', placeholder: '010-0000-0000' });
+  const name = Object.assign(el('input'), { id: 'name', autocomplete: 'name', placeholder: '이름' });
+  const code = Object.assign(el('input'), { id: 'code', inputMode: 'numeric', placeholder: '인증번호 6자리' });
+  const wrapName = el('label', null, '이름'); wrapName.append(name); wrapName.hidden = true;
+  const l1 = el('label', null, '휴대폰 번호'); l1.append(phone);
+  const l2 = el('label', null, '인증번호'); l2.append(code);
+  const go = el('button', null, '로그인'); go.type = 'submit';
+  const sw = el('button', 'ghost', studio ? '처음이세요? 가입하기' : ''); sw.type = 'button'; sw.hidden = !studio;
+  sw.onclick = () => { signup = !signup; wrapName.hidden = !signup; go.textContent = signup ? '가입하기' : '로그인'; sw.textContent = signup ? '이미 가입했어요' : '처음이세요? 가입하기'; };
+  form.append(l1, wrapName, l2, go, sw);
+  form.onsubmit = async (e) => {
+    e.preventDefault(); go.disabled = true;
+    try {
+      const r = signup ? await api('POST', '/auth/signup', { studioId: studio, name: name.value, phone: phone.value, code: code.value })
+                       : await api('POST', '/auth/login', { phone: phone.value, code: code.value });
+      setToken(r.token); start();
+    } catch (err) { toast(err.message, 'bad'); } finally { go.disabled = false; }
+  };
+  app.append(form);
+  if (!studio) app.append(el('p', 'muted', '스튜디오에서 받은 링크로 들어와야 가입할 수 있어요.'));
+}
+
+/* ---------- 수업 ---------- */
+async function loadClasses() {
+  const from = new Date(); from.setHours(0, 0, 0, 0);
+  const to = new Date(+from + 7 * 864e5);
+  const [c, p] = await Promise.all([api('GET', `/classes?from=${from.toISOString()}&to=${to.toISOString()}`), api('GET', '/me/pass')]);
+  state.classes = c.classes; state.pass = p;
+  if (!state.day) state.day = dayKey(new Date().toISOString());
+}
+
+function renderClasses() {
+  app.replaceChildren(el('h1', null, '수업 예약'));
+  const pb = el('div', 'passbar'); pb.append(el('span', null, '남은 수강 횟수'), el('b', null, `${state.pass.totalRemaining}회`)); app.append(pb);
+  const days = [...new Map(Array.from({ length: 7 }, (_, i) => { const d = new Date(Date.now() + i * 864e5).toISOString(); return [dayKey(d), d]; }))];
+  const tabs = el('div', 'tabs'); tabs.setAttribute('role', 'tablist');
+  for (const [k, iso] of days) { const b = el('button', 'tab', fmtDay(iso)); b.role = 'tab'; b.setAttribute('aria-selected', String(k === state.day)); b.onclick = () => { state.day = k; renderClasses(); }; tabs.append(b); }
+  app.append(tabs);
+  const list = state.classes.filter((c) => dayKey(c.startsAt) === state.day);
+  if (!list.length) return app.append(el('p', 'empty', '이 날은 수업이 없어요.'));
+  for (const c of list) app.append(classCard(c));
+}
+
+function classCard(c) {
+  const card = el('div', 'card'); const over = new Date(c.startsAt) <= new Date();
+  card.append(el('span', 'time', fmtTime(c.startsAt)));
+  const mid = el('div'); mid.append(el('div', 'nm', c.name),
+    el('div', 'sub', `${c.instructor} · ${c.confirmedCount >= c.capacity ? `정원 마감${c.waitlistCount ? `, 대기 ${c.waitlistCount}명` : ''}` : `잔여 ${c.capacity - c.confirmedCount}석`}`));
+  card.append(mid);
+  const slot = el('div');
+  if (over) slot.append(el('span', 'chip gray', '종료'));
+  else if (c.myStatus === 'CONFIRMED') slot.append(el('span', 'chip', '예약됨'));
+  else if (c.myStatus === 'WAITLISTED') slot.append(el('span', 'chip warn', '대기 중'));
+  else { const full = c.confirmedCount >= c.capacity; const b = el('button', full ? 'warn' : '', full ? '대기' : '예약');
+    b.disabled = state.busy.has(c.id); if (b.disabled) b.textContent = '처리 중…';
+    b.onclick = () => reserve(c); slot.append(b); }
+  card.append(slot); return card;
+}
+
+async function reserve(c) {
+  state.busy.add(c.id); renderClasses();                       // 처리 중: 아직 예약된 것이 아님
+  try {
+    const r = await api('POST', '/reservations', { classId: c.id }, { 'idempotency-key': crypto.randomUUID() });
+    toast(r.status === 'CONFIRMED' ? '예약 완료' : `대기 ${r.waitlistPosition}번으로 등록했어요`);
+  } catch (e) { toast(e.code === 'NO_PASS' ? '사용할 수 있는 수강권이 없어요. 스튜디오에 문의해 주세요.' : e.message, 'bad'); }
+  finally { state.busy.delete(c.id); await refresh(); }         // 화면은 서버 상태로 다시 그림
+}
+
+/* ---------- 내 예약 ---------- */
+async function renderMine(tab = 'upcoming') {
+  app.replaceChildren(el('h1', null, '내 예약'));
+  const tabs = el('div', 'tabs'); tabs.setAttribute('role', 'tablist');
+  for (const [k, t] of [['upcoming', '예정'], ['past', '지난'], ['canceled', '취소']]) {
+    const b = el('button', 'tab', t); b.role = 'tab'; b.setAttribute('aria-selected', String(k === tab)); b.onclick = () => renderMine(k); tabs.append(b); }
+  app.append(tabs);
+  let rs; try { rs = (await api('GET', '/me/reservations?tab=' + tab)).reservations; } catch (e) { return toast(e.message, 'bad'); }
+  if (!rs.length) return app.append(el('p', 'empty', tab === 'upcoming' ? '예정된 수업이 없어요.' : '내역이 없어요.'));
+  for (const r of rs) {
+    const card = el('div', 'card'); card.append(el('span', 'time', fmtDay(r.startsAt) + ' ' + fmtTime(r.startsAt)));
+    const mid = el('div'); mid.append(el('div', 'nm', r.name), el('div', 'sub', r.instructor)); card.append(mid);
+    card.append(el('span', 'chip ' + (r.status === 'WAITLISTED' ? 'warn' : r.status === 'CANCELED' ? 'gray' : ''),
+      r.status === 'WAITLISTED' ? `대기 ${r.waitlistPosition}번` : r.status === 'CANCELED' ? '취소됨' : tab === 'past' ? '참석' : '확정'));
+    if (tab === 'upcoming') card.append(cancelBox(r));
+    app.append(card);
+  }
+}
+
+function cancelBox(r) {
+  const box = el('div', 'full'); box.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;align-items:center';
+  const b = el('button', 'ghost', r.status === 'WAITLISTED' ? '대기 취소' : '취소'); box.append(b);
+  b.onclick = () => {
+    const free = new Date(r.startsAt) - Date.now() >= r.cancelCutoffMinutes * 60000;
+    const msg = el('span', 'muted', r.status === 'WAITLISTED' || free ? '취소할까요?' : `시작 ${r.cancelCutoffMinutes / 60}시간 전이 지나 수강 횟수가 돌아오지 않아요. 취소할까요?`);
+    const yes = el('button', 'bad', '취소하기'), no = el('button', 'ghost', '돌아가기');
+    box.replaceChildren(msg, yes, no); no.onclick = () => renderMine('upcoming');
+    yes.onclick = async () => { yes.disabled = true; try { const x = await api('DELETE', '/reservations/' + r.id);
+      toast(x.refunded ? '취소했어요. 수강 횟수가 돌아왔어요.' : '취소했어요.'); await refresh(); } catch (e) { toast(e.message, 'bad'); yes.disabled = false; } };
+  };
+  return box;
+}
+
+/* ---------- 흐름 ---------- */
+async function refresh() { if (state.tab === 'classes') { await loadClasses(); renderClasses(); } else await renderMine(); }
+function renderNav() {
+  nav.hidden = false; nav.replaceChildren();
+  for (const [k, t] of [['classes', '수업'], ['mine', '내 예약'], ['out', '로그아웃']]) {
+    const b = el('button', null, t); if (k === state.tab) b.setAttribute('aria-current', 'page');
+    b.onclick = async () => { if (k === 'out') { setToken(null); return renderLogin(); } state.tab = k; renderNav(); await refresh(); };
+    nav.append(b);
+  }
+}
+async function start() {
+  if (!getToken()) return renderLogin();
+  try { renderNav(); await refresh(); } catch (e) { toast(e.message, 'bad'); }
+}
+start();
+</script></body></html>

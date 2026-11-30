@@ -48,6 +48,10 @@
 | GET | `/admin/classes/today` | 오늘 수업 현황: 확정 인원, 대기 인원 |
 | POST | `/admin/members/{id}/passes` | `{name, count, expiresOn}` 수강권 지급 (`grant_pass`) |
 | DELETE | `/admin/reservations/{id}` | 관리자 취소. 항상 환급 (`p_force = true`) |
+| GET | `/admin/classes/{id}/reservations` | 수업 명단(확정, 대기) |
+| GET | `/admin/members` | 회원 목록과 남은 횟수 |
+
+정원을 늘리면(`PATCH`) `fill_open_seats()`가 대기자를 순서대로 승급한다. 확정 인원보다 줄이면 `CAPACITY_BELOW_CONFIRMED`(409).
 
 ## 오류
 HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른다.
