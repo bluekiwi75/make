@@ -1,0 +1,193 @@
+<title>스튜디오메이트 화면 시안</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Noto+Sans+KR:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap">
+<style>
+/* 레이아웃: 폰 프레임 4개를 그리드로 나열(회원 3, 관리자 1). 각 화면 아래 한 줄 설명. 첫 화면은 눌러볼 수 있음 */
+:root{
+  --bg:#f3f6f6; --surface:#ffffff; --fg:#13201f; --muted:#5a6b69; --line:#d8e1e0;
+  --accent:#0b7a70; --accent-soft:#d9f0ec; --warn:#a85a00; --warn-soft:#fbead2;
+  --bad:#b3261e; --bad-soft:#fbdedb; --phone:#1b2a29; --screen:#f8fafa;
+  --f-body:"Noto Sans KR",system-ui,sans-serif; --f-head:"Space Grotesk","Noto Sans KR",sans-serif; --f-mono:"IBM Plex Mono",ui-monospace,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0c1514; --surface:#142120; --fg:#e4f0ee; --muted:#9bb2af; --line:#25403d;
+  --accent:#4fd1c0; --accent-soft:#12403b; --warn:#f0b35c; --warn-soft:#3b2a10;
+  --bad:#ff8d85; --bad-soft:#42201d; --phone:#050b0a; --screen:#101c1b; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0c1514; --surface:#142120; --fg:#e4f0ee; --muted:#9bb2af; --line:#25403d;
+  --accent:#4fd1c0; --accent-soft:#12403b; --warn:#f0b35c; --warn-soft:#3b2a10;
+  --bad:#ff8d85; --bad-soft:#42201d; --phone:#050b0a; --screen:#101c1b; color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font:400 15px/1.6 var(--f-body);margin:0;
+  padding-block:32px 64px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1040px;margin:0 auto;display:flex;flex-direction:column;gap:28px}
+h1,h2,h3{font-family:var(--f-head);margin:0;line-height:1.25;text-wrap:balance}
+h1{font-size:clamp(26px,5vw,36px)}
+.eyebrow{font:500 12px/1 var(--f-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent);margin-bottom:10px}
+.muted{color:var(--muted)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(272px,1fr));gap:28px 20px;justify-items:center}
+figure{margin:0;display:flex;flex-direction:column;gap:12px;align-items:center;max-width:300px;width:100%}
+figcaption{font-size:13px;color:var(--muted);text-align:center}
+figcaption b{display:block;color:var(--fg);font-size:14px}
+.phone{width:100%;aspect-ratio:9/17.5;background:var(--phone);border-radius:34px;padding:9px}
+.screen{height:100%;background:var(--screen);border-radius:26px;overflow:hidden;display:flex;flex-direction:column;position:relative}
+.status{display:flex;justify-content:space-between;font:500 11px var(--f-mono);padding:10px 18px 4px;color:var(--muted)}
+.top{padding:6px 16px 10px}
+.top h3{font-size:17px}
+.top .sub{font-size:12px;color:var(--muted)}
+.days{display:flex;gap:6px;padding:0 16px 10px}
+.day{flex:1;text-align:center;border:1px solid var(--line);background:var(--surface);border-radius:10px;padding:5px 0;font-size:11px;color:var(--muted);line-height:1.3;cursor:pointer}
+.day b{display:block;font-size:14px;color:var(--fg)}
+.day.on{background:var(--accent);border-color:var(--accent);color:var(--surface)}
+.day.on b{color:var(--surface)}
+.list{flex:1;overflow:auto;padding:0 12px 12px;display:flex;flex-direction:column;gap:8px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:11px 12px;display:grid;grid-template-columns:auto 1fr auto;gap:4px 10px;align-items:center}
+.time{font:500 13px var(--f-mono);font-variant-numeric:tabular-nums}
+.card .nm{font-weight:700;font-size:13px;min-width:0}
+.card .in{font-size:11px;color:var(--muted)}
+.chip{font:500 11px/1 var(--f-mono);padding:5px 8px;border-radius:99px;background:var(--accent-soft);color:var(--accent);white-space:nowrap;display:inline-block}
+.chip.warn{background:var(--warn-soft);color:var(--warn)}
+.chip.bad{background:var(--bad-soft);color:var(--bad)}
+.chip.gray{background:var(--line);color:var(--muted)}
+.btn{font:500 12px var(--f-body);border:1px solid var(--accent);background:var(--accent);color:var(--surface);padding:7px 11px;border-radius:8px;cursor:pointer;white-space:nowrap}
+.btn.ghost{background:transparent;color:var(--accent)}
+.btn.warn{background:var(--warn);border-color:var(--warn)}
+.btn:disabled{opacity:.6;cursor:default}
+.btn:focus-visible,.day:focus-visible{outline:3px solid var(--warn);outline-offset:2px}
+.pass{margin:0 12px 10px;background:var(--accent-soft);border-radius:12px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;font-size:12px}
+.pass b{font:700 20px var(--f-head);color:var(--accent);font-variant-numeric:tabular-nums}
+.res{display:flex;flex-direction:column;gap:10px;padding:0 12px 12px;overflow:auto}
+.state{border-radius:12px;padding:12px;display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);background:var(--surface)}
+.state .ic{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;font-size:14px;flex:none;font-weight:700}
+.state.ok .ic{background:var(--accent-soft);color:var(--accent)}
+.state.wait .ic{background:var(--warn-soft);color:var(--warn)}
+.state.pend .ic{background:var(--line);color:var(--muted)}
+.state p{margin:0;font-size:12px;color:var(--muted)}
+.state b{font-size:13px;display:block}
+.spin{width:14px;height:14px;border:2px solid var(--muted);border-top-color:transparent;border-radius:50%;animation:sp 1s linear infinite;display:block}
+@keyframes sp{to{transform:rotate(360deg)}}
+.tabs{display:flex;gap:4px;padding:0 16px 8px}
+.tab{font-size:12px;padding:6px 10px;border-radius:99px;color:var(--muted)}
+.tab.on{background:var(--fg);color:var(--screen);font-weight:500}
+.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}
+.bar i{display:block;height:100%;background:var(--accent)}
+.nav{display:flex;justify-content:space-around;border-top:1px solid var(--line);background:var(--surface);padding:8px 0 10px;font-size:11px;color:var(--muted)}
+.nav .on{color:var(--accent);font-weight:700}
+.note{font-size:13px;border-left:3px solid var(--line);padding-left:12px;color:var(--muted);max-width:70ch}
+@media(prefers-reduced-motion:reduce){.spin{animation:none}}
+</style>
+
+<div class="wrap">
+<header>
+  <div class="eyebrow">STUDIOMATE · 화면 시안 v0</div>
+  <h1>MVP 화면 4장</h1>
+  <p class="muted" style="margin-top:10px;max-width:62ch">예약, 취소, 대기, 횟수 차감만 담은 최소 버전입니다. 첫 화면의 "예약" 버튼은 눌러 볼 수 있습니다. 이름, 시간, 숫자는 모두 예시입니다.</p>
+</header>
+
+<div class="grid">
+
+<!-- 1 수업 목록 -->
+<figure>
+  <div class="phone"><div class="screen">
+    <div class="status"><span>9:41</span><span>●●●</span></div>
+    <div class="top"><h3>수업 예약</h3><div class="sub">지윤 필라테스 · 서교점</div></div>
+    <div class="days" role="tablist" aria-label="날짜">
+      <div class="day" tabindex="0"><b>27</b>월</div>
+      <div class="day on" tabindex="0"><b>28</b>화</div>
+      <div class="day" tabindex="0"><b>29</b>수</div>
+      <div class="day" tabindex="0"><b>30</b>목</div>
+      <div class="day" tabindex="0"><b>1</b>금</div>
+    </div>
+    <div class="pass"><span>내 수강권 · 10회권</span><b id="left">8</b></div>
+    <div class="list">
+      <div class="card"><span class="time">10:00</span><div><div class="nm">매트 필라테스</div><div class="in">지윤 · 정원 6</div></div><span class="chip gray">종료</span></div>
+      <div class="card"><span class="time">19:00</span><div><div class="nm">매트 필라테스</div><div class="in">지윤 · 잔여 1석</div></div><button class="btn" id="b1">예약</button></div>
+      <div class="card"><span class="time">20:00</span><div><div class="nm">리포머 기초</div><div class="in">하나 · 정원 마감</div></div><button class="btn warn" id="b2">대기</button></div>
+      <div class="card"><span class="time">21:00</span><div><div class="nm">코어 스트레칭</div><div class="in">지윤 · 잔여 4석</div></div><button class="btn" id="b3">예약</button></div>
+    </div>
+    <div class="nav"><span class="on">수업</span><span>내 예약</span><span>마이</span></div>
+  </div></div>
+  <figcaption><b>① 수업 목록</b>잔여석과 대기 가능 여부를 버튼 하나로 보여 줍니다. 눌러 보세요.</figcaption>
+</figure>
+
+<!-- 2 예약 결과 상태 -->
+<figure>
+  <div class="phone"><div class="screen">
+    <div class="status"><span>9:41</span><span>●●●</span></div>
+    <div class="top"><h3>예약 결과</h3><div class="sub">서버가 확정한 뒤에만 완료로 보입니다</div></div>
+    <div class="res">
+      <div class="state pend"><span class="ic"><i class="spin"></i></span><div><b>예약 처리 중…</b><p>잠시만 기다려 주세요. 아직 예약된 것이 아닙니다.</p></div></div>
+      <div class="state ok"><span class="ic">✓</span><div><b>예약 완료</b><p>화 19:00 매트 필라테스 · 수강권 1회 차감 (남은 7회)</p></div></div>
+      <div class="state wait"><span class="ic">2</span><div><b>대기 2번</b><p>자리가 나면 알려 드려요. 10분 안에 확정을 눌러야 해요.</p></div></div>
+      <div class="state"><span class="ic chip gray" style="padding:0;display:grid;place-items:center">!</span><div><b>예약되지 않았어요</b><p>마감되었거나 오류가 있었어요. 수강권은 차감되지 않았습니다.</p></div></div>
+    </div>
+  </div></div>
+  <figcaption><b>② 예약 결과 4가지</b>처리 중, 완료, 대기, 실패를 문구와 색으로 구분합니다.</figcaption>
+</figure>
+
+<!-- 3 내 예약 -->
+<figure>
+  <div class="phone"><div class="screen">
+    <div class="status"><span>9:41</span><span>●●●</span></div>
+    <div class="top"><h3>내 예약</h3></div>
+    <div class="tabs"><span class="tab on">예정</span><span class="tab">지난</span><span class="tab">취소</span></div>
+    <div class="list">
+      <div class="card"><span class="time">화 19:00</span><div><div class="nm">매트 필라테스</div><div class="in">지윤</div></div><span class="chip">확정</span>
+        <div style="grid-column:1/-1;display:flex;justify-content:flex-end"><button class="btn ghost">취소</button></div></div>
+      <div class="card"><span class="time">목 20:00</span><div><div class="nm">리포머 기초</div><div class="in">하나</div></div><span class="chip warn">대기 2번</span>
+        <div style="grid-column:1/-1;display:flex;justify-content:flex-end"><button class="btn ghost">대기 취소</button></div></div>
+    </div>
+    <div class="pass" style="margin-top:0"><span>수강권 남은 횟수</span><b>8 / 10</b></div>
+    <div class="nav"><span>수업</span><span class="on">내 예약</span><span>마이</span></div>
+  </div></div>
+  <figcaption><b>③ 내 예약</b>예정, 지난, 취소 탭으로 나누고 상태 칩을 붙입니다.</figcaption>
+</figure>
+
+<!-- 4 관리자 -->
+<figure>
+  <div class="phone"><div class="screen">
+    <div class="status"><span>9:41</span><span>●●●</span></div>
+    <div class="top"><h3>오늘 수업 현황</h3><div class="sub">관리자 · 11월 28일 화</div></div>
+    <div class="list">
+      <div class="card"><span class="time">10:00</span><div><div class="nm">매트 필라테스</div><div class="in">지윤 · 5 / 6명</div></div><span class="chip gray">종료</span><div class="bar"><i style="width:83%"></i></div></div>
+      <div class="card"><span class="time">19:00</span><div><div class="nm">매트 필라테스</div><div class="in">지윤 · 5 / 6명 · 대기 0</div></div><span class="chip">여유 1</span><div class="bar"><i style="width:83%"></i></div></div>
+      <div class="card"><span class="time">20:00</span><div><div class="nm">리포머 기초</div><div class="in">하나 · 4 / 4명 · 대기 2</div></div><span class="chip warn">마감</span><div class="bar"><i style="width:100%"></i></div></div>
+      <div class="card"><span class="time">21:00</span><div><div class="nm">코어 스트레칭</div><div class="in">지윤 · 2 / 6명</div></div><span class="chip bad">여유 4</span><div class="bar"><i style="width:33%"></i></div></div>
+      <button class="btn" style="margin-top:4px">＋ 수업 등록</button>
+    </div>
+    <div class="nav"><span class="on">현황</span><span>회원</span><span>수강권</span></div>
+  </div></div>
+  <figcaption><b>④ 관리자 현황</b>수업별 확정 인원, 대기 인원, 빈자리를 한눈에 봅니다.</figcaption>
+</figure>
+
+</div>
+
+<p class="note">뒤로 미룬 화면: 수강권 기록 화면, 캘린더 추가 버튼, 리마인더 설정, 출석 체크, 일/주/월 캘린더.</p>
+</div>
+
+<script>
+(function(){
+  var left=8,b1=document.getElementById('b1'),b2=document.getElementById('b2'),L=document.getElementById('left');
+  function run(btn,label,done,cls){
+    btn.disabled=true;btn.textContent='처리 중…';
+    setTimeout(function(){
+      btn.textContent=done;btn.className='btn ghost';
+      var chip=document.createElement('span');
+    },700);
+  }
+  b1.addEventListener('click',function(){
+    b1.disabled=true;b1.textContent='처리 중…';
+    setTimeout(function(){b1.textContent='확정 ✓';b1.className='btn ghost';L.textContent=String(--left)},700);
+  });
+  b2.addEventListener('click',function(){
+    b2.disabled=true;b2.textContent='처리 중…';
+    setTimeout(function(){b2.textContent='대기 1번';b2.className='btn ghost'},700);
+  });
+  document.querySelectorAll('.day').forEach(function(d){
+    d.addEventListener('click',function(){
+      document.querySelectorAll('.day').forEach(function(x){x.classList.remove('on')});d.classList.add('on');
+    });
+  });
+})();
+</script>
