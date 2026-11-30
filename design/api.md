@@ -1,0 +1,74 @@
+# 스튜디오메이트 MVP API 설계
+
+범위: 예약, 취소, 대기, 수강권 횟수 차감. 스키마와 예약 로직은 `schema.sql`, 검증은 `run_test.sh`.
+
+## 원칙
+- 예약 결과는 서버 응답이 진실이다. 화면은 응답을 받기 전에 "예약 완료"를 보여 주지 않는다.
+- 예약 상태 5가지 중 DB에 저장하는 것은 `CONFIRMED`, `WAITLISTED`, `CANCELED` 3개다. `PENDING`(요청 중)과 `FAILED`(오류)는 화면에서만 쓴다.
+- 예약과 취소는 `Idempotency-Key` 헤더를 받는다. 앱이 요청마다 새 UUID를 만들고, 재시도할 때 같은 값을 보낸다.
+- 정원 판정은 수업 행 잠금(`SELECT ... FOR UPDATE`)으로 한 줄로 세운다. MVP 규모(스튜디오 1~10곳)에서는 Redis 캐시 없이 DB만으로 충분하다. 스튜디오가 늘어 오픈 시각 응답이 느려지면 그때 캐시를 붙인다.
+
+## 인증
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| POST | `/auth/signup` | `{studioId, name, phone, code}` 휴대폰 인증 후 가입 |
+| POST | `/auth/login` | `{phone, code}` → `{token}` |
+
+이후 모든 요청은 `Authorization: Bearer <token>`. `role`이 `admin`인 회원만 `/admin/*` 사용.
+
+## 회원
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| GET | `/classes?from=&to=` | 수업 목록. 각 수업에 `capacity`, `confirmedCount`, `myStatus`(없으면 null) 포함 |
+| POST | `/reservations` | `{classId}` 예약. `reserve_class()` 호출 |
+| DELETE | `/reservations/{id}` | 취소. `cancel_reservation()` 호출 |
+| GET | `/me/reservations?tab=upcoming|past|canceled` | 내 예약 |
+| GET | `/me/pass` | 사용 가능한 수강권과 남은 횟수 (`pass_balance`) |
+
+### POST /reservations
+```
+요청  POST /reservations
+      Idempotency-Key: 3f1c...   {"classId": "..."}
+응답  201 {"reservationId":"...","status":"CONFIRMED"}
+      201 {"reservationId":"...","status":"WAITLISTED","waitlistPosition":2}
+```
+같은 `Idempotency-Key`로 다시 보내면 새로 만들지 않고 처음 결과를 `200`으로 돌려준다.
+
+### DELETE /reservations/{id}
+```
+응답  200 {"status":"CANCELED","refunded":true,"promotedReservationId":"..."}
+```
+`refunded`가 false면 취소 마감 시간이 지나 횟수를 돌려주지 않은 것이다. 화면은 취소 전에 이를 미리 알려 준다(`cancelCutoffMinutes` 값으로 계산).
+
+## 관리자
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| POST | `/admin/classes` | 수업 등록 |
+| PATCH | `/admin/classes/{id}` | 수업 수정(시간, 정원) |
+| GET | `/admin/classes/today` | 오늘 수업 현황: 확정 인원, 대기 인원 |
+| POST | `/admin/members/{id}/passes` | `{name, count, expiresOn}` 수강권 지급 (`grant_pass`) |
+| DELETE | `/admin/reservations/{id}` | 관리자 취소. 항상 환급 (`p_force = true`) |
+
+## 오류
+HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른다.
+
+| code | HTTP | 화면 문구 |
+|---|---|---|
+| `CLASS_NOT_FOUND` | 404 | 수업을 찾을 수 없어요 |
+| `CLASS_STARTED` | 409 | 이미 시작한 수업이에요 |
+| `ALREADY_RESERVED` | 409 | 이미 예약한 수업이에요 |
+| `NO_PASS` | 402 | 사용할 수 있는 수강권이 없어요 |
+| `WRONG_STUDIO` | 403 | 다른 스튜디오의 수업이에요 |
+| `NOT_OWNER` | 403 | 내 예약이 아니에요 |
+| `RESERVATION_NOT_FOUND` | 404 | 예약을 찾을 수 없어요 |
+
+## MVP에서 일부러 단순하게 한 것
+- 대기 승급은 자동 확정이다. 빈자리가 나면 대기 1번이 바로 확정되고 횟수가 차감된다. "10분 안에 응답" 방식은 이후에 붙인다.
+- 대기에 들어가려면 사용할 수 있는 수강권이 있어야 하고, 대기 중에는 차감하지 않는다. 승급 시점에 수강권이 없으면 건너뛰고 다음 대기자를 승급한다.
+- 알림(푸시, 문자)은 넣지 않았다. 승급된 회원은 앱의 "내 예약"에서 확인한다. `cancel_reservation`이 `promotedReservationId`를 돌려주므로 알림은 이 값에 붙이면 된다.
+- 수강권은 만료가 가까운 것부터 차감한다.
+
+## 아직 정하지 못한 것
+- 서버 언어와 프레임워크, 앱 형태(웹 또는 네이티브). 스키마는 PostgreSQL 기준이라 어떤 스택에서도 쓸 수 있다.
+- 휴대폰 인증 방식(문자 발송 업체).
+- 기존 스튜디오메이트 회원과 수강권을 옮길지.
