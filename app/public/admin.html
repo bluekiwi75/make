@@ -7,7 +7,7 @@
 <script type="module">
 import { $, el, api, getToken, setToken, useKey, fmtTime, fmtDay, dayKey, toast, baseCss, passHistoryView, linkLogin } from './common.js';
 useKey('studiomate.admin');
-$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard textarea{width:100%;font:inherit;font-size:13px;padding:8px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--fg)}.codecard .nm{font-weight:700}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}.acts{grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end}.edit,.confirm{grid-column:1/-1;border-top:1px dashed var(--line);padding-top:10px;display:flex;flex-direction:column;gap:10px}.confirm p{margin:0}.card.off{opacity:.65}.card.off .nm{text-decoration:line-through}.dayh{margin-top:8px;font-size:14px;color:var(--muted)}.rep{border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:10px;margin:0}.rep legend{font-size:13px;color:var(--muted);padding:0 4px}label.day{flex-direction:row;align-items:center;gap:4px;font-size:14px;color:var(--fg);border:1px solid var(--line);border-radius:99px;padding:6px 10px}label.day input{width:auto;margin:0}.att{display:flex;gap:6px}.att button[aria-pressed="true"]{background:var(--accent);color:var(--surface)}.att button[data-v="NO_SHOW"][aria-pressed="true"]{background:var(--bad);border-color:var(--bad)}.histbox{display:flex;flex-direction:column;gap:8px}.histbox .panel{border:0;border-top:1px dashed var(--line);border-radius:0;padding:10px 0 0}.seg{display:flex;gap:6px}.seg button[aria-pressed="true"]{background:var(--accent);color:var(--surface)}.tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.tile{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px}.tile b{display:block;font-size:26px;font-variant-numeric:tabular-nums}.tile span{font-size:13px;color:var(--muted)}table.days{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}table.days th,table.days td{padding:7px 4px;border-bottom:1px solid var(--line);text-align:right}table.days th:first-child,table.days td:first-child{text-align:left}table.days th{color:var(--muted);font-weight:500}.tip{color:var(--muted);font-size:13px;margin:0}';
+$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard textarea{width:100%;font:inherit;font-size:13px;padding:8px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--fg)}.codecard .nm{font-weight:700}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}.acts{grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end}.edit,.confirm{grid-column:1/-1;border-top:1px dashed var(--line);padding-top:10px;display:flex;flex-direction:column;gap:10px}.confirm p{margin:0}.card.off{opacity:.65}.card.off .nm{text-decoration:line-through}.dayh{margin-top:8px;font-size:14px;color:var(--muted)}.rep{border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:10px;margin:0}.rep legend{font-size:13px;color:var(--muted);padding:0 4px}label.day{flex-direction:row;align-items:center;gap:4px;font-size:14px;color:var(--fg);border:1px solid var(--line);border-radius:99px;padding:6px 10px}label.day input{width:auto;margin:0}.att{display:flex;gap:6px}.att button[aria-pressed="true"]{background:var(--accent);color:var(--surface)}.att button[data-v="NO_SHOW"][aria-pressed="true"]{background:var(--bad);border-color:var(--bad)}.histbox{display:flex;flex-direction:column;gap:8px}.histbox .panel{border:0;border-top:1px dashed var(--line);border-radius:0;padding:10px 0 0}.seg{display:flex;gap:6px}.seg button[aria-pressed="true"]{background:var(--accent);color:var(--surface)}.tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.tile{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px}.tile b{display:block;font-size:26px;font-variant-numeric:tabular-nums}.tile span{font-size:13px;color:var(--muted)}table.days{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}table.days th,table.days td{padding:7px 4px;border-bottom:1px solid var(--line);text-align:right}table.days th:first-child,table.days td:first-child{text-align:left}table.days th{color:var(--muted);font-weight:500}.tip{color:var(--muted);font-size:13px;margin:0}details.bulk{display:flex;flex-direction:column;gap:10px}details.bulk summary{font-weight:700;cursor:pointer}details.bulk[open]>*+*{margin-top:10px}details.bulk textarea{width:100%;box-sizing:border-box;font:inherit;font-size:14px;padding:8px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--fg)}td.bad{color:var(--bad)}table.bulkt{font-size:13px}table.bulkt td,table.bulkt th{text-align:left!important;white-space:nowrap}table.bulkt td:last-child{white-space:normal}.bulkout{overflow-x:auto}.bulkout{display:flex;flex-direction:column;gap:10px}';
 const app = $('#app'), nav = $('#nav'); let tab = 'today';
 const local = (d) => { const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
 
@@ -165,10 +165,14 @@ function addClass() {
   app.append(f);
 }
 
+const linkText = (name, link) => `[스튜디오메이트] ${name}님 전용 예약 링크예요. 누르면 바로 로그인돼요(30일 동안 다시 눌러도 돼요). 다른 사람에게 보내지 마세요.\n${location.origin + link}`;
+async function copyText(text, fallback) {
+  try { await navigator.clipboard.writeText(text); toast('복사했어요. 카톡에 붙여 넣으세요'); }
+  catch { fallback.hidden = false; fallback.value = text; fallback.select(); toast('자동 복사가 안 돼요. 아래 글을 길게 눌러 복사하세요'); }
+}
 function codeCard(name, r) {
   const box = el('div', 'codecard'); box.setAttribute('role', 'status');
-  const url = location.origin + r.link;
-  const text = `[스튜디오메이트] ${name}님 전용 예약 링크예요. 누르면 바로 로그인돼요(30일 동안 다시 눌러도 돼요). 다른 사람에게 보내지 마세요.\n${url}`;
+  const text = linkText(name, r.link);
   const till = (d) => `${fmtDay(d)} ${fmtTime(d)}`;
   box.append(el('div', 'nm', `${name}님 로그인 안내`), el('div', 'muted', '카톡으로 보낼 때: 아래 버튼으로 개인 링크를 복사해 보내세요.'));
   const cp = el('button', null, '카톡용 링크 복사'); const shown = el('textarea'); shown.id = 'linktext'; shown.readOnly = true; shown.rows = 4; shown.value = text; shown.hidden = true;
@@ -178,6 +182,63 @@ function codeCard(name, r) {
     el('div', 'muted', `${till(r.expiresAt)}까지 · 한 번만 사용 · 이 화면을 닫으면 다시 볼 수 없어요`));
   const ok = el('button', 'ghost', '전달했어요'); ok.onclick = () => members(); box.append(ok);
   return box;
+}
+
+// 여러 명 한 번에 등록: 붙여 넣기 → 미리보기 → 등록 → 링크 복사
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+function parseBulk(txt) {
+  return txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((l, i) => {
+    const [name = '', phone = '', count = '', expiresOn = ''] = l.split(/\t|,/).map((x) => x.trim());
+    const digits = phone.replace(/\D/g, '');
+    const err = !name ? '이름 없음' : digits.length < 9 || digits.length > 15 ? '전화 확인'
+      : count && !(/^\d+$/.test(count) && +count >= 1 && +count <= 500) ? '횟수 확인'
+      : count && !DATE_RE.test(expiresOn.replace(/[./]/g, '-')) ? '만료일?' : !count && expiresOn ? '횟수 없음' : '';
+    return { line: i + 1, name, phone, count, expiresOn: expiresOn.replace(/[./]/g, '-'), err };
+  });
+}
+function bulkBox() {
+  const d = el('details', 'panel bulk'); d.append(el('summary', null, '여러 명 한 번에 등록'));
+  const ta = el('textarea'); ta.id = 'bulktext'; ta.rows = 6;
+  ta.placeholder = '김하나, 010-1234-5678, 10, 2027-03-31\n이둘, 010-2222-3333';
+  const tip = el('p', 'tip', '한 줄에 한 명: 이름, 전화번호, 횟수, 만료일(2027-03-31). 횟수와 만료일은 비워도 돼요. 엑셀에서 복사해 붙여 넣어도 돼요.');
+  const chk = el('button', 'ghost', '확인'); chk.type = 'button'; const out = el('div', 'bulkout');
+  chk.onclick = () => {
+    const rows = parseBulk(ta.value); out.replaceChildren();
+    if (!rows.length) return toast('붙여 넣은 내용이 없어요', 'bad');
+    if (rows.length > 200) return toast('한 번에 200명까지 등록할 수 있어요', 'bad');
+    const tbl = el('table', 'days bulkt'); const hd = el('tr'); for (const h of ['#', '이름', '전화', '수강권', '']) hd.append(el('th', null, h)); tbl.append(hd);
+    for (const r of rows) { const tr = el('tr'); tr.append(el('td', null, String(r.line)), el('td', null, r.name), el('td', null, r.phone),
+      el('td', null, r.count ? `${r.count}회 ~${r.expiresOn}` : '–'), el('td', r.err ? 'bad' : null, r.err || '확인')); tbl.append(tr); }
+    const ok = rows.filter((r) => !r.err); const bad = rows.length - ok.length;
+    const go = el('button', null, `${ok.length}명 등록`); go.disabled = !ok.length;
+    go.onclick = async () => { go.disabled = true;
+      try { const res = await api('POST', '/admin/members/import', { rows: ok.map((r) => ({ name: r.name, phone: r.phone,
+          ...(r.count ? { count: +r.count, expiresOn: r.expiresOn } : {}) })) });
+        bulkResult(ok, res, bad); } catch (e) { toast(e.message, 'bad'); go.disabled = false; } };
+    out.append(tbl, el('p', 'tip', bad ? `오류 ${bad}줄은 빼고 등록해요. 고치려면 위에서 수정 후 다시 확인을 누르세요.` : '모두 형식이 맞아요.'), go);
+  };
+  d.append(tip, ta, chk, out); return d;
+}
+function bulkResult(sent, res, clientBad) {
+  const dup = res.results.filter((r) => r.status === 'duplicate').length;
+  const inv = res.results.filter((r) => r.status === 'invalid').length + clientBad;
+  app.replaceChildren(el('h1', null, '여러 명 등록 결과'), el('p', null, `등록 ${res.created}명, 이미 있음 ${dup}명, 오류 ${inv}명`));
+  const made = res.results.filter((r) => r.status === 'created');
+  const fb = el('textarea'); fb.rows = 6; fb.readOnly = true; fb.hidden = true;
+  if (made.length) {
+    const all = el('button', null, '전체 복사'); all.onclick = () => copyText(made.map((r) => `${r.member.name} — ${location.origin + r.link}`).join('\n'), fb);
+    app.append(el('p', 'tip', '링크는 이 화면을 벗어나면 다시 볼 수 없어요. 나중에 필요하면 회원 카드의 "로그인 링크 재발급"을 쓰세요.'), all, fb);
+  }
+  for (const r of res.results) {
+    const c = el('div', 'card'); const src = sent[r.row - 1];
+    const head = el('div'); head.append(el('span', 'nm', (r.member?.name ?? src?.name ?? `${r.row}번째`) + ' '),
+      el('span', 'chip' + (r.status === 'created' ? '' : ' bad'), r.status === 'created' ? '등록' : r.status === 'duplicate' ? '이미 있음' : '오류'));
+    c.append(head);
+    if (r.status === 'created') { const b = el('button', 'ghost', '안내 문구 복사'); b.onclick = () => copyText(linkText(r.member.name, r.link), fb); c.append(b); }
+    else c.append(el('div', 'muted', r.reason ?? ''));
+    app.append(c);
+  }
+  const done = el('button', 'ghost', '회원 목록으로'); done.onclick = () => members(); app.append(done);
 }
 
 async function members() {
@@ -192,7 +253,7 @@ async function members() {
     try { const r = await api('POST', '/admin/members', { name: rn.value, phone: rp.value });
       app.replaceChildren(el('h1', null, '회원 등록 완료'), codeCard(r.member.name, r)); }
     catch (err) { toast(err.message, 'bad'); rg.disabled = false; } };
-  app.append(reg);
+  app.append(reg, bulkBox());
 
   const { members: ms } = await api('GET', '/admin/members');
   const plain = ms.filter((m) => m.role === 'member');

@@ -158,3 +158,12 @@ HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른�
 `fillRate`는 확정 좌석/정원(폐강 제외), `overbooked`는 확정이 정원보다 많은 수업 수(0이어야 정상).
 
 500 오류가 나면 `ALERT_WEBHOOK_URL`로 `{text:"[studiomate] 500 METHOD PATH: message"}`를 보냅니다(5분에 1번, 개인정보 없음).
+
+## 회원 일괄 등록
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| POST | `/admin/members/import` | `{rows:[{name, phone, passName?, count?, expiresOn?}]}` (1~200행) → 201 `{results:[{row, status:'created'\|'duplicate'\|'invalid', reason?, member?, link?, code?}], created, skipped}` |
+
+행마다 savepoint를 둡니다. 이미 있는 번호(같은 목록 안의 중복 포함)는 `duplicate`로 건너뛰고 수강권도 주지 않습니다. `count`가 있으면 `expiresOn`이 필요하고 `passName` 기본값은 `${count}회권`입니다.
+

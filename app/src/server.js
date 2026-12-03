@@ -438,6 +438,45 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
     });
   }, A);
 
+  // 여러 명 한 번에 등록. 행마다 savepoint: 한 행이 실패해도 나머지는 들어간다.
+  // 이미 있는 전화번호는 건너뛰고 수강권도 주지 않는다(같은 목록을 다시 보내도 안전).
+  const validDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d ?? '') && !isNaN(Date.parse(d + 'T00:00:00Z'))
+    && new Date(d + 'T00:00:00Z').toISOString().slice(0, 10) === d;
+  route('POST', '/admin/members/import', async ({ user, body }) => {
+    need(Array.isArray(body.rows) && body.rows.length >= 1 && body.rows.length <= 200);
+    return tx(async (c) => {
+      const results = [];
+      for (const [i, raw] of body.rows.entries()) {
+        const row = i + 1; const x = raw && typeof raw === 'object' ? raw : {};
+        const name = String(x.name ?? '').trim(); const phone = normalizePhone(String(x.phone ?? ''));
+        const count = x.count === undefined || x.count === null || x.count === '' ? null : Number(x.count);
+        const bad = !name || name.length > 50 ? '이름이 비었어요'
+          : phone.length < 9 || phone.length > 15 ? '전화번호 형식이 아니에요'
+          : count !== null && !(Number.isInteger(count) && count > 0 && count <= 500) ? '횟수는 1~500 숫자예요'
+          : count !== null && !validDate(x.expiresOn) ? '횟수가 있으면 만료일(2027-03-31)이 필요해요'
+          : count === null && x.expiresOn ? '만료일만 있고 횟수가 없어요' : null;
+        if (bad) { results.push({ row, status: 'invalid', reason: bad }); continue; }
+        const dup = await c.query('select 1 from members where studio_id = $1 and phone = $2', [user.studio, phone]);
+        if (dup.rowCount) { results.push({ row, status: 'duplicate', reason: '이미 등록된 번호예요' }); continue; }
+        await c.query('savepoint imp');
+        try {
+          const { rows: [m] } = await c.query(`insert into members (studio_id, name, phone) values ($1, $2, $3)
+                                               returning id, name, phone`, [user.studio, name, phone]);
+          if (count !== null) await c.query('select grant_pass($1, $2, $3, $4)',
+            [m.id, String(x.passName ?? '').trim() || `${count}회권`, count, x.expiresOn]);
+          const issued = await issueCode(c, secret, { memberId: m.id, issuedBy: user.sub, revokeSessions: false });
+          await c.query('release savepoint imp');
+          results.push({ row, status: 'created', member: m, link: issued.link, code: issued.code });
+        } catch (e) {
+          await c.query('rollback to savepoint imp');
+          results.push({ row, status: 'invalid', reason: '저장하지 못했어요' });
+        }
+      }
+      const created = results.filter((r) => r.status === 'created').length;
+      return { status: 201, body: { results, created, skipped: results.length - created } };
+    });
+  }, A);
+
   route('POST', '/admin/members/:id/passes', async ({ user, params, body }) => {
     need(isUuid(params.id) && body.name?.trim() && Number.isInteger(body.count) && body.count > 0);
     need(/^\d{4}-\d{2}-\d{2}$/.test(body.expiresOn ?? ''));

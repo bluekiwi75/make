@@ -24,7 +24,7 @@ AUTH_MODE=admin_code npm start                            # http://localhost:300
 
 ## 테스트
 ```bash
-npm test     # 임시 PostgreSQL 16을 띄워 테스트 72개(예약, 부하·보안, 인증번호·링크 로그인, 수업 수정·폐강, 수강권 내역, 운영 경로, 지표, 알림, 마이그레이션) 실행. root 권한 필요(postgres 계정 사용)
+npm test     # 임시 PostgreSQL 16을 띄워 테스트 75개(예약, 부하·보안, 인증번호·링크 로그인, 수업 수정·폐강, 수강권 내역, 운영 경로, 지표, 일괄 등록, 알림, 마이그레이션) 실행. root 권한 필요(postgres 계정 사용)
 ```
 
 ## 구조
