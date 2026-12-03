@@ -55,14 +55,34 @@ def test_load_stub_many_members_relaxed():
     assert res['server_rss_mb']['max'] < 200, res['server_rss_mb']
 
 
+LOOKUPS = ('status', 'preview_status', 'preview_png', 'job_list', 'download_page', 'download')
+
+
+def lookup_429(res):
+    return {k: v['status'].get('429', 0) for k, v in res['requests']['by_kind'].items() if k in LOOKUPS and v['status'].get('429')}
+
+
 def test_load_default_limits_same_ip():
-    """서버 기본 한도 그대로, 회원 20명이 한 IP(사무실 공유기 뒤)에서 2건씩: 429는 나도 5xx·손실·중복은 없어야 하고, 걸린 지점을 숫자로 남김"""
+    """서버 기본 한도 그대로, 회원 20명이 한 IP(사무실 공유기 뒤)에서 2건씩: 5xx·손실·중복 없음.
+    wave7: 다운로드 확인 화면·다운로드는 일반 IP 한도(분당 60)와 따로 세므로, 완료된 작업은 모두 내려받아야 함
+    (wave6-R 측정: 고치기 전 확인 화면 13건·다운로드 15건 429)."""
     res = run('default-limits-20x2', '--members', '20', '--jobs', '2', '--workers', '3', '--delay', '0.3', '--limits', 'default', '--timeout', '200')
     assert_no_loss(res)
-    assert res['requests']['http_429'] > 0                                   # 기본 IP 한도(분당 60)에 걸림
-    assert any(k.startswith('submit:rate_limited') for k in res['limits_hit']), res['limits_hit']
     assert res['submit']['accepted_201'] == res['jobs']['done']             # 받은 작업은 모두 끝남
+    assert res['jobs']['downloaded'] == res['jobs']['done'], res['limits_hit']
+    assert not lookup_429(res), res['limits_hit']
     assert res['server_limits'].get('DS_RATE_IP_PER_MIN') == '60'
+
+
+def test_load_default_limits_same_ip_editor_calls():
+    """같은 조건 + 미리보기 + 편집기처럼 /api/me·내 작업 목록도 부름. 조회(작업·미리보기 상태, PNG, 작업 목록, 확인 화면, 다운로드)는
+    429가 없어야 함. 남는 429는 일반 IP 한도(로그인·/api/me·미리보기 요청·발급 접수)뿐이며 숫자로 남김(한도 값은 결정 사항)."""
+    res = run('default-limits-20x2-editor', '--members', '20', '--jobs', '2', '--workers', '3', '--delay', '0.3', '--limits', 'default',
+              '--preview', '--editor-calls', '--timeout', '200')
+    assert_no_loss(res)
+    assert not lookup_429(res), res['limits_hit']
+    assert all(k.split(':')[0] in ('me', 'preview_submit', 'submit', 'login') for k in res['limits_hit']), res['limits_hit']
+    assert res['submit']['accepted_201'] == res['jobs']['done'] == res['jobs']['downloaded']
 
 
 @needs_render

@@ -62,7 +62,7 @@ def build_templates():
 
 
 # 실제 ds_queue.public_limits()의 키와 같다(값은 ds_config 기본값 기준)
-LIMITS = {'spec_version': 1, 'bleed_min_mm': 0, 'bleed_max_mm': 3, 'size_min_pct': 10, 'size_max_pct': 2000, 'size_max_long_mm': 10000,
+LIMITS = {'spec_version': 1, 'bleed_min_mm': 0, 'bleed_max_mm': 3, 'size_min_pct': 10, 'size_max_pct': 2000, 'size_max_long_mm': 5000,
           'page_max_mm': 5000, 'marks_slug_mm': 5, 'max_texts': 50, 'max_text_len': 200, 'max_name_len': 100, 'max_images': 20,
           'image_types': ['image/jpeg', 'image/png'], 'image_max_bytes': 20000000, 'image_max_pixels': 50000000, 'image_max_side': 10000,
           'preview_side': 2000, 'asset_quota_bytes': 500000000, 'design_max_bytes': 2000000, 'design_max': 100, 'design_max_assets': 20}

@@ -30,11 +30,12 @@ GS_ICC = '/usr/share/color/icc/ghostscript/default_cmyk.icc'
 RELAXED = {'DS_RATE_IP_PER_MIN': 0, 'DS_RATE_MEMBER_PER_MIN': 0, 'DS_RATE_ISSUE_PER_MIN': 0, 'DS_DEDUP_SEC': 0,
            'DS_LIMIT_PREMIUM_MONTH': 100000, 'DS_LIMIT_PREMIUM_DAY': 100000, 'DS_RATE_STATUS_PER_MIN': 0, 'DS_RATE_STATUS_IP_PER_MIN': 0,
            'DS_RATE_JOBS_LIST_PER_MIN': 0, 'DS_RATE_PREVIEW_PER_MIN': 0, 'DS_RATE_PREVIEW_IP_PER_MIN': 0, 'DS_PREVIEW_DAY_MAX': 0,
-           'DS_MAX_ACTIVE': 1000, 'DS_PREVIEW_MAX_ACTIVE': 1000}
+           'DS_MAX_ACTIVE': 1000, 'DS_PREVIEW_MAX_ACTIVE': 1000, 'DS_RATE_DOWNLOAD_PER_MIN': 0, 'DS_RATE_DOWNLOAD_IP_PER_MIN': 0}
 # 보고에 함께 적는 서버 한도 설정 이름(ds_queue.py 설정표의 기본값)
 LIMIT_KEYS = ('DS_RATE_IP_PER_MIN', 'DS_RATE_MEMBER_PER_MIN', 'DS_RATE_ISSUE_PER_MIN', 'DS_RATE_STATUS_PER_MIN', 'DS_RATE_STATUS_IP_PER_MIN',
               'DS_RATE_PREVIEW_PER_MIN', 'DS_RATE_PREVIEW_IP_PER_MIN', 'DS_MAX_ACTIVE', 'DS_PREVIEW_MAX_ACTIVE', 'DS_PREVIEW_DAY_MAX',
-              'DS_LIMIT_PREMIUM_DAY', 'DS_LIMIT_PREMIUM_MONTH', 'DS_DEDUP_SEC', 'DS_MAX_CONN')
+              'DS_LIMIT_PREMIUM_DAY', 'DS_LIMIT_PREMIUM_MONTH', 'DS_DEDUP_SEC', 'DS_MAX_CONN', 'DS_RATE_JOBS_LIST_PER_MIN',
+              'DS_RATE_DOWNLOAD_PER_MIN', 'DS_RATE_DOWNLOAD_IP_PER_MIN', 'DS_RATE_DOWNLOAD_FAIL_PER_MIN', 'DS_RATE_DOWNLOAD_FAIL_IP_PER_MIN', 'DS_TRUST_PROXY')
 
 # 가짜 렌더: render_job.py와 같은 인자. STUB_DELAY초 쉬고 작은 PDF(또는 미리보기 PNG). 호출마다 STUB_LOG에 "번호 종류" 한 줄
 STUB = r'''
@@ -184,6 +185,9 @@ def member_flow(cl, key, opt, rec, deadline):
     sub = 'lt-%04d' % cl.idx
     if not cl.login(key, sub):
         rec.errors.append('로그인 실패 %s' % sub); return
+    if opt.editor_calls:
+        cl.jreq('me', 'GET', '/api/me')                       # 편집기가 처음 열 때(한도·등급)
+        cl.jreq('job_list', 'GET', '/api/jobs?limit=30')      # 내 작업함
     for j in range(opt.jobs):
         spec = {'spec_version': 1, 'product_id': PID, 'edits': {'texts': [{'name': TEXTS[0], 'text': '부하 %d-%d' % (cl.idx, j)}], 'images': []},
                 'print': {'bleed_mm': 0, 'marks': False}}
@@ -201,6 +205,8 @@ def member_flow(cl, key, opt, rec, deadline):
                             cl.req('preview_png', 'GET', d['png_url'])
                         break
                     time.sleep(max(opt.poll, min(2.0, (d or {}).get('poll_after_sec') or opt.poll)) if st == 200 else opt.poll)
+        if opt.editor_calls:
+            cl.jreq('me', 'GET', '/api/me')                   # 편집기는 발급 직전에 /api/me로 등급·한도를 다시 받음
         t0 = time.time()
         st, d, _ = cl.jreq('submit', 'POST', '/api/jobs', spec)
         if st not in (200, 201) or not d or not d.get('id'):
@@ -211,6 +217,8 @@ def member_flow(cl, key, opt, rec, deadline):
             st, d, _ = cl.jreq('status', 'GET', '/api/jobs/' + jid)
             if st == 200 and d and d.get('status') in ('ready', 'downloaded', 'failed', 'hold', 'expired'):
                 info['final'] = d['status']
+                if opt.editor_calls:
+                    cl.jreq('job_list', 'GET', '/api/jobs?limit=30')   # 끝난 뒤 내 작업함을 다시 엶
                 if d['status'] in ('ready', 'downloaded'):
                     info['ready'] = time.time() - t0
                     if opt.download and d.get('download_url'):
@@ -288,6 +296,7 @@ def run(opt):
     procs, logs = [], []
     rec = Rec()
     out = {'options': {k: getattr(opt, k) for k in ('members', 'jobs', 'workers', 'delay', 'real', 'limits', 'distinct_ip', 'preview', 'download',
+                                                       'editor_calls',
                                                        'poll', 'timeout', 'pdf_kb')}}
     try:
         src = make_source(tmp)
@@ -442,6 +451,8 @@ def parse(argv=None):
     ap.add_argument('--limits', choices=('relaxed', 'default'), default='relaxed', help='relaxed: 속도 제한·한도 풀기 / default: 서버 기본값')
     ap.add_argument('--distinct-ip', action='store_true', help='회원마다 다른 IP(X-Forwarded-For, DS_TRUST_PROXY=1). 없으면 모두 127.0.0.1')
     ap.add_argument('--preview', action='store_true', help='발급 전에 인쇄 미리보기(POST /api/previews)도 요청')
+    ap.add_argument('--editor-calls', action='store_true',
+                    help='편집기처럼 /api/me(처음·발급 직전)와 내 작업 목록 GET /api/jobs(처음·작업이 끝날 때)도 부름')
     ap.add_argument('--no-download', dest='download', action='store_false', help='다운로드를 하지 않음')
     ap.add_argument('--poll', type=float, default=0.3, help='상태 조회 최소 간격(초, 서버 poll_after_sec과 2초 중 작은 값 이상)')
     ap.add_argument('--interval', type=float, default=0.2, help='작업기 빈 대기열 확인 간격(초)')

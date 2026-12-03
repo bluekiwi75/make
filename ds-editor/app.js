@@ -20,7 +20,7 @@
     imageMaxBytes: 20000000, imageMaxPixels: 50000000, imageMaxSide: 10000,
     textMaxLen: 200, historyMax: 60, historyMaxChars: 30000000,
     termsVersion: 'draft-0', termsText: null, termsUrl: null, contactUrl: null, pollMs: 5000, uploadTimeoutMs: 180000,
-    minUploadPpi: 150, bleedChoices: [0, 1, 2, 3], bleedMaxMm: 3, sizeMinPct: 10, sizeMaxPct: 2000, sizeMaxLongMm: 10000,
+    minUploadPpi: 150, bleedChoices: [0, 1, 2, 3], bleedMaxMm: 3, sizeMinPct: 10, sizeMaxPct: 2000, sizeMaxLongMm: 5000,
     pageMaxMm: 5000, marksSlugMm: 5, rightsVersion: 'draft-0', designMaxBytes: 2000000, designMaxAssets: 20, freeUpload: true,
     previewPollMs: 1000, previewSlowSec: 20, previewTimeoutSec: 180, ackOverlapText: null, ackColorText: null
   }, window.DS_CONFIG || {});
@@ -48,7 +48,7 @@
   var FONT_TABLE = {
     weights: [[/Thin|Hairline|Light/i, 300], [/Black|Heavy|ExtraB|Ultra/i, 900], [/SemiB|DemiB|Demi/i, 600], [/Bold|-B$|_B$/i, 700], [/Medium/i, 500]],
     defWeight: 400, boldMin: 600,
-    fonts: [{ id: 'noto-sans-kr', family: DEFAULT_FONT, res: [/NotoSansCJK|NotoSansKR|Noto Sans CJK|Noto Sans KR/i], server: true }],
+    fonts: [{ id: 'noto-sans-kr', family: DEFAULT_FONT, res: [/NotoSansCJK|NotoSansKR|Noto Sans CJK|Noto Sans KR/i], server: true, ttfR: true, ttfB: true, adj: 1 }],
     fallback: 'noto-sans-kr'
   };
   /* 서버 규칙과 같은 형식 (tools/ds_spec.py) */
@@ -220,12 +220,28 @@
       return document.fonts.load('400 20px "' + family + '"');
     }).catch(function () {});
   }
+  /* 웹 글꼴이 늦게 도착하면(템플릿을 연 뒤) Fabric의 글자 폭 캐시(fabric.cache.charWidthsCache)에 대신 쓰인 글꼴의 폭이 남는다.
+     캐시를 비우고 글자 크기·폭(템플릿 칸 맞춤, 고정 글자의 PSD 맞춤·줄바꿈 방지)을 다시 계산한다. */
   function refreshTextLayout() {
+    if (fabric.cache && fabric.cache.clearFontCache) fabric.cache.clearFontCache();
     canvas.getObjects().forEach(function (o) {
-      if (isText(o)) { o.dirty = true; if (o.initDimensions) o.initDimensions(); }
+      if (isText(o)) {
+        o.dirty = true;
+        if (o.initDimensions) o.initDimensions();
+        if (mode === 'template' && tpl && tpl.objs[o.dsName] !== o) fitStatic(o);
+      }
     });
     if (mode === 'template') refitAll();
     canvas.requestRenderAll();
+    layoutSeq++;
+  }
+  var layoutSeq = 0;
+  /* 지금 캔버스 글자에 쓰인 글꼴 모두를 불러온 뒤 다시 계산(글꼴 CSS가 늦게 붙은 경우) */
+  function reloadCanvasFonts() {
+    var fams = {};
+    fams[DEFAULT_FONT] = 1;
+    canvas.getObjects().forEach(function (o) { if (isText(o) && o.fontFamily) fams[o.fontFamily] = 1; });
+    return Promise.all(Object.keys(fams).map(loadFont));
   }
   function fontFail() {
     if (fontsFailed) return;
@@ -251,7 +267,7 @@
     var t = setTimeout(function () { if (!done) fontFail(); }, 8000);
     l.onload = function () {
       done = true; clearTimeout(t);
-      loadFont(DEFAULT_FONT).then(function () {
+      reloadCanvasFonts().then(function () {
         var ok = document.fonts && document.fonts.check && document.fonts.check('400 20px "' + DEFAULT_FONT + '"');
         var faces = 0;
         if (document.fonts && document.fonts.forEach) document.fonts.forEach(function (f) { if (f.family.replace(/"/g, '') === DEFAULT_FONT && f.status === 'loaded') faces++; });
@@ -302,8 +318,13 @@
     }).filter(Boolean);
     var fonts = j.fonts.map(function (f) {
       if (!f || typeof f.id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(f.id) || !/^[A-Za-z0-9 ]{1,40}$/.test(f.family || '')) return null;
-      var sf = f.server && typeof f.server === 'object' && typeof f.server.family === 'string' && f.server.family;
-      return { id: f.id, family: f.family, res: (Array.isArray(f.match) ? f.match : []).map(re).filter(Boolean), server: !!sf };
+      var srv = f.server && typeof f.server === 'object' ? f.server : null;
+      var sf = srv && typeof srv.family === 'string' && srv.family;
+      var ttf = function (k) { return !!(sf && typeof srv[k] === 'string' && srv[k]); };
+      /* width_adjust(선택): 화면 글꼴이 인쇄 글꼴과 다를 때(예: 나눔바른고딕 -> 화면 Nanum Gothic) 템플릿 모드에서 가로 폭에 곱하는 계수 */
+      var wa = f.width_adjust;
+      return { id: f.id, family: f.family, res: (Array.isArray(f.match) ? f.match : []).map(re).filter(Boolean), server: !!sf,
+        ttfR: ttf('regular'), ttfB: ttf('bold'), adj: typeof wa === 'number' && wa >= 0.8 && wa <= 1.25 ? wa : 1 };
     }).filter(Boolean);
     var fb = fonts.filter(function (f) { return f.id === j.fallback && f.server; })[0];
     if (!fonts.length || !fb) return null;
@@ -975,17 +996,24 @@
 
   /* ---------- 샘플·템플릿 레이어 만들기 ---------- */
   /* 원본(PSD·AI) 글꼴 이름 -> 편집기 글꼴/굵기. fonts.json 대응표(서버 렌더와 같은 표)를 따른다.
-     printOnly(템플릿 모드): 서버 글꼴이 있는 항목만 쓰고, 맞는 것이 없으면 양쪽 모두 같은 대체 글꼴(fallback). */
-  function mapFont(name, printOnly) {
+     printOnly(템플릿 모드): 서버 글꼴이 있는 항목만 쓰고, 맞는 것이 없으면 양쪽 모두 같은 대체 글꼴(fallback).
+     ai(템플릿 모드의 AI 글자): 렌더(reportlab)는 TTF 파일이 있어야 그 글꼴로 인쇄하므로, 그 굵기의 TTF(server.regular/bold)가
+     없는 항목(예: 노토 산스 — 서버 글꼴이 OTF/TTC)은 렌더처럼 대체 글꼴로 보인다(화면 = 인쇄). PSD 글자는 서버 글꼴 이름만 있으면 됨. */
+  function mapFont(name, printOnly, ai) {
     var n = String(name || ''), T = FONT_TABLE, weight = T.defWeight, i;
     for (i = 0; i < T.weights.length; i++) if (T.weights[i][0].test(n)) { weight = T.weights[i][1]; break; }
-    var hit = null;
+    var hit = null, bold = weight >= T.boldMin;
     for (i = 0; i < T.fonts.length && !hit; i++) {
       var f = T.fonts[i];
-      if ((!printOnly || f.server) && f.res.some(function (r) { return r.test(n); })) hit = f;
+      if ((!printOnly || f.server) && (!ai || (bold ? f.ttfB : f.ttfR)) && f.res.some(function (r) { return r.test(n); })) hit = f;
     }
     var fb = hit || T.fonts.filter(function (f) { return f.id === T.fallback; })[0] || { id: null, family: DEFAULT_FONT };
-    return { family: fb.family, weight: String(weight), id: fb.id, bold: weight >= T.boldMin, substituted: !hit };
+    return { family: fb.family, weight: String(weight), id: fb.id, bold: bold, substituted: !hit };
+  }
+  /* 대응표 항목의 화면 폭 보정 계수(width_adjust, 없으면 1) */
+  function fontAdj(id) {
+    var f = FONT_TABLE.fonts.filter(function (x) { return x.id === id; })[0];
+    return f && f.adj ? f.adj : 1;
   }
   function num(v, fb) { v = Number(v); return isFinite(v) ? v : (fb || 0); }
   function color(v) { return typeof v === 'string' && /^(#[0-9a-f]{3,8}|transparent|rgba?\([\d.,\s%]+\))$/i.test(v) ? v : null; }
@@ -1002,7 +1030,8 @@
       return new fabric.Group(items, { dsName: l.name });
     }
     if (l.kind === 'text') {
-      var f = l.font ? mapFont(l.font, printOnly) : { family: DEFAULT_FONT, weight: '700' };
+      var f = l.font ? mapFont(l.font, printOnly, printOnly && l.cx == null) : { family: DEFAULT_FONT, weight: '700' };
+      var adj = printOnly && f.id ? fontAdj(f.id) : 1;
       var o = { width: Math.round(num(l.w) * 1.3) + 10, fontSize: num(l.size, 20), fontFamily: f.family, fontWeight: f.weight, fill: color(l.fill) || '#000000',
         lineHeight: 1, dsName: l.name, opacity: l.op == null ? 1 : num(l.op, 1), charSpacing: num(l.spacing) };
       if (l.cx != null) {   /* PSD: 중심 기준으로 놓고 회전 적용 */
@@ -1012,9 +1041,21 @@
       if (color(l.stroke) && l.sw) { o.stroke = color(l.stroke); o.strokeWidth = num(l.sw) * 2; o.paintFirst = 'stroke'; o.strokeLineJoin = 'round'; }
       var t = new fabric.Textbox(String(l.text == null ? '' : l.text), o);
       if (color(l.glow) && l.glow_size) t.set('shadow', new fabric.Shadow({ color: color(l.glow), blur: num(l.glow_size) * 1.5, offsetX: 0, offsetY: 0 }));
-      if (l.cx != null && l.size) {   /* 글꼴이 달라 폭이 어긋나면 원본 글자 폭에 맞춰 크기를 보정 */
-        var rad = num(l.angle) * Math.PI / 180;
-        var target = Math.max(10, (num(l.w) - Math.abs(Math.sin(rad)) * l.size) / Math.max(0.5, Math.cos(rad)));
+      if (printOnly) {
+        /* 템플릿(인쇄용): 서버 렌더와 같은 규칙. PSD 글자는 렌더(FIT_JS)처럼 원래 크기로 놓고, 글자 칸(레이어 폭)보다 넓을 때만
+           최소 FIT_MIN까지 줄인다(키우지 않음). 줄바꿈은 하지 않는다(렌더 white-space:pre). width_adjust는 가로 배율로. */
+        t.dsAdj = adj;
+        if (l.cx != null) {
+          t.dsSize = num(l.size, 20); t.dsLayerW = num(l.w);
+          if (l.size) {
+            var rad = num(l.angle) * Math.PI / 180;
+            t.dsFitW = Math.max(10, (num(l.w) - Math.abs(Math.sin(rad)) * l.size) / Math.max(0.5, Math.cos(rad)));
+          }
+        }
+        fitStatic(t);
+      } else if (l.cx != null && l.size) {   /* 자유 모드 샘플: 글꼴이 달라 폭이 어긋나면 원본 글자 폭에 맞춰 크기를 보정(인쇄와 무관) */
+        var rad2 = num(l.angle) * Math.PI / 180;
+        var target = Math.max(10, (num(l.w) - Math.abs(Math.sin(rad2)) * l.size) / Math.max(0.5, Math.cos(rad2)));
         t.initDimensions();
         var cur = t.calcTextWidth();
         if (cur > 0) { var k = Math.min(1.25, Math.max(0.6, target / cur)); if (Math.abs(k - 1) > 0.03) { t.set('fontSize', l.size * k); t.initDimensions(); } }
@@ -1038,7 +1079,7 @@
   }
   function fontsOf(layers, printOnly) {
     var fams = {};
-    layers.forEach(function (l) { if (l.kind === 'text') fams[(l.font ? mapFont(l.font, printOnly).family : DEFAULT_FONT)] = 1; });
+    layers.forEach(function (l) { if (l.kind === 'text') fams[(l.font ? mapFont(l.font, printOnly, printOnly && l.cx == null).family : DEFAULT_FONT)] = 1; });
     return Object.keys(fams).concat([DEFAULT_FONT]);
   }
   function loadSample(s) {
@@ -1154,6 +1195,7 @@
     mode = 'free'; tpl = null;
     $('tpl-fields').textContent = '';
     $('tpl-boxes').textContent = '';
+    notice('subst', null); notice('screenfont', null);
     setModeUi();
     resetHistory();
   }
@@ -1186,7 +1228,8 @@
         if (isText(o) && t.editable.texts.indexOf(n) >= 0 && seen['t:' + n] === 1) {
           editableObj(o);
           tpl.texts.push(n); tpl.objs[n] = o; tpl.orig[n] = nfc(o.text);
-          tpl.base[n] = { fontSize: o.fontSize, psd: o.originX === 'center', left: o.left, top: o.top, angle: o.angle || 0 };
+          tpl.base[n] = { fontSize: o.dsSize || o.fontSize, psd: o.originX === 'center', left: o.left, top: o.top, angle: o.angle || 0,
+            fitW: o.dsFitW || 0, layerW: o.dsLayerW || 0, adj: o.dsAdj || 1 };
         } else if (o.type === 'image' && t.editable.images.indexOf(n) >= 0 && seen['image:' + n] === 1) {
           editableObj(o);
           tpl.images.push(n); tpl.objs[n] = o; tpl.origImg[n] = o;
@@ -1210,7 +1253,12 @@
       refitAll();
       canvas.requestRenderAll();
       notice('tpl', bad || failed ? '템플릿 그림 ' + (bad + failed) + '개를 불러오지 못했습니다' + (bad ? ' (허용하지 않는 주소 ' + bad + '개 차단)' : '') + '.' : null);
-      notice('subst', t.font_substituted ? '이 상품의 원본 글꼴 일부가 대체 글꼴로 표시·인쇄됩니다.' : null);
+      /* 대체 글꼴: 변환기 표시(font_substituted) + 편집기가 렌더 규칙으로 다시 본 것(AI 글자의 TTF 없는 글꼴, 예: 노토 산스 -> 나눔고딕) */
+      var tl = t.layers.filter(function (l) { return l && l.kind === 'text' && l.font; });
+      tpl.fontSubst = t.font_substituted === true || tl.some(function (l) { return mapFont(l.font, true, l.cx == null).substituted; });
+      var look = tl.map(function (l) { return mapFont(l.font, true, l.cx == null); }).filter(function (m) { return !m.substituted && fontAdj(m.id) !== 1; });
+      notice('subst', tpl.fontSubst ? '이 상품의 원본 글꼴 일부가 대체 글꼴로 표시·인쇄됩니다.' : null);
+      notice('screenfont', look.length ? '일부 글자는 화면에서 비슷한 글꼴로 보이고 인쇄는 원래 글꼴로 됩니다(글자 폭은 인쇄에 맞춰 보임).' : null);
       notice('tpl-closed', tpl.closed ? CLOSED_MSG : null);
       resetHistory();
       snapNow(true);
@@ -1238,25 +1286,39 @@
   function fieldLen(n, v) {      // ds_spec.validate와 같게: 칸 한도는 줄바꿈을 빼고 센다
     return fieldMax(n) ? cpLen(nfc(v).replace(/\n/g, '')) : cpLen(nfc(v));
   }
+  /* 템플릿의 고정(편집 칸이 아닌) 글자: PSD는 렌더 규칙으로 크기를 맞추고, 모두 줄바꿈 없이 한 줄 그대로(Textbox 폭 = 글자 폭) */
+  function fitStatic(o) {
+    var adj = o.dsAdj || 1, txt = o.text;
+    if (o.dsSize && o.dsFitW) {
+      var w0 = natWidth(o, txt, o.dsSize) * adj;
+      var k = w0 > o.dsFitW ? Math.max(FIT_MIN, o.dsFitW / w0) : 1;
+      o.set('fontSize', o.dsSize * k);
+    }
+    var w = natWidth(o, txt, o.fontSize);
+    o.set({ text: txt, width: Math.max(4, w + 2), scaleX: adj });
+    o.initDimensions(); o.setCoords(); o.dirty = true;
+  }
   function fitText(n) {
-    var o = tpl.objs[n], b = tpl.base[n], cur = o.text;
+    var o = tpl.objs[n], b = tpl.base[n], cur = o.text, adj = b.adj || 1;
     var wO = natWidth(o, tpl.orig[n], b.fontSize);
     var wN = natWidth(o, cur, b.fontSize);
-    var ratio = wO > 0 ? wN / wO : (wN > 0 ? Infinity : 1);
+    /* PSD: 렌더(FIT_JS)처럼 원래 크기의 새 글자 폭(화면 보정 포함)을 글자 칸 폭과 비교. AI: 원래 글자 폭과 비교 */
+    var ratio = b.psd && b.fitW ? wN * adj / b.fitW : wO > 0 ? wN / wO : (wN > 0 ? Infinity : 1);
     var k = ratio > 1 ? Math.max(FIT_MIN, 1 / ratio) : 1;
     var over = ratio * k > FIT_TOL + 1e-9;
     var al = fieldAlign(n);
     if (al) o.set('textAlign', al);      // 여러 줄이면 렌더처럼 줄마다 같은 기준으로
     if (b.psd) {
       var fs = b.fontSize * k;
-      var w = natWidth(o, cur, fs);
-      var sh = al === 'left' ? (w - wO) / 2 : al === 'right' ? (wO - w) / 2 : 0;
+      var w = natWidth(o, cur, fs), wd0 = w * adj, lw = b.layerW || wO * adj;
+      /* 렌더처럼 원래 글자 상자(레이어 사각형)의 왼쪽·오른쪽 끝을 고정점으로 */
+      var sh = al === 'left' ? (wd0 - lw) / 2 : al === 'right' ? (lw - wd0) / 2 : 0;
       var rad = b.angle * Math.PI / 180;
-      o.set({ text: cur, fontSize: fs, width: Math.max(4, w + 2), scaleX: 1, left: b.left + sh * Math.cos(rad), top: b.top + sh * Math.sin(rad) });
+      o.set({ text: cur, fontSize: fs, width: Math.max(4, w + 2), scaleX: adj, left: b.left + sh * Math.cos(rad), top: b.top + sh * Math.sin(rad) });
     } else {
-      var wd = wN * k;
-      var x = al === 'center' ? b.left + (wO - wd) / 2 : al === 'right' ? b.left + wO - wd : b.left;
-      o.set({ text: cur, fontSize: b.fontSize, width: Math.max(4, wN + 2), scaleX: k, left: x });
+      var wd = wN * k * adj, wOd = wO * adj;
+      var x = al === 'center' ? b.left + (wOd - wd) / 2 : al === 'right' ? b.left + wOd - wd : b.left;
+      o.set({ text: cur, fontSize: b.fontSize, width: Math.max(4, wN + 2), scaleX: k * adj, left: x });
     }
     o.initDimensions(); o.setCoords(); o.dirty = true;
     /* 넘침 판정은 렌더처럼 정렬과 무관(가장 긴 줄 폭 / 원래 폭). 정렬은 놓는 자리에만 쓰여 겹침 위치가 렌더와 같아진다 */
@@ -2517,7 +2579,7 @@
     ul.appendChild(mkLi('화면의 색은 모니터에 따라 실제 인쇄물과 다르게 보일 수 있습니다.'));
     ul.appendChild(mkLi('자동 검사는 참고용이며 인쇄소의 파일 확인을 대신하지 않습니다. 인쇄 전에 인쇄소에서 파일을 확인받으세요.'));
     ul.appendChild(mkLi('완료되면 다운로드 확인 화면에서 받습니다. 받을 수 있는 기간과 횟수는 완료 화면에 표시됩니다.'));
-    if (tpl.data.font_substituted) ul.appendChild(mkLi('이 상품의 원본 글꼴 일부가 대체 글꼴로 인쇄됩니다.', 'warn'));
+    if (tpl.fontSubst || tpl.data.font_substituted) ul.appendChild(mkLi('이 상품의 원본 글꼴 일부가 대체 글꼴로 인쇄됩니다.', 'warn'));
     if (fontsFailed) ul.appendChild(mkLi('웹 글꼴을 불러오지 못해 편집기 화면의 글자 모양이 인쇄 결과와 다를 수 있습니다.', 'warn'));
     if (!trimMm()) ul.appendChild(mkLi('이 상품은 크기 정보가 없어 원본 크기로만 만들 수 있습니다.'));
   }

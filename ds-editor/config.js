@@ -49,7 +49,7 @@ window.DS_CONFIG = Object.assign({
   bleedMaxMm: 3,
   sizeMinPct: 10,
   sizeMaxPct: 2000,
-  sizeMaxLongMm: 10000,
+  sizeMaxLongMm: 5000,
   pageMaxMm: 5000,
   marksSlugMm: 5,
   rightsVersion: 'draft-0',

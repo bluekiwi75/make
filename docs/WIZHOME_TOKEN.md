@@ -122,3 +122,25 @@ def ds_token(member_no, tier, tier_exp=None):
 - SMTP 계정: `DS_SMTP_HOST`, `DS_SMTP_PORT`, `DS_SMTP_TLS`(starttls|ssl), `DS_SMTP_USER`, `DS_SMTP_PASSWORD`, `DS_SMTP_FROM`, 운영자 주소 `DS_OPS_EMAIL`. 모두 환경변수로만(B04).
 
 두 키(`DS_NOTIFY_WEBHOOK_KEY`, `DS_MEMBER_LOOKUP_KEY`)는 32자 이상, 다른 비밀값과 다른 값으로 둡니다. 메일 내용은 발급 완료·만료 하루 전·실패·보류 안내뿐이며 광고 문구는 넣지 않습니다. 메일의 링크는 로그인이 필요한 다운로드 확인 화면(`/d/…`)입니다.
+
+## 8. 회원 IP와 `DS_TRUST_PROXY` (속도 제한, wave7)
+
+디스의 속도 제한(무작위 대입 방어 포함)은 "회원 IP"를 기준으로 셉니다. 디스가 회원 IP를 어디서 읽는지는 `DS_TRUST_PROXY` 하나로 정합니다.
+
+| 배치 | `DS_TRUST_PROXY` | 회원 IP로 쓰는 값 |
+|---|---|---|
+| 대기열이 바깥에 직접 열려 있음(앞단 프록시 없음) | **0(기본)** — 반드시 0 | 접속 주소. `X-Forwarded-For`는 무시(회원이 마음대로 넣을 수 있으므로) |
+| 앞단 nginx/Caddy **하나**가 있고, 대기열은 127.0.0.1에만 붙어 바깥에서 직접 닿지 않음 | **1** | `X-Forwarded-For`의 **마지막 값** |
+
+**1로 켜도 되는 조건(모두 지킬 것)**
+1. 대기열은 `--host 127.0.0.1`(기본)로만 듣고, 방화벽에서도 대기열 포트(8800 등)를 바깥에 열지 않는다. 바깥에서 직접 닿으면 회원이 `X-Forwarded-For`를 꾸며 IP 한도를 피할 수 있다.
+2. 앞단 프록시가 `X-Forwarded-For`를 **자기가 본 상대 주소 하나로 덮어쓴다**(nginx `proxy_set_header X-Forwarded-For $remote_addr;`, `tools/deploy/nginx-ds.conf.example`). 덧붙이는 방식(`$proxy_add_x_forwarded_for`)도 마지막 값은 같지만 덮어쓰기를 권장.
+3. 프록시가 둘 이상 겹쳐 있거나(CDN → nginx 등) 앞 프록시 주소를 믿을 수 없는 배치에서는 마지막 값이 회원 IP가 아니므로 이대로 쓰면 안 된다(이 경우 가장 바깥 프록시가 회원 IP를 한 값으로 넘기도록 맞춘 뒤 켤 것).
+
+**프록시가 있는데 0으로 두면**: 모든 회원이 프록시 주소(127.0.0.1) 하나로 보여, IP별 한도(`DS_RATE_IP_PER_MIN` 분당 60 등)를 **회원 전체가 나눠 씁니다** — 사무실 하나가 아니라 사이트 전체가 막힙니다. 배포 때 반드시 확인하세요.
+
+**같은 사무실(같은 공인 IP)의 회원 여럿**: 이것은 정상 상황이라 IP 한도를 나눠 씁니다. 그래서 회원에게 꼭 필요한 조회는 일반 IP 한도와 따로 셉니다.
+- 다운로드 확인 화면·다운로드·화면의 재발급 단추(`/d/…`, 로그인 회원): 회원별 `DS_RATE_DOWNLOAD_PER_MIN`(30) + IP 상한 `DS_RATE_DOWNLOAD_IP_PER_MIN`(600). 비로그인은 일반 IP 한도.
+- 틀린 다운로드 링크(서명 틀림·남의 작업 링크): IP별 `DS_RATE_DOWNLOAD_FAIL_IP_PER_MIN`(10), 회원별 `DS_RATE_DOWNLOAD_FAIL_PER_MIN`(5). 넘으면 그 IP(또는 회원)의 `/d/` 요청을 링크를 보기 전에 잠시 429. 서명·로그인·본인 확인·횟수 제한은 그대로.
+- 작업 상태·미리보기 상태·미리보기 그림·내 작업 목록(로그인 회원): IP 상한 `DS_RATE_STATUS_IP_PER_MIN`(600) + 회원별 한도(`DS_RATE_STATUS_PER_MIN` 120, 목록 `DS_RATE_JOBS_LIST_PER_MIN` 30).
+- 그 밖(로그인 넘겨받기, `/api/me`, 미리보기 요청, 발급 접수, 저장 등)은 일반 IP 한도 `DS_RATE_IP_PER_MIN`(60)을 나눠 씁니다. 회원이 많은 사무실이 있으면 이 값을 올리는 것을 검토하세요(숫자는 `docs/notes/wave7-Q.md`).

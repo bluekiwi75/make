@@ -1,5 +1,6 @@
 {
   "_note": "디스 글꼴 대응표(단일 원천, PLAN A23·D13-1). 편집기(app.js)와 서버 렌더(render_job.py)가 이 파일 하나를 읽는다. 형식은 docs/notes/wave5-E.md. 라이선스는 사용자 확인 전(license_checked=false).",
+  "_note_screen": "화면=인쇄 방침(wave7-E). ① 구글 글꼴에는 나눔바른고딕이 없어(나눔고딕·나눔명조·나눔펜 등만 있음) 화면은 family(Nanum Gothic)로 보이고, 선택 항목 width_adjust(0.8~1.25, 없으면 1)를 템플릿 모드에서 가로 배율로 곱해 인쇄 폭에 맞춘다(렌더는 이 키를 읽지 않음). 진짜 글꼴을 자체 호스팅하면(config.js fontCss) family를 그 이름으로 바꾸고 width_adjust를 지운다. ② server.regular/bold(TTF)가 null인 항목(노토 산스)은 AI 글자가 렌더에서 fallback(나눔고딕)으로 인쇄되므로 편집기 템플릿 모드도 AI 글자는 fallback으로 그리고 '대체 글꼴' 안내를 띄운다. PSD 글자는 서버에 server.family가 설치되어 있으면 그 글꼴로 인쇄된다.",
   "version": 2,
   "default": "noto-sans-kr",
   "fallback": "nanum-gothic",
@@ -17,7 +18,7 @@
      "match": ["NotoSansCJK", "NotoSansKR", "Noto Sans CJK", "Noto Sans KR"],
      "server": {"family": "Noto Sans CJK KR", "regular": null, "bold": null},
      "license": "SIL OFL 1.1", "license_checked": false},
-    {"id": "nanum-barun-gothic", "name": "나눔바른고딕", "family": "Nanum Gothic", "google": null, "weights": [400, 700], "pick": false,
+    {"id": "nanum-barun-gothic", "name": "나눔바른고딕", "family": "Nanum Gothic", "google": null, "weights": [400, 700], "pick": false, "width_adjust": 0.94,
      "match": ["NanumBarunGothic", "Nanum Barun Gothic"],
      "server": {"family": "NanumBarunGothic", "regular": "NanumBarunGothic.ttf", "bold": "NanumBarunGothicBold.ttf"},
      "license": "SIL OFL 1.1", "license_checked": false},

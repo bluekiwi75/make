@@ -28,6 +28,7 @@ API (회원 쓰기 요청은 쿠키 + X-CSRF-Token 헤더. /d/ 화면의 폼은 
   GET  /d/<링크>                  회원: 다운로드 확인 화면(HTML). 횟수 불변. 로그인 안내 401 / 남의 것 403 / 만료 410(재발급 단추) / 횟수 끝 429
   POST /d/<링크>                  회원: PDF 전송(끝까지 보냈을 때만 횟수 +1)
   POST /d/<링크>/reissue          회원: 화면의 재발급 단추
+                                  /d/는 일반 IP 한도 대신 회원별·IP 상한·틀린 링크 한도(DS_RATE_DOWNLOAD_*, docs/WIZHOME_TOKEN.md 8절)
   POST /api/assets                회원(권리 확인 뒤, DS_REQUIRE_RIGHTS_ACK): 그림(JPEG/PNG) 본문 그대로 -> 201 {"asset_id","w","h","format","preview_url"}
   GET  /api/assets/<id>           회원: 그림 정보
   GET  /api/assets/<id>/preview   회원: 긴 변 2000px 축소본
@@ -420,6 +421,19 @@ class RateLimiter:
                 return 0
             self.d[key] = (tok, now)
             return max(1, int(math.ceil((1.0 - tok) / rate)))
+
+    def peek(self, key, per_min, now=None):
+        """hit과 같은 판단이지만 토큰을 쓰지 않는다(실패만 세는 통이 비었는지 미리 볼 때). 허용이면 0, 아니면 기다릴 초."""
+        if per_min <= 0:
+            return 0
+        now = time.monotonic() if now is None else now
+        rate = per_min / 60.0
+        with self.lock:
+            if key not in self.d:
+                return 0
+            tok, last = self.d[key]
+            tok = min(float(per_min), tok + (now - last) * rate)
+            return 0 if tok >= 1.0 else max(1, int(math.ceil((1.0 - tok) / rate)))
 
     def prune(self, now=None):
         """60초 넘게 쓰지 않은 통은 이미 가득 찼으므로 지운다(메모리 정리)."""
@@ -1460,6 +1474,13 @@ class H(BaseHTTPRequestHandler):
             self.rate('stip:' + self.client_ip(), CFG['rate_status_ip'], '상태 조회')
             self.rate('st:' + self.member()['sub'], CFG['rate_status'], '상태 조회')
             return self.preview_get(p)
+        if m == 'GET' and p == ['api', 'jobs'] and self.member():
+            # 내 작업 목록(wave7): 일반 IP 한도 대신 조회용 넓은 IP 상한 + 회원별 목록 한도(list_jobs의 jl:)로 센다.
+            # 같은 사무실 회원들이 작업함을 열어도 서로의 접수를 막지 않게. 비로그인은 아래 일반 한도 -> 401
+            self.rate('stip:' + self.client_ip(), CFG['rate_status_ip'], '상태 조회')
+            return self.list_jobs(url)
+        if p[:1] == ['d']:
+            return self.d_entry(m, p)
         # 요청 속도 제한 (A15): IP별, 로그인 회원별
         self.rate('ip:' + self.client_ip(), CFG['rate_ip'])
         s = self.member()
@@ -1473,8 +1494,6 @@ class H(BaseHTTPRequestHandler):
             return self.notification_routes(m, p)
         if p[:2] == ['api', 'templates']:
             return self.template_routes(m, p)
-        if p[:1] == ['d']:
-            return self.d_routes(m, p)
         if m == 'GET' and p == ['api', 'me']:
             return self.api_me()
         if m == 'GET' and p == ['api', 'config']:
@@ -2099,6 +2118,7 @@ class H(BaseHTTPRequestHandler):
     def d_context(self, tok):
         t = parse_link(tok)
         if not t:
+            self.d_fail(self.member())
             raise HTTPErr(403, '유효하지 않은 링크입니다. 작업 상태 화면에서 링크를 다시 받아 주세요')
         s = self.member()
         if not s:
@@ -2107,6 +2127,7 @@ class H(BaseHTTPRequestHandler):
                           html_action=act)
         r = self.own_job(t[0], s)
         if not r:
+            self.d_fail(s)      # 서명은 맞지만 남의 링크(받은 링크를 다른 회원이 엶): 같은 실패로 센다
             raise HTTPErr(403, '본인이 발급한 파일만 받을 수 있습니다')
         return s, r, t
 
@@ -2124,6 +2145,31 @@ class H(BaseHTTPRequestHandler):
         if state == 'pending':
             raise HTTPErr(409, '아직 파일을 만들고 있습니다. 잠시 뒤 다시 열어 주세요')
         raise HTTPErr(404, '받을 수 있는 파일이 없습니다')
+
+    def d_entry(self, m, p):
+        """다운로드 확인 화면·다운로드·화면의 재발급 단추(/d/…)의 속도 제한 (wave7).
+        로그인 회원은 일반 IP 한도(분당 60, 같은 사무실 회원이 나눠 씀) 대신 회원별 DS_RATE_DOWNLOAD_PER_MIN
+        + 넓은 IP 상한 DS_RATE_DOWNLOAD_IP_PER_MIN으로 센다. 비로그인은 전처럼 일반 IP 한도(어차피 401).
+        링크 대입 방어: 서명이 틀린 링크·남의 작업 링크는 실패 통(IP별 DS_RATE_DOWNLOAD_FAIL_IP_PER_MIN, 회원별
+        DS_RATE_DOWNLOAD_FAIL_PER_MIN)에 세고, 실패 통이 비면 링크를 보기도 전에 429. 서명·로그인·본인·횟수 확인은 그대로."""
+        ip, s = self.client_ip(), self.member()
+        wait = max(RATE.peek('dfip:' + ip, CFG['rate_download_fail_ip']),
+                   RATE.peek('dfm:' + s['sub'], CFG['rate_download_fail']) if s else 0)
+        if wait:
+            raise HTTPErr(429, '잘못된 링크 요청이 너무 많습니다. %d초 뒤에 다시 시도하세요' % wait, headers=[('Retry-After', str(wait))],
+                          code='rate_limited', retry_after=wait)
+        if s:
+            self.rate('dip:' + ip, CFG['rate_download_ip'], '다운로드 요청')
+            self.rate('dm:' + s['sub'], CFG['rate_download'], '다운로드 요청')
+        else:
+            self.rate('ip:' + ip, CFG['rate_ip'])
+        return self.d_routes(m, p)
+
+    def d_fail(self, s):
+        """틀린 링크 시도 1번을 실패 통에 센다(토큰을 쓰고, 다음 요청부터 d_entry가 미리 봄)."""
+        RATE.hit('dfip:' + self.client_ip(), CFG['rate_download_fail_ip'])
+        if s:
+            RATE.hit('dfm:' + s['sub'], CFG['rate_download_fail'])
 
     def d_routes(self, m, p):
         tok = p[1] if len(p) > 1 else ''
@@ -3140,7 +3186,7 @@ SETTINGS = [
     ('DS_JOBS_LIST_MAX', 'jobs_list_max', 100, int, 1, 'GET /api/jobs 한 쪽 최대 건수'),
     ('DS_RATE_JOBS_LIST_PER_MIN', 'rate_jobs_list', 30, int, 0, '회원별 분당 작업 목록 요청 수(일반 한도와 함께, 0=끔)'),
     ('DS_RATE_STATUS_PER_MIN', 'rate_status', 120, int, 0, '회원별 분당 작업 상태 조회 수(일반 IP·회원 한도 대신, 0=끔)'),
-    ('DS_RATE_STATUS_IP_PER_MIN', 'rate_status_ip', 600, int, 0, 'IP별 분당 작업 상태 조회 수(한 사무실 여러 창, 0=끔)'),
+    ('DS_RATE_STATUS_IP_PER_MIN', 'rate_status_ip', 600, int, 0, 'IP별 분당 조회 수: 작업 상태·미리보기 상태·내 작업 목록(로그인 회원, 한 사무실 여러 창, 0=끔)'),
     ('DS_POLL_RENDERING_SEC', 'poll_rendering', 5, int, 1, '만드는 중일 때 상태 조회 권장 간격 초(poll_after_sec)'),
     ('DS_POLL_QUEUED_SEC', 'poll_queued', 10, int, 1, '대기 중일 때 기본 조회 간격 초'),
     ('DS_POLL_PER_AHEAD_SEC', 'poll_per_ahead', 2, int, 0, '앞에 기다리는 작업 1건마다 더하는 조회 간격 초'),
@@ -3160,6 +3206,11 @@ SETTINGS = [
     ('DS_PREVIEW_MAX_BYTES', 'preview_max_bytes', 20_000_000, int, 8, '작업기가 올리는 미리보기 PNG 최대 바이트'),
     ('DS_PREVIEW_META_MAX', 'preview_meta_max', 262144, int, 1024, '작업기가 보내는 미리보기 정보 JSON 최대 바이트'),
     ('DS_PREVIEW_POLL_SEC', 'preview_poll', 2, int, 1, '미리보기 상태 조회 권장 간격 초(poll_after_sec)'),
+    # wave7: 다운로드 확인 화면·다운로드(/d/…)는 일반 IP 한도와 따로 (같은 사무실 IP의 회원 여럿)
+    ('DS_RATE_DOWNLOAD_PER_MIN', 'rate_download', 30, int, 0, '로그인 회원별 분당 /d/ 요청 수(확인 화면·다운로드·재발급 단추, 일반 IP·회원 한도 대신, 0=끔)'),
+    ('DS_RATE_DOWNLOAD_IP_PER_MIN', 'rate_download_ip', 600, int, 0, 'IP별 분당 /d/ 요청 수(로그인 회원, 한 사무실 상한, 0=끔). 비로그인은 DS_RATE_IP_PER_MIN'),
+    ('DS_RATE_DOWNLOAD_FAIL_PER_MIN', 'rate_download_fail', 5, int, 0, '회원별 분당 틀린 /d/ 링크(서명 틀림·남의 작업) 수. 넘으면 그 회원의 /d/ 요청을 잠시 429(0=끔)'),
+    ('DS_RATE_DOWNLOAD_FAIL_IP_PER_MIN', 'rate_download_fail_ip', 10, int, 0, 'IP별 분당 틀린 /d/ 링크 수. 넘으면 그 IP의 /d/ 요청을 잠시 429(0=끔)'),
     ('DS_PREVIEW_REQUIRED', 'preview_required', 0, int, 0, '1이면 발급 요청에 preview_id와 ack_preview:true가 꼭 있어야 함(D30, 편집기 반영 뒤 켤 것)'),
 ]
 
