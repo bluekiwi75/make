@@ -20,7 +20,10 @@
 
 ## 시험 수치
 
-(최종 전체 시험 결과는 이 문서 하단 "최종 시험 기록"에 있습니다.) 부하 시험은 `-m slow`로 따로 돌립니다.
+최종 전체 시험(`python3 -m pytest tools/tests`, Chromium·ICC 개발 허용 환경): **997 통과, 2 건너뜀, 4 제외(부하 시험 `-m slow`), 2 XPASS, 실패 0** (14분 5초).
+- 건너뜀 2: 대형 PSD 시험(`DS_BIG_PSD_TEST=1`일 때만), root 권한 시험.
+- XPASS 2: 화면-인쇄 일치 시험의 PSD 사례(웨이브 7에서 고쳐 통과). `test_consistency_screen_print.py`의 `PSD_KNOWN` 표시를 지우면 정식 통과가 됩니다(정리 대상).
+- 부하 시험(`-m slow`): 4개 통과(웨이브 7 기준).
 
 ## 알려진 문제와 위험 (심각도 순)
 
@@ -43,6 +46,11 @@
 1. 사용자: `docs/QUESTIONS.md`의 A 질문 19개에 답하기, 직접 할 일 체크리스트(원본 백업 확인, 로컬에서 `scan`/`pilot`, 인쇄소 시험 접수, ICC 파일 배치와 해시 기록, 글꼴 라이선스 확인).
 2. 사용자 답에 따라: 위즈홈 연동(B01), 약관 확정(B05), 운영 서버(B06·B10).
 3. 모델: 답이 오면 `DS_PDFX`·ICC·글꼴 대응표·한도 값 등 설정 확정, 승인 템플릿 30개 만들기 지원, A36 판단.
+
+## 정리할 것
+- `test_consistency_screen_print.py`의 `PSD_KNOWN`·`WIDTH_KNOWN` 표시 제거(XPASS를 정식 통과로)
+- `docs/TODO.md`는 웨이브 이전 기록이라 이 문서와 `docs/QUESTIONS.md`가 최신입니다
+- 새 설정들을 `ds_config.py` 기본값 표로 모으기(대기열의 일부 설정은 아직 `ds_queue.py` 안에 있음)
 
 ## 읽는 곳
 
