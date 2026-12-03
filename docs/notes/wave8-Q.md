@@ -77,3 +77,7 @@
 - 실제 편집기 한 창이 분당 일반 요청을 몇 건 쓰는지(저장·템플릿·그림 업로드는 loadtest에 없음).
 
 ## 실행 기록
+- `PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider tools/tests/test_queue_*.py tools/tests/test_integration_*.py tools/tests/test_config_profile.py`
+  → **456 통과**, 2분 23초 (작업 전 queue+integration 411 + 새 30 + config_profile 15).
+- `python3 -m pytest -m slow tools/tests/test_load_queue.py -s` → **4 통과**(63초).
+- `tools/tests/test_worker_*.py test_cleanup_*.py test_editor_*.py` → 123 통과, 64 건너뜀(Chromium 없음).
