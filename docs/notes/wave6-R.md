@@ -141,5 +141,5 @@ PLAN의 값이거나 제 추측이며 설정·상수로 뺐습니다. 자체 검
 - 부하 시험은 한 장비(대기열·작업기·회원이 같은 곳)라 실제 인터넷 지연·웹서버 앞단(nginx) 영향은 없음.
 
 ## 실행 기록
-- 제 담당 시험(render·spec·config·batch·catalog·editable·consistency) + 영향받는 queue_ranges·queue_joblist·queue_templates·worker·editor_wave5: 아래 전체 실행 참조.
+- 전체 `DS_CHROMIUM=… python3 -m pytest tools/tests -rfsxX` → **899 통과, 2 건너뜀, 3 제외(slow), 3 xfail(위 알려진 불일치)**, 실패 0 (12분 20초).
 - `-m slow` 부하 시험 3개: 통과(46.5초).
