@@ -32,4 +32,4 @@ npm test     # 임시 PostgreSQL 16을 띄워 테스트 65개(예약, 부하·�
 - `public/index.html` 회원 화면, `public/admin.html` 관리자 화면
 
 ## 아직 없는 것
-문자 인증 업체 연동(`src/codes.js`의 발급 경로를 그대로 쓰고 `POST /auth/code/request`만 추가), 푸시·문자 알림, 결제, 횟수 수동 조정(보상은 1회권 지급으로), 캘린더 연동, 출석 체크.
+문자 인증 업체 연동(`src/codes.js`의 발급 경로를 그대로 쓰고 `POST /auth/code/request`만 추가), 푸시·문자 알림, 결제, 횟수 수동 조정(보상은 1회권 지급으로), 캘린더 연동.

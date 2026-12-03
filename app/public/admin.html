@@ -7,7 +7,7 @@
 <script type="module">
 import { $, el, api, getToken, setToken, useKey, fmtTime, fmtDay, dayKey, toast, baseCss, passHistoryView, linkLogin } from './common.js';
 useKey('studiomate.admin');
-$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard textarea{width:100%;font:inherit;font-size:13px;padding:8px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--fg)}.codecard .nm{font-weight:700}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}.acts{grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end}.edit,.confirm{grid-column:1/-1;border-top:1px dashed var(--line);padding-top:10px;display:flex;flex-direction:column;gap:10px}.confirm p{margin:0}.card.off{opacity:.65}.card.off .nm{text-decoration:line-through}.dayh{margin-top:8px;font-size:14px;color:var(--muted)}.rep{border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:10px;margin:0}.rep legend{font-size:13px;color:var(--muted);padding:0 4px}label.day{flex-direction:row;align-items:center;gap:4px;font-size:14px;color:var(--fg);border:1px solid var(--line);border-radius:99px;padding:6px 10px}label.day input{width:auto;margin:0}.histbox{display:flex;flex-direction:column;gap:8px}.histbox .panel{border:0;border-top:1px dashed var(--line);border-radius:0;padding:10px 0 0}';
+$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard textarea{width:100%;font:inherit;font-size:13px;padding:8px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--fg)}.codecard .nm{font-weight:700}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}.acts{grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end}.edit,.confirm{grid-column:1/-1;border-top:1px dashed var(--line);padding-top:10px;display:flex;flex-direction:column;gap:10px}.confirm p{margin:0}.card.off{opacity:.65}.card.off .nm{text-decoration:line-through}.dayh{margin-top:8px;font-size:14px;color:var(--muted)}.rep{border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:10px;margin:0}.rep legend{font-size:13px;color:var(--muted);padding:0 4px}label.day{flex-direction:row;align-items:center;gap:4px;font-size:14px;color:var(--fg);border:1px solid var(--line);border-radius:99px;padding:6px 10px}label.day input{width:auto;margin:0}.att{display:flex;gap:6px}.att button[aria-pressed="true"]{background:var(--accent);color:var(--surface)}.att button[data-v="NO_SHOW"][aria-pressed="true"]{background:var(--bad);border-color:var(--bad)}.histbox{display:flex;flex-direction:column;gap:8px}.histbox .panel{border:0;border-top:1px dashed var(--line);border-radius:0;padding:10px 0 0}';
 const app = $('#app'), nav = $('#nav'); let tab = 'today';
 const local = (d) => { const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
 
@@ -84,8 +84,23 @@ async function roster(card, c, btn) {
   const { reservations } = await api('GET', `/admin/classes/${c.id}/reservations`);
   const box = el('div', 'roster');
   if (!reservations.length) box.append(el('span', 'muted', '예약한 회원이 없어요.'));
+  const checkable = Date.now() >= new Date(c.startsAt).getTime() - 30 * 60e3;   // 시작 30분 전부터 출석 체크
+  const conf = reservations.filter((r) => r.status === 'CONFIRMED');
+  const head = el('span', 'muted');
+  const sum = () => { const a = conf.filter((r) => r.attendance === 'ATTENDED').length, ns = conf.filter((r) => r.attendance === 'NO_SHOW').length;
+    head.textContent = `출석 ${a} · 결석 ${ns} · 미체크 ${conf.length - a - ns}`; };
+  if (checkable && conf.length) { sum(); box.append(head); }
   for (const r of reservations) {
     const row = el('div'); row.append(el('span', null, `${r.name}${r.status === 'WAITLISTED' ? ' (대기)' : ''}`));
+    if (checkable && r.status === 'CONFIRMED') {
+      const grp = el('span', 'att'); const mk = (v, t) => { const b = el('button', 'ghost', t); b.setAttribute('aria-pressed', String(r.attendance === v));
+        b.onclick = async () => { const next = r.attendance === v ? null : v;
+          try { const o = await api('PATCH', `/admin/reservations/${r.id}/attendance`, { attendance: next }); r.attendance = o.attendance;
+            grp.querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x.dataset.v === r.attendance))); sum(); }
+          catch (e) { toast(e.message, 'bad'); } };
+        b.dataset.v = v; return b; };
+      grp.append(mk('ATTENDED', '출석'), mk('NO_SHOW', '결석')); row.append(grp); box.append(row); continue;
+    }
     const x = el('button', 'ghost', '취소'); x.onclick = async () => { x.disabled = true;
       try { const o = await api('DELETE', '/admin/reservations/' + r.id); toast(o.promotedReservationId ? '취소했고 대기자가 확정됐어요' : '취소했어요'); tab === 'today' && today(); } catch (e) { toast(e.message, 'bad'); x.disabled = false; } };
     row.append(x); box.append(row);
@@ -187,7 +202,7 @@ async function members() {
   for (const m of plain) {
     const c = el('div', 'card'); const mid = el('div'); mid.style.gridColumn = '1/3';
     const [label, cls] = m.codeStatus === 'none' && !m.lastLoginAt ? ['로그인 전', 'gray'] : STATUS[m.codeStatus];
-    mid.append(el('div', 'nm', m.name), el('div', 'sub', `${m.phone} · ${m.remaining}회`));
+    mid.append(el('div', 'nm', m.name), el('div', 'sub', `${m.phone} · ${m.remaining}회${m.noShows30d ? ` · 최근 30일 결석 ${m.noShows30d}회` : ''}`));
     c.append(mid, label ? el('span', 'chip ' + cls, label) : el('span'));
     const act = el('div', 'full'); act.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap';
     const hb = el('button', 'ghost', '수강권 내역'); const re = el('button', 'ghost', '로그인 링크 재발급'); act.append(hb, re);

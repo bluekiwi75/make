@@ -9,7 +9,9 @@ trap 'run "$BIN/pg_ctl -D $DATA -m immediate stop >/dev/null" || true; rm -rf "$
 P="psql -h /tmp -p 54332 -U postgres -v ON_ERROR_STOP=1 -q"
 $P -c "create database prod" postgres
 cp "$DIR/../design/schema.sql" "$DIR/../design/test.sql" "$DIR/consistency.sql" /tmp/ && chmod a+r /tmp/schema.sql /tmp/test.sql /tmp/consistency.sql
-$P -d prod -f /tmp/schema.sql; $P -d prod -f /tmp/test.sql 2>&1 | grep -v NOTICE || true
+$P -d prod -f /tmp/schema.sql
+for f in "$DIR"/../design/migrations/*.sql; do cp "$f" /tmp/mig.sql && chmod a+r /tmp/mig.sql && $P -d prod -f /tmp/mig.sql; done
+$P -d prod -f /tmp/test.sql 2>&1 | grep -v NOTICE || true
 
 echo "== 1. 백업 전 점검"; B=$($P -d prod -At -f /tmp/consistency.sql); echo "문제 ${B:-없음}"
 SUM_BEFORE=$($P -d prod -At -c "select (select count(*) from reservations)||','||(select count(*) from pass_ledger)||','||(select coalesce(sum(delta),0) from pass_ledger)||','||(select count(*) from members)")

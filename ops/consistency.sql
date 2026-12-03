@@ -39,4 +39,8 @@ where c.confirmed_count < c.capacity and c.canceled_at is null
   and exists (select 1 from reservations w
               where w.class_id = c.id and w.status = 'WAITLISTED'
                 and exists (select 1 from pass_balance b where b.member_id = w.member_id
-                            and b.remaining > 0 and b.starts_on <= current_date and b.expires_on >= current_date));
+                            and b.remaining > 0 and b.starts_on <= current_date and b.expires_on >= current_date))
+
+union all
+select 'ATTENDANCE_NOT_CONFIRMED', r.id::text, '확정이 아닌 예약에 출석 기록'
+from reservations r where r.attendance is not null and r.status <> 'CONFIRMED';

@@ -175,7 +175,7 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
     }[tab];
     need(where);
     const rows = await q(`
-      select r.id, r.status, r.canceled_at, c.id as class_id, c.name, c.instructor, c.starts_at, c.cancel_cutoff_minutes,
+      select r.id, r.status, r.canceled_at, r.attendance, c.id as class_id, c.name, c.instructor, c.starts_at, c.cancel_cutoff_minutes,
         c.canceled_at is not null as class_canceled,
         case when r.status = 'WAITLISTED' then
           (select count(*)::int from reservations w where w.class_id = r.class_id
@@ -188,6 +188,7 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       startsAt: r.starts_at, cancelCutoffMinutes: r.cancel_cutoff_minutes,
       ...(r.waitlist_position ? { waitlistPosition: r.waitlist_position } : {}),
       ...(r.canceled_at ? { canceledAt: r.canceled_at } : {}),
+      ...(r.attendance ? { attendance: r.attendance } : {}),
       ...(r.class_canceled ? { classCanceled: true } : {}) })) } };
   });
 
@@ -334,11 +335,24 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
   route('GET', '/admin/classes/:id/reservations', async ({ user, params }) => {
     need(isUuid(params.id));
     const rows = await q(`
-      select r.id, r.status, r.waitlist_seq, m.name, m.phone
+      select r.id, r.status, r.waitlist_seq, r.attendance, m.name, m.phone
       from reservations r join members m on m.id = r.member_id join classes c on c.id = r.class_id
       where r.class_id = $1 and c.studio_id = $2 and r.status in ('CONFIRMED','WAITLISTED')
       order by r.status, r.waitlist_seq, r.requested_at`, [params.id, user.studio]);
-    return { body: { reservations: rows.map((r) => ({ id: r.id, status: r.status, name: r.name, phone: r.phone })) } };
+    return { body: { reservations: rows.map((r) => ({ id: r.id, status: r.status, name: r.name, phone: r.phone, attendance: r.attendance })) } };
+  }, A);
+
+  // 출석 체크: 확정 예약에만, 수업 시작 30분 전부터. null이면 해제. 수강권은 건드리지 않는다.
+  route('PATCH', '/admin/reservations/:id/attendance', async ({ user, params, body }) => {
+    need(isUuid(params.id) && [null, 'ATTENDED', 'NO_SHOW'].includes(body.attendance ?? null) && 'attendance' in body);
+    const [r] = await q(`select r.id, c.starts_at from reservations r join classes c on c.id = r.class_id
+                         where r.id = $1 and c.studio_id = $2 and r.status = 'CONFIRMED'`, [params.id, user.studio]);
+    if (!r) throw new ApiError('NOT_FOUND');
+    if (Date.now() < new Date(r.starts_at).getTime() - 30 * 60e3) throw new ApiError('ATTENDANCE_TOO_EARLY');
+    const [u] = await q(`update reservations set attendance = $2, attendance_at = case when $2::text is null then null else now() end
+                         where id = $1 and status = 'CONFIRMED' returning id, attendance`, [r.id, body.attendance]);
+    if (!u) throw new ApiError('NOT_FOUND');
+    return { body: { id: u.id, attendance: u.attendance } };
   }, A);
 
   route('GET', '/admin/members/:id/pass/history', async ({ user, params }) => {
@@ -352,13 +366,15 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
     const rows = await q(`
       select m.id, m.name, m.phone, m.role, m.last_login_at,
              coalesce((select sum(b.remaining) from pass_balance b where b.member_id = m.id and b.expires_on >= current_date), 0)::int as remaining,
+             (select count(*)::int from reservations x join classes xc on xc.id = x.class_id
+               where x.member_id = m.id and x.attendance = 'NO_SHOW' and xc.starts_at > now() - interval '30 days') as no_shows,
              (select case when max(lc.created_at) is null or m.last_login_at >= max(lc.created_at) then 'none'
                           when bool_or(lc.used_at is null and lc.revoked_at is null and lc.expires_at > now()) then 'pending'
                           else 'expired' end
               from login_codes lc where lc.member_id = m.id) as code_status
       from members m where m.studio_id = $1 order by m.name`, [user.studio]);
     return { body: { members: rows.map((r) => ({ id: r.id, name: r.name, phone: r.phone, role: r.role,
-      remaining: r.remaining, codeStatus: r.code_status ?? 'none', lastLoginAt: r.last_login_at })) } };
+      remaining: r.remaining, codeStatus: r.code_status ?? 'none', lastLoginAt: r.last_login_at, noShows30d: r.no_shows })) } };
   }, A);
 
   // 회원 등록과 첫 인증번호 발급. 코드는 이 응답에만 나간다.

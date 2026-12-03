@@ -105,8 +105,8 @@ async function renderMine(tab = 'upcoming') {
   for (const r of rs) {
     const card = el('div', 'card'); card.append(el('span', 'time', fmtDay(r.startsAt) + ' ' + fmtTime(r.startsAt)));
     const mid = el('div'); mid.append(el('div', 'nm', r.name), el('div', 'sub', r.instructor)); card.append(mid);
-    card.append(el('span', 'chip ' + (r.status === 'WAITLISTED' ? 'warn' : r.status === 'CANCELED' ? 'gray' : ''),
-      r.status === 'WAITLISTED' ? `대기 ${r.waitlistPosition}번` : r.status === 'CANCELED' ? (r.classCanceled ? '폐강' : '취소됨') : tab === 'past' ? '참석' : '확정'));
+    card.append(el('span', 'chip ' + (r.status === 'WAITLISTED' ? 'warn' : r.status === 'CANCELED' ? 'gray' : r.attendance === 'NO_SHOW' ? 'bad' : ''),
+      r.status === 'WAITLISTED' ? `대기 ${r.waitlistPosition}번` : r.status === 'CANCELED' ? (r.classCanceled ? '폐강' : '취소됨') : tab === 'past' ? ({ ATTENDED: '출석', NO_SHOW: '결석' }[r.attendance] || '수강') : '확정'));
     if (tab === 'upcoming') card.append(cancelBox(r));
     app.append(card);
   }

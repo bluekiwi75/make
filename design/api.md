@@ -80,6 +80,7 @@
 | POST | `/admin/classes/{id}/cancel` | 폐강 (`cancel_class`) → `{refunded, waitlistCanceled}`. 다시 눌러도 `{0, 0}`, 이중 환급 없음 |
 | GET | `/admin/classes/today` | 오늘 수업 현황: 확정 인원, 대기 인원 |
 | POST | `/admin/members/{id}/passes` | `{name, count, expiresOn}` 수강권 지급 (`grant_pass`) |
+| PATCH | `/admin/reservations/{id}/attendance` | `{attendance: 'ATTENDED'|'NO_SHOW'|null}` 확정 예약만, 시작 30분 전부터(`ATTENDANCE_TOO_EARLY` 409). 명단·`/me/reservations?tab=past`에 `attendance`, `/admin/members`에 `noShows30d` |
 | DELETE | `/admin/reservations/{id}` | 관리자 취소. 항상 환급 (`p_force = true`), REFUND에 `note='관리자 취소'` |
 | GET | `/admin/members/{id}/pass/history` | 회원의 수강권 내역 → `{member:{id,name}, passes}`. 다른 스튜디오 회원은 404 |
 | GET | `/admin/classes/{id}/reservations` | 수업 명단(확정, 대기) |

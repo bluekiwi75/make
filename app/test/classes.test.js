@@ -112,3 +112,38 @@ test('폐강과 예약이 동시에 들어와도 폐강된 수업에 살아 있�
     where m.studio_id = $1 and b.remaining <> 10 - (select count(*) from reservations r where r.member_id = m.id and r.status = 'CONFIRMED')`, [studioId]);
   assert.equal(bad.length, 0, '모든 회원의 횟수가 확정 예약 수와 맞아야 함');
 });
+
+/* ---------- 출석 체크 ---------- */
+const roster = async (id) => (await call('GET', `/admin/classes/${id}/reservations`, { token: admin })).body.reservations;
+const mark = (rid, attendance, token = admin) => call('PATCH', `/admin/reservations/${rid}/attendance`, { token, body: { attendance } });
+
+test('출석: 시작 30분 전보다 이르면 409, 그 뒤 체크·변경·해제', async () => {
+  const id = await newClass(3, 5); const a = await member(); await reserve(a, id);
+  const [r] = await roster(id);
+  const early = await mark(r.id, 'ATTENDED'); assert.equal(early.status, 409); assert.equal(early.body.code, 'ATTENDANCE_TOO_EARLY');
+  await pool.query(`update classes set starts_at = now() - interval '10 minutes', ends_at = now() + interval '50 minutes' where id = $1`, [id]);
+  assert.equal((await mark(r.id, 'ATTENDED')).body.attendance, 'ATTENDED');
+  assert.equal((await mark(r.id, 'NO_SHOW')).body.attendance, 'NO_SHOW');
+  assert.equal((await roster(id))[0].attendance, 'NO_SHOW');
+  const past = (await call('GET', '/me/reservations?tab=past', { token: a })).body.reservations.find((x) => x.classId === id);
+  assert.equal(past.attendance, 'NO_SHOW');
+  const m = (await call('GET', '/admin/members', { token: admin })).body.members.find((x) => x.name === `회원${n}`);
+  assert.equal(m.noShows30d, 1);
+  assert.equal((await mark(r.id, null)).body.attendance, null);
+  assert.equal(await left(a), 9, '출석 체크는 횟수를 건드리지 않음');
+});
+
+test('출석: 대기 예약·다른 스튜디오·회원 토큰·잘못된 값은 거부, 체크된 예약도 관리자 취소 가능', async () => {
+  const id = await newClass(1, 0.25); const a = await member(), b = await member();
+  await reserve(a, id); await reserve(b, id);
+  const rs = await roster(id); const conf = rs.find((x) => x.status === 'CONFIRMED'), wait = rs.find((x) => x.status === 'WAITLISTED');
+  assert.equal((await mark(wait.id, 'ATTENDED')).status, 404);
+  assert.equal((await mark(conf.id, 'ATTENDED', otherAdmin)).status, 404);
+  assert.equal((await mark(conf.id, 'ATTENDED', a)).status, 403);
+  assert.equal((await mark(conf.id, 'LATE')).status, 400);
+  assert.equal((await mark(conf.id, 'ATTENDED')).status, 200);
+  const del = await call('DELETE', `/admin/reservations/${conf.id}`, { token: admin });
+  assert.equal(del.status, 200);
+  const { rows: [x] } = await pool.query('select status, attendance from reservations where id = $1', [conf.id]);
+  assert.deepEqual(x, { status: 'CANCELED', attendance: null });
+});
