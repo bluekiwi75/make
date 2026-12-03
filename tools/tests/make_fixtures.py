@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""디스(DS) 시험용 합성 파일 생성기 (PLAN A01). 실제 원본은 저장소·시험에 쓰지 않습니다.
+
+  python3 -I tools/tests/make_fixtures.py 임시폴더
+
+만드는 파일:
+  fixture.ai   PDF 호환 AI 대용(.ai 확장자의 PDF, CMYK). 첫 사각형 = 작업 영역(배경 C60 M40 Y0 K0),
+               글자 2줄(한글 "차 한잔의 여유" K100, 영문 "TEA HOUSE" M100 Y100). 글자는 일러스트레이터처럼
+               CID 글꼴(Identity-H) + 16진수 글자(<…>Tj)로 넣어 ai_to_ds 변환기가 기대하는 구조와 같다.
+               문서 정보·XMP·페이지 PieceInfo에 가짜 제작자 이름·PC 경로를 넣어 둔다(메타데이터 제거 시험용).
+  fixture.psd  600x300px(300ppi), 글자 레이어 'title'(한글, NanumGothicBold) + 그림 레이어 'photo'.
+               psd-tools에는 글자 레이어를 만드는 기능이 없어 TySh(글자 설정) 블록을 직접 붙인다.
+  type3.pdf    Type 3 글꼴로만 글자를 그린 PDF(윤곽선화가 Type 3에도 되는지 시험용)
+  asset.png    회원 그림 대용 PNG
+필요: reportlab(글꼴 표 읽기), psd-tools, pillow, 나눔고딕 글꼴(/usr/share/fonts/truetype/nanum/NanumGothic.ttf)
+"""
+import os, sys, zlib
+
+FONT_CANDIDATES = ['/usr/share/fonts/truetype/nanum/NanumGothic.ttf',
+                   os.path.expanduser('~/.fonts/NanumGothic.ttf')]
+
+# 메타데이터 제거 시험에서 결과 PDF에 "없어야" 하는 문자열 (가짜 값)
+SECRET_AUTHOR = 'HongGildongSecret'
+SECRET_AUTHOR_KO = '홍길동비밀'
+SECRET_PATH = r'C:\Users\HongGildongSecret\Desktop\원본폴더\ORIGINAL_SECRET_NAME.ai'
+SECRET_FILENAME = 'ORIGINAL_SECRET_NAME'
+SECRET_STRINGS = [SECRET_AUTHOR, SECRET_AUTHOR_KO, SECRET_PATH, SECRET_FILENAME, 'HongGildong']
+
+AI_TRIM_MM = (180.0, 30.0)
+AI_LINES = [  # (글자, 크기 pt, x pt, y pt, CMYK)
+    ('차 한잔의 여유', 28.0, 30.0, 40.0, (0, 0, 0, 1)),
+    ('TEA HOUSE', 14.0, 30.0, 14.0, (0, 1, 1, 0)),
+]
+AI_BG_CMYK = (0.6, 0.4, 0, 0)
+PSD_TEXT = '봄 세일'
+
+
+def find_font():
+    for p in FONT_CANDIDATES:
+        if os.path.exists(p): return p
+    raise SystemExit('나눔고딕 글꼴(NanumGothic.ttf)을 찾지 못했습니다: fonts-nanum 설치 필요')
+
+
+def _pdf_str_utf16(s):
+    return '<FEFF%s>' % s.encode('utf-16-be').hex().upper()
+
+
+def _write_pdf(path, objs, trailer_extra=''):
+    """objs: 1부터 번호가 붙는 객체 본문(bytes) 목록 -> 교차 참조표가 맞는 PDF"""
+    out = bytearray(b'%PDF-1.6\n%\xe2\xe3\xcf\xd3\n')
+    offs = []
+    for i, body in enumerate(objs, 1):
+        offs.append(len(out))
+        out += b'%d 0 obj\n' % i + body + b'\nendobj\n'
+    x = len(out)
+    out += b'xref\n0 %d\n0000000000 65535 f \n' % (len(objs) + 1)
+    for o in offs: out += b'%010d 00000 n \n' % o
+    out += ('trailer\n<< /Size %d /Root 1 0 R %s>>\nstartxref\n%d\n%%%%EOF\n' % (len(objs) + 1, trailer_extra, x)).encode('latin1')
+    with open(path, 'wb') as f: f.write(out)
+
+
+def _stream(data, extra='', compress=True):
+    if compress:
+        data = zlib.compress(data)
+        extra += ' /Filter /FlateDecode'
+    return b'<< /Length %d %s >>\nstream\n' % (len(data), extra.encode('latin1')) + data + b'\nendstream'
+
+
+def make_ai(path, margin_mm=0.0):
+    """PDF 호환 AI 대용 파일. margin_mm>0이면 페이지를 작업 영역보다 크게 만들고 배경을 페이지 끝까지 그린다
+    (아트보드 밖 그림이 있는 원본 흉내; 첫 사각형=작업 영역은 그대로)."""
+    from reportlab.pdfbase.ttfonts import TTFontFile
+    fp = find_font()
+    tt = TTFontFile(fp)
+    pt = 72.0 / 25.4
+    m = margin_mm * pt
+    aw, ah = AI_TRIM_MM[0] * pt, AI_TRIM_MM[1] * pt
+    W, H = aw + 2 * m, ah + 2 * m
+
+    used = {}
+    cs = []
+    # 첫 사각형 = 작업 영역. 아트보드 밖 배경은 그 뒤에 그린다(먼저 그리면 변환기가 보는 첫 사각형이 바뀜)
+    cs.append('%g %g %g %g k' % AI_BG_CMYK)
+    cs.append('%.3f %.3f %.3f %.3f re' % (m, m, aw, ah))
+    cs.append('f')
+    if m > 0:
+        cs.append('%g %g %g %g k' % AI_BG_CMYK)
+        for r in ((0, 0, W, m), (0, H - m, W, m), (0, m, m, ah), (W - m, m, m, ah)):
+            cs.append('%.3f %.3f %.3f %.3f re f' % r)
+    for text, size, x, y, cmyk in AI_LINES:
+        hexs = ''
+        for ch in text:
+            g = tt.charToGlyph.get(ord(ch))
+            if g is None: raise SystemExit('글꼴에 없는 글자: %r' % ch)
+            used[g] = (ch, tt.charWidths.get(ord(ch), tt.defaultWidth))
+            hexs += '%04X' % g
+        cs += ['BT', '%g %g %g %g k' % cmyk, '/C0_0 1 Tf',
+               '%g 0 0 %g %.3f %.3f Tm' % (size, size, x + m, y + m), '<%s>Tj' % hexs, 'ET']
+    content = ('\n'.join(cs) + '\n').encode('latin1')
+
+    wid = ' '.join('%d [%d]' % (g, w) for g, (_, w) in sorted(used.items()))
+    cmap = ['/CIDInit /ProcSet findresource begin', '12 dict begin', 'begincmap',
+            '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def',
+            '/CMapName /Adobe-Identity-UCS def', '/CMapType 2 def',
+            '1 begincodespacerange', '<0000> <FFFF>', 'endcodespacerange',
+            '%d beginbfchar' % len(used)]
+    cmap += ['<%04X> <%s>' % (g, ch.encode('utf-16-be').hex().upper()) for g, (ch, _) in sorted(used.items())]
+    cmap += ['endbfchar', 'endcmap', 'CMapName currentdict /CMap defineresource pop', 'end', 'end']
+    font_data = open(fp, 'rb').read()
+    xmp = ('<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+           '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+           '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:stRef="http://ns.adobe.com/xap/1.0/sType/ResourceRef#">'
+           '<dc:creator><rdf:Seq><rdf:li>%s %s</rdf:li></rdf:Seq></dc:creator>'
+           '<stRef:filePath>%s</stRef:filePath></rdf:Description></rdf:RDF></x:xmpmeta>\n<?xpacket end="w"?>'
+           % (SECRET_AUTHOR, SECRET_AUTHOR_KO, SECRET_PATH)).encode('utf8')
+    bbox = ' '.join(str(v) for v in tt.bbox)
+    box = '[%.3f %.3f %.3f %.3f]' % (m, m, m + aw, m + ah)
+    objs = [
+        b'<< /Type /Catalog /Pages 2 0 R /Metadata 9 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        ('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.3f %.3f] /ArtBox %s /TrimBox %s '
+         '/Resources << /Font << /C0_0 5 0 R >> >> /Contents 4 0 R '
+         '/PieceInfo << /Illustrator << /LastModified (D:20160125150609) /Private << /AIMetaData %s /RoundTripVersion 16 >> >> >> >>'
+         % (W, H, box, box, _pdf_str_utf16(SECRET_PATH))).encode('latin1'),
+        _stream(content),
+        b'<< /Type /Font /Subtype /Type0 /BaseFont /NanumGothic /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>',
+        ('<< /Type /Font /Subtype /CIDFontType2 /BaseFont /NanumGothic /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> '
+         '/FontDescriptor 7 0 R /DW 1000 /W [%s] /CIDToGIDMap /Identity >>' % wid).encode('latin1'),
+        ('<< /Type /FontDescriptor /FontName /NanumGothic /Flags 4 /FontBBox [%s] /ItalicAngle 0 /Ascent %d /Descent %d '
+         '/CapHeight %d /StemV %d /FontFile2 10 0 R >>' % (bbox, tt.ascent, tt.descent, tt.capHeight, tt.stemV)).encode('latin1'),
+        _stream('\n'.join(cmap).encode('latin1')),
+        _stream(xmp, '/Type /Metadata /Subtype /XML', compress=False),
+        _stream(font_data, '/Length1 %d' % len(font_data)),
+        ('<< /Title %s /Author %s /Creator (Adobe Illustrator CS6 \\(Windows\\)) /Producer (Adobe PDF library 10.01) '
+         '/CreationDate (D:20160125150609+09\'00\') >>' % (_pdf_str_utf16(SECRET_PATH), _pdf_str_utf16(SECRET_AUTHOR + ' ' + SECRET_AUTHOR_KO))).encode('latin1'),
+    ]
+    _write_pdf(path, objs, '/Info 11 0 R ')
+    return path
+
+
+def make_psd(path, with_text=True):
+    """글자 레이어 1개(title) + 그림 레이어 1개(photo)인 RGB PSD (600x300px). 반환: 글자 레이어 생성 여부."""
+    from PIL import Image, ImageDraw
+    from psd_tools import PSDImage
+    from psd_tools.constants import Tag
+    from psd_tools.psd.tagged_blocks import TypeToolObjectSetting, TaggedBlock
+    from psd_tools.psd.descriptor import DescriptorBlock, String, RawData
+
+    psd = PSDImage.new('RGB', (600, 300), color=(255, 255, 255))
+    bg = Image.new('RGB', (600, 300), (240, 200, 120))
+    psd.create_pixel_layer(bg, name='background', top=0, left=0)
+    img = Image.new('RGB', (200, 150), (30, 120, 200))
+    ImageDraw.Draw(img).ellipse((20, 20, 180, 130), fill=(250, 220, 40))
+    psd.create_pixel_layer(img, name='photo', top=120, left=360)
+    if not with_text:
+        psd.save(path); return False
+
+    def estr(s):  # EngineData 문자열: 괄호 안 UTF-16BE(BOM 포함)
+        raw = ('\ufeff' + s).encode('utf-16-be').decode('latin1')
+        return '(' + raw.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)') + ')'
+    tl = psd.create_pixel_layer(Image.new('RGBA', (300, 70), (0, 0, 0, 0)), name='title', top=25, left=40)
+    eng = ('<<\n/EngineDict\n<<\n/Editor << /Text %s >>\n/StyleRun\n<<\n/RunArray [ << /StyleSheet << /StyleSheetData << '
+           '/Font 0 /FontSize 54.0 /FillColor << /Type 1 /Values [ 1.0 0.0 0.0 0.0 ] >> >> >> >> ]\n/RunLengthArray [ %d ]\n>>\n>>\n'
+           '/ResourceDict\n<<\n/FontSet [ << /Name %s /Type 0 >> ]\n>>\n>>\n'
+           % (estr(PSD_TEXT + '\r'), len(PSD_TEXT) + 1, estr('NanumGothicBold')))
+    db = DescriptorBlock(classID=b'TxLr')
+    db[b'Txt '] = String(PSD_TEXT + '\x00')
+    db[b'EngineData'] = RawData(eng.encode('latin1'))
+    ts = TypeToolObjectSetting(version=1, transform=(1.0, 0.0, 0.0, 1.0, 40.0, 80.0), text_version=50, text_data=db,
+                               warp_version=1, warp=DescriptorBlock(classID=b'warp'), left=0, top=0, right=300, bottom=70)
+    tl.tagged_blocks[Tag.TYPE_TOOL_OBJECT_SETTING] = TaggedBlock(key=Tag.TYPE_TOOL_OBJECT_SETTING, data=ts)
+    psd.save(path)
+    chk = PSDImage.open(path)
+    return any(l.kind == 'type' for l in chk.descendants())
+
+
+def make_type3_pdf(path):
+    """Type 3 글꼴(글자 모양 = 작은 사각형·삼각형 그리기 명령)만으로 'ABAB'를 쓴 PDF (100x40mm)"""
+    pt = 72.0 / 25.4
+    W, H = 100 * pt, 40 * pt
+    content = b'BT 0 0 0 1 k /T3 40 Tf 20 30 Td (ABAB) Tj ET\n'
+    a = b'1000 0 0 0 800 800 d1 0 0 800 800 re f'
+    b = b'1000 0 0 0 800 800 d1 0 0 m 800 0 l 400 800 l h f'
+    objs = [
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        ('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.3f %.3f] /Resources << /Font << /T3 5 0 R >> >> /Contents 4 0 R >>' % (W, H)).encode(),
+        _stream(content),
+        b'<< /Type /Font /Subtype /Type3 /FontBBox [0 0 800 800] /FontMatrix [0.001 0 0 0.001 0 0] '
+        b'/CharProcs << /a 6 0 R /b 7 0 R >> /Encoding << /Type /Encoding /Differences [65 /a /b] >> '
+        b'/FirstChar 65 /LastChar 66 /Widths [1000 1000] /Resources << >> >>',
+        _stream(a), _stream(b),
+    ]
+    _write_pdf(path, objs)
+    return path
+
+
+def make_asset_png(path, size=(400, 300)):
+    from PIL import Image, ImageDraw
+    im = Image.new('RGB', size, (200, 30, 60))
+    ImageDraw.Draw(im).rectangle((50, 50, size[0] - 50, size[1] - 50), fill=(20, 160, 80))
+    im.save(path)
+    return path
+
+
+def make_all(out):
+    os.makedirs(out, exist_ok=True)
+    r = {'ai': make_ai(os.path.join(out, 'fixture.ai')),
+         'psd': os.path.join(out, 'fixture.psd'),
+         'type3': make_type3_pdf(os.path.join(out, 'type3.pdf')),
+         'asset': make_asset_png(os.path.join(out, 'asset.png'))}
+    r['psd_has_text'] = make_psd(r['psd'])
+    return r
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 2: sys.exit('사용: make_fixtures.py 임시폴더')
+    r = make_all(sys.argv[1])
+    for k, v in r.items(): print('%-12s %s' % (k, v))

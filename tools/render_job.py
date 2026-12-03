@@ -7,20 +7,24 @@
 필요: pypdf, pdfplumber, reportlab(AI 글자), numpy, pillow, psd-tools + playwright(PSD), ghostscript, poppler-utils(pdfinfo/pdffonts/pdfimages)
 원본 파일은 읽기만 하며 수정하지 않습니다.
 
-job.json 예:
+job.json 예 (로컬 작업기가 만든다. 회원 입력은 ds_spec.validate를 거친 뒤 ds_spec.to_render_job으로 바뀐다):
 {
-  "job_id": "J20261203-000001",
+  "job_id": "DS-20261203-0123456789AB",
   "source": {"type": "ai", "path": "/원본/677252W.ai"},
   "edits": {"texts": [{"name": "텍스트 2", "text": "차 한잔의 여유"}],
-            "images": [{"name": "Layer 1", "file": "/업로드/로고.png"}]},
-  "print": {"bleed_mm": 0, "max_tac": 300, "min_ppi": 250, "icc": null}
+            "images": [{"name": "Layer 1", "file": "/작업폴더/assets/A1234abcd.png"}]},
+  "print": {"bleed_mm": 0, "marks": false}
 }
 - AI: 글자(name은 변환기가 붙인 '텍스트 N')를 교체. 바꾸지 않은 글자와 그림은 원본 그대로.
 - PSD: 글자와 이미지 레이어(name) 교체. 레이어 효과(그림자 등)는 이미지 레이어에 반영되지 않음.
+- print에서는 bleed_mm, marks만 읽는다. 잉크 한도·ICC·최소 해상도·윤곽선화는 ds_config(서버 설정)에서 정해지며
+  작업 명세에 넣어도 무시된다(meta.json의 print_ignored에 기록). 옛 예시(max_tac 등 포함)도 그대로 돌아간다.
+- 결과 PDF: 글자는 윤곽선(글꼴 0개, D06), 문서 정보는 발급번호·DS·만든 시각만 남기고 원본의 문서 정보·XMP 등은 지운다(D18).
 """
 import argparse, datetime, hashlib, html, json, os, re, shutil, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ds_config, ds_spec
 
 # 편집기/원본 글꼴 이름 -> 서버에 설치된 글꼴 (fc-list 이름). 필요하면 여기에 추가한다.
 FONT_MAP = [
@@ -42,6 +46,10 @@ for _k in ('MAX_DECLARED_STREAM_LENGTH', 'MAX_ARRAY_BASED_STREAM_OUTPUT_LENGTH',
 
 class JobError(Exception):
     pass
+
+
+# 결과 PDF에 남기지 않는 페이지 키(원본 프로그램의 내부 데이터·메타데이터)
+PAGE_PRIVATE_KEYS = ('/PieceInfo', '/Metadata', '/Thumb', '/LastModified')
 
 
 def sh(cmd, timeout=300):
@@ -105,6 +113,10 @@ def render_ai(job, work, warns):
     for i in sorted(hide, reverse=True):          # 교체할 글자는 "보이지 않게"(Tr 3): 뒤따르는 글자 위치가 유지된다
         m = ms[i]
         stream = stream[:m.start()] + '3 Tr ' + stream[m.start():m.end()] + ' 0 Tr' + stream[m.end():]
+    # 원본 AI의 페이지 부속 정보(일러스트레이터 자체 데이터, 축소판, 페이지 XMP)는 가져가지 않는다:
+    # 제작자 이름·PC 경로가 들어 있을 수 있다(D18, A09).
+    for key in PAGE_PRIVATE_KEYS:
+        if key in page: del page[key]
     w = PdfWriter(); page = w.add_page(page)
     st = DecodedStreamObject(); st.set_data(stream.encode('latin1'))
     page[NameObject('/Contents')] = w._add_object(st)
@@ -211,6 +223,7 @@ def render_psd(job, work, warns):
             fp = os.path.join(work, 'l%d.png' % i)
             if l.name in i_edits:
                 from PIL import Image
+                ds_spec.check_image_file(i_edits[l.name]['file'])    # PNG/JPEG, 크기·화소 한도(D20) 재확인
                 im = Image.open(i_edits[l.name]['file']).convert('RGBA')
                 tw_, th_ = l.width, l.height
                 k = max(tw_ / im.width, th_ / im.height)         # 영역을 채우도록(cover) 맞춤
@@ -249,17 +262,30 @@ def render_psd(job, work, warns):
 
 
 # ------------------------------------------------------------ 인쇄 변환 / 검사
-def to_cmyk(src, dst, icc=None):
-    cmd = ['gs', '-q', '-dBATCH', '-dNOPAUSE', '-dSAFER', '-sDEVICE=pdfwrite', '-dCompatibilityLevel=1.6',
-           '-sColorConversionStrategy=CMYK', '-dProcessColorModel=/DeviceCMYK', '-dEmbedAllFonts=true',
+def to_cmyk(src, dst, icc=None, outline=True, compat='1.6', timeout=300):
+    """CMYK 변환. outline=True면 글자를 윤곽선(벡터 도형)으로 바꿔 글꼴을 하나도 남기지 않는다(D06, -dNoOutputFonts)."""
+    cmd = ['gs', '-q', '-dBATCH', '-dNOPAUSE', '-dSAFER', '-sDEVICE=pdfwrite', '-dCompatibilityLevel=' + compat,
+           '-sColorConversionStrategy=CMYK', '-dProcessColorModel=/DeviceCMYK',
            '-dAutoFilterColorImages=false', '-dColorImageFilter=/FlateEncode',
            '-dAutoFilterGrayImages=false', '-dGrayImageFilter=/FlateEncode',
            '-dDownsampleColorImages=false', '-dDownsampleGrayImages=false', '-dDownsampleMonoImages=false']
+    cmd.append('-dNoOutputFonts' if outline else '-dEmbedAllFonts=true')
     if icc: cmd.append('-sOutputICCProfile=' + icc)
-    sh(cmd + ['-sOutputFile=' + dst, src])
+    sh(cmd + ['-sOutputFile=' + dst, src], timeout=timeout)
 
 
-def set_boxes(pdf, trim_mm, bleed_mm):
+def pdf_date(dt):
+    off = dt.utcoffset()
+    if off is None:
+        return 'D:' + dt.strftime('%Y%m%d%H%M%S')
+    m = int(off.total_seconds() // 60)
+    return "D:%s%s%02d'%02d'" % (dt.strftime('%Y%m%d%H%M%S'), '+' if m >= 0 else '-', abs(m) // 60, abs(m) % 60)
+
+
+def finalize_pdf(pdf, trim_mm, bleed_mm, issue_id, created):
+    """재단/도련 박스를 넣고 문서 정보를 새로 쓴다(D18, A09).
+    남기는 것: 제목 = 발급번호, 만든 프로그램 = DS, 만든 시각. 지우는 것: 원본·Ghostscript가 남긴 문서 정보,
+    XMP, 페이지 부속 데이터. 회원 번호·이름·원본 경로는 처음부터 넣지 않는다."""
     from pypdf import PdfReader, PdfWriter
     from pypdf.generic import RectangleObject
     r = PdfReader(pdf); p = r.pages[0]
@@ -269,10 +295,26 @@ def set_boxes(pdf, trim_mm, bleed_mm):
     p.trimbox = RectangleObject((b, b, W - b, H - b))
     p.bleedbox = RectangleObject((0, 0, W, H))
     p.artbox = p.trimbox
-    w = PdfWriter(); w.add_page(p)
+    for key in PAGE_PRIVATE_KEYS:
+        if key in p: del p[key]
+    w = PdfWriter(); w.add_page(p)          # 페이지에서 닿는 객체만 복사된다(원본의 문서 XMP는 따라오지 않음)
+    d = pdf_date(created)
+    w.metadata = {'/Title': issue_id, '/Creator': 'DS', '/Producer': 'DS %s' % ds_config.RENDER_VERSION,
+                  '/CreationDate': d, '/ModDate': d}
+    if '/Metadata' in w._root_object: del w._root_object['/Metadata']
     tmp = pdf + '.tmp'
     with open(tmp, 'wb') as f: w.write(f)
     os.replace(tmp, pdf)
+
+
+def set_boxes(pdf, trim_mm, bleed_mm):
+    """(옛 이름 호환) 박스만 넣는 대신 finalize_pdf를 쓰세요."""
+    finalize_pdf(pdf, trim_mm, bleed_mm, 'DS', datetime.datetime.now().astimezone())
+
+
+def pdf_fonts(pdf):
+    """pdffonts의 글꼴 줄 목록(머리 두 줄 제외)"""
+    return [l for l in sh(['pdffonts', pdf]).splitlines()[2:] if l.strip()]
 
 
 def preflight(pdf, trim_mm, bleed_mm, pr):
@@ -291,9 +333,13 @@ def preflight(pdf, trim_mm, bleed_mm, pr):
     ok = abs(w_mm - ew) <= 0.6 and abs(h_mm - eh) <= 0.6
     add('페이지 크기', 'ok' if ok else 'fail', '%.1f x %.1f mm (기대 %.1f x %.1f)' % (w_mm, h_mm, ew, eh))
     add('재단/도련 박스', 'ok' if '/TrimBox' in p and '/BleedBox' in p else 'fail', 'TrimBox, BleedBox ' + ('있음' if '/TrimBox' in p else '없음'))
-    fo = [l for l in sh(['pdffonts', pdf]).splitlines()[2:] if l.strip()]
-    bad = [l.split()[0] for l in fo if l.split()[-5] != 'yes']
-    add('글꼴 임베드', 'ok' if not bad else 'fail', '%d개 중 미임베드 %d %s' % (len(fo), len(bad), bad[:3]))
+    fo = pdf_fonts(pdf)
+    if pr.get('outline_text', True):
+        names = [l.split()[0] for l in fo]
+        add('글꼴 없음(윤곽선)', 'ok' if not fo else 'fail', '글꼴 %d개 %s' % (len(fo), names[:3]))
+    else:
+        bad = [l.split()[0] for l in fo if l.split()[-5] != 'yes']
+        add('글꼴 임베드', 'ok' if not bad else 'fail', '%d개 중 미임베드 %d %s' % (len(fo), len(bad), bad[:3]))
     imgs = [l.split() for l in sh(['pdfimages', '-list', pdf]).splitlines()[2:] if l.strip()]
     imgs = [i for i in imgs if i[2] == 'image']
     rgb = [i for i in imgs if i[5] in ('rgb', 'icc') and i[6] == '3']
@@ -331,22 +377,40 @@ def main():
     ap.add_argument('job'); ap.add_argument('--out', default='endprintfile'); ap.add_argument('--work')
     a = ap.parse_args()
     job = json.load(open(a.job, encoding='utf8'))
-    now = datetime.datetime.now()
-    jid = job.get('job_id') or 'J%s-%06d' % (now.strftime('%Y%m%d'), int(time.time()) % 1000000)
-    pr = {'bleed_mm': 0, 'max_tac': 300, 'min_ppi': 250, 'icc': None}
-    pr.update(job.get('print', {})); job['print'] = pr
-    work = tempfile.mkdtemp(prefix='ds_', dir=a.work) if a.work else tempfile.mkdtemp(prefix='ds_')
+    now = datetime.datetime.now().astimezone()
+    jid = job.get('job_id') or ds_spec.new_issue_id(now)
+    if not isinstance(jid, str) or not ds_spec.SAFE_JOB_ID_RE.fullmatch(jid):
+        # 결과 폴더 이름으로 쓰이므로 경로 문자가 든 번호는 폴더를 만들기 전에 거부한다
+        print('작업 번호 형식 오류: 렌더하지 않습니다'); sys.exit(2)
     warns, t0 = [], time.time()
     status, pf, err, trim_mm = 'fail', [], None, (0, 0)
+    pr, ignored, final = {'bleed_mm': 0, 'marks': False}, [], None
     try:
+        cfg = ds_config.load()
+        prof = ds_config.print_profile(cfg)
+    except ds_config.ConfigError as e:
+        cfg, prof, err = None, {}, 'ConfigError: %s' % e
+    work = tempfile.mkdtemp(prefix='ds_', dir=a.work) if a.work else tempfile.mkdtemp(prefix='ds_')
+    try:
+        if err: raise JobError(err)
+        job['job_id'] = jid
+        # 회원 쪽 인쇄 옵션(bleed_mm, marks)만 받고 나머지 인쇄 사양은 서버 설정에서 (A03)
+        pr, ignored = ds_spec.print_options(job.get('print'), cfg, strict=False)
+        job['edits'] = ds_spec.check_render_job(job, cfg)        # 3중 검증의 마지막 단계 (A12)
+        job['print'] = dict(pr)
+        if pr['marks']:
+            warns.append('재단선 포함본은 아직 지원하지 않아 재단선 없이 만들었습니다')
+        if job.get('size') is not None:
+            raise JobError('크기 선택(size)은 아직 지원하지 않습니다')
+        rpr = dict(prof, bleed_mm=pr['bleed_mm'])
         typ = job['source']['type']
         if typ == 'ai': composed, trim_mm = render_ai(job, work, warns)
         elif typ == 'psd': composed, trim_mm = render_psd(job, work, warns)
         else: raise JobError('지원하지 않는 원본 형식: %s' % typ)
         final = os.path.join(work, 'print.pdf')
-        to_cmyk(composed, final, pr['icc'])
-        set_boxes(final, trim_mm, pr['bleed_mm'])
-        pf = preflight(final, trim_mm, pr['bleed_mm'], pr)
+        to_cmyk(composed, final, prof['icc'], prof['outline_text'], prof['pdf_compat'], cfg['gs_timeout'])
+        finalize_pdf(final, trim_mm, pr['bleed_mm'], jid, now)
+        pf = preflight(final, trim_mm, pr['bleed_mm'], rpr)
         fails = [x for x in pf if x[1] == 'fail']
         status = 'ready' if not fails else 'hold'
     except Exception as e:
@@ -358,12 +422,14 @@ def main():
     if final and os.path.exists(final):
         dst = os.path.join(folder, 'print.pdf' if status == 'ready' else 'print_HOLD.pdf')
         shutil.copy2(final, dst)
-        sha = hashlib.sha256(open(dst, 'rb').read()).hexdigest()
+        with open(dst, 'rb') as f:                       # 최종 파일 기준 해시(D18)
+            sha = hashlib.sha256(f.read()).hexdigest()
     json.dump(job, open(os.path.join(folder, 'job.json'), 'w', encoding='utf8'), ensure_ascii=False, indent=1)
-    meta = {'job_id': jid, 'status': status if not err else 'fail', 'error': err, 'warnings': warns, 'sha256': sha,
-            'trim_mm': [round(trim_mm[0], 2), round(trim_mm[1], 2)], 'bleed_mm': pr['bleed_mm'],
+    meta = {'job_id': jid, 'issue_id': jid, 'status': status if not err else 'fail', 'error': err, 'warnings': warns, 'sha256': sha,
+            'trim_mm': [round(trim_mm[0], 2), round(trim_mm[1], 2)], 'bleed_mm': pr['bleed_mm'], 'marks': False,
             'preflight': [{'item': k, 'result': s, 'detail': m} for k, s, m in pf], 'created': now.isoformat(timespec='seconds'),
-            'seconds': round(time.time() - t0, 2)}
+            'seconds': round(time.time() - t0, 2),
+            'render_version': ds_config.RENDER_VERSION, 'profile': prof, 'print_ignored': ignored}
     json.dump(meta, open(os.path.join(folder, 'meta.json'), 'w', encoding='utf8'), ensure_ascii=False, indent=1)
     shutil.rmtree(work, ignore_errors=True)
     print('작업 %s: %s (%.1f초) -> %s' % (jid, meta['status'], meta['seconds'], folder))

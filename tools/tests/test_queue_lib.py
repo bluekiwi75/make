@@ -1,0 +1,181 @@
+"""ds_queue.py 시험용 도우미 (시험 없음). 각 test_queue_*.py가 경로로 불러 씁니다 (conftest에 의존하지 않음).
+
+비밀값은 시험마다 secrets로 새로 만들고 파일에 남기지 않습니다.
+"""
+import hashlib, http.client, importlib.util, json, os, re, secrets, select, subprocess, sys, time
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent.parent
+QUEUE = TOOLS / 'ds_queue.py'
+SECRET_ENVS = ('DS_WORKER_TOKEN', 'DS_WIZHOME_KEY', 'DS_SESSION_KEY', 'DS_LINK_KEY')
+
+
+def load_queue_module(name='ds_queue_under_test'):
+    sys.dont_write_bytecode = True   # 저장소의 __pycache__를 건드리지 않게
+    spec = importlib.util.spec_from_file_location(name, QUEUE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+DQ = load_queue_module()
+
+
+def rand_keys():
+    return {n: secrets.token_urlsafe(32) for n in SECRET_ENVS}
+
+
+def clean_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith('DS_')}
+
+
+def mint(key, sub='1001', tier='premium', **over):
+    now = int(time.time())
+    c = {'iss': 'wizhome', 'aud': 'ds', 'sub': sub, 'tier': tier, 'tier_exp': now + 86400,
+         'iat': now, 'exp': now + 300, 'jti': secrets.token_hex(16)}
+    for k, v in over.items():
+        if v is None:
+            c.pop(k, None)
+        else:
+            c[k] = v
+    return DQ.jwt_encode(c, key)
+
+
+def fake_pdf(n=2000):
+    return b'%PDF-1.4\n' + os.urandom(n)
+
+
+class Resp:
+    def __init__(self, status, headers, body):
+        self.status, self.headers, self.body = status, headers, body
+
+    def header(self, name):
+        for k, v in self.headers:
+            if k.lower() == name.lower():
+                return v
+        return None
+
+    def all(self, name):
+        return [v for k, v in self.headers if k.lower() == name.lower()]
+
+    def json(self):
+        return json.loads(self.body) if self.body else None
+
+
+class Member:
+    def __init__(self, srv, cookie, csrf, sub):
+        self.srv, self.cookie, self.csrf, self.sub = srv, cookie, csrf, sub
+
+    def h(self, write=False, **extra):
+        h = {'Cookie': self.cookie}
+        if write:
+            h['X-CSRF-Token'] = self.csrf
+        h.update(extra)
+        return h
+
+    def submit(self, spec=None):
+        spec = spec if spec is not None else {'product_id': 'P1', 'edits': {'texts': [{'name': '텍스트 2', 'text': '안녕'}]}, 'print': {'bleed_mm': 3}}
+        return self.srv.req('POST', '/api/jobs', json.dumps(spec).encode(), self.h(True, **{'Content-Type': 'application/json'}))
+
+    def status(self, jid):
+        return self.srv.req('GET', '/api/jobs/' + jid, headers=self.h())
+
+
+class QServer:
+    def __init__(self, tmp, keys=None, **env):
+        self.tmp = Path(tmp)
+        self.keys = keys or rand_keys()
+        self.data = self.tmp / 'data'
+        e = clean_env()
+        e.update(self.keys)
+        e.update({'DS_IO_TIMEOUT': '10', 'DS_SWEEP_SEC': '1'})
+        e.update({k: str(v) for k, v in env.items()})
+        self.log_path = self.tmp / ('server-%s.log' % secrets.token_hex(3))
+        self.logf = open(self.log_path, 'wb')
+        self.p = subprocess.Popen([sys.executable, '-I', str(QUEUE), '--port', '0', '--data', str(self.data)],
+                                  stdout=subprocess.PIPE, stderr=self.logf, env=e)
+        self.out, self.port = '', None
+        deadline = time.time() + 15
+        while time.time() < deadline and self.port is None:
+            r, _, _ = select.select([self.p.stdout], [], [], 0.5)
+            if r:
+                line = self.p.stdout.readline().decode('utf8', 'replace')
+                if not line:
+                    break
+                self.out += line
+                m = re.search(r'대기열 서버 127\.0\.0\.1:(\d+)', line)
+                if m:
+                    self.port = int(m.group(1))
+        if self.port is None:
+            self.stop()
+            raise RuntimeError('서버 시작 실패: ' + self.out + self.log())
+
+    def stop(self):
+        if self.p.poll() is None:
+            self.p.terminate()
+            try: self.p.wait(5)
+            except subprocess.TimeoutExpired: self.p.kill()
+        self.logf.close()
+
+    def log(self):
+        self.logf.flush()
+        return self.log_path.read_text('utf8', 'replace')
+
+    def conn(self, timeout=30, blocksize=1 << 20):
+        return http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout, blocksize=blocksize)
+
+    def req(self, method, path, body=None, headers=None, timeout=30):
+        c = self.conn(timeout)
+        try:
+            c.request(method, path, body=body, headers=headers or {})
+            r = c.getresponse()
+            return Resp(r.status, r.getheaders(), r.read())
+        finally:
+            c.close()
+
+    def worker(self, **extra):
+        h = {'Authorization': 'Bearer ' + self.keys['DS_WORKER_TOKEN']}
+        h.update(extra)
+        return h
+
+    def login(self, sub='1001', tier='premium', key=None, **claims):
+        tok = mint(key or self.keys['DS_WIZHOME_KEY'], sub, tier, **claims)
+        r = self.req('GET', '/auth/handoff?token=' + tok + '&next=/editor')
+        assert r.status == 302, (r.status, r.body)
+        jar = {}
+        for sc in r.all('Set-Cookie'):
+            k, v = sc.split(';', 1)[0].split('=', 1)
+            jar[k] = v
+        return Member(self, 'ds_session=' + jar['ds_session'], jar['ds_csrf'], sub)
+
+    def claim(self):
+        r = self.req('POST', '/api/worker/claim', b'', self.worker())
+        assert r.status == 200, (r.status, r.body)
+        return r.json()
+
+    def upload(self, jid, data, **extra):
+        h = self.worker(**{'Content-Type': 'application/pdf', 'X-Content-SHA256': hashlib.sha256(data).hexdigest()})
+        h.update(extra)
+        return self.req('PUT', '/api/worker/%s/result' % jid, data, h)
+
+    def ready_job(self, member, data=None):
+        """접수 -> 점유 -> 업로드까지 진행한 작업 번호와 다운로드 주소."""
+        r = member.submit()
+        assert r.status == 201, r.body
+        jid = r.json()['id']
+        job = self.claim()
+        assert job['id'] == jid
+        r = self.upload(jid, data or fake_pdf())
+        assert r.status == 200, r.body
+        st = member.status(jid).json()
+        return jid, st['download_url']
+
+    def proc_status(self, field):
+        for line in open('/proc/%d/status' % self.p.pid):
+            if line.startswith(field + ':'):
+                return int(line.split()[1])   # kB
+        raise KeyError(field)
+
+    def part_files(self):
+        d = self.data / 'files'
+        return sorted(p.name for p in d.iterdir() if p.name.endswith('.part')) if d.exists() else []

@@ -11,7 +11,7 @@
 필요: Python 3.9+, pdfplumber, pypdf, psd-tools, poppler(pdftoppm). 선택: ghostscript(PDF 호환 없이 저장된 옛 AI)
 원본 파일은 읽기만 하며 수정하지 않습니다.
 """
-import argparse, csv, hashlib, html, json, os, random, shutil, signal, sqlite3, subprocess, sys, tempfile, time
+import argparse, csv, hashlib, html, json, os, random, shutil, signal, sqlite3, struct, subprocess, sys, tempfile, time, unicodedata
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from collections import Counter
 
@@ -20,33 +20,94 @@ EXTS = ('ai', 'psd')   # 벡터는 AI, 래스터 레이어는 PSD만 대상 (EPS
 SCHEMA = """CREATE TABLE IF NOT EXISTS files(
   path TEXT PRIMARY KEY, ext TEXT, kind TEXT, size INTEGER, status TEXT DEFAULT 'pending',
   note TEXT, secs REAL, paths INTEGER, texts INTEGER, rasters INTEGER, fonts TEXT, out_id TEXT, updated REAL)"""
+# A02에서 추가한 열. 옛 DB(이 열이 없는 것)를 열면 자동으로 덧붙인다(기존 행은 NULL).
+#   stem: 확장자를 뺀 파일 이름(NFC). hdr: scan이 머리 부분만 읽어 얻은 사실(JSON). meta: run이 변환하며 얻은 사실(JSON).
+EXTRA_COLS = (('stem', 'TEXT'), ('hdr', 'TEXT'), ('meta', 'TEXT'))
+PSD_MODES = {0: 'Bitmap', 1: 'Grayscale', 2: 'Indexed', 3: 'RGB', 4: 'CMYK', 7: 'Multichannel', 8: 'Duotone', 9: 'Lab'}
 
 
 def db_open(p):
     con = sqlite3.connect(p)
     con.execute(SCHEMA)
+    have = {r[1] for r in con.execute('PRAGMA table_info(files)')}
+    for name, typ in EXTRA_COLS:
+        if name not in have:
+            con.execute('ALTER TABLE files ADD COLUMN %s %s' % (name, typ))
+    con.commit()
     return con
 
 
-def sniff(path, ext):
-    """파일 종류를 헤더로 판별: ai_pdf(PDF 호환 AI), ai_ps(옛 PS형 AI), psd, other"""
+def stem_of(path):
+    nm = os.path.basename(path)
+    return unicodedata.normalize('NFC', nm.rsplit('.', 1)[0] if '.' in nm else nm)
+
+
+def psd_header(path):
+    """PSD의 머리 부분만 읽는다(레이어 그림은 읽지 않음, 수백 MB 파일도 수 ms).
+    반환: {mode, depth, ch, px:[w,h], ppi, layers_raw} 또는 None"""
     try:
         with open(path, 'rb') as f:
-            head = f.read(16)
+            h = f.read(26)
+            if len(h) < 26 or h[:4] != b'8BPS': return None
+            ver = struct.unpack('>H', h[4:6])[0]
+            ch, H, W, depth, mode = struct.unpack('>HIIHH', h[12:26])
+            r = {'mode': PSD_MODES.get(mode, str(mode)), 'depth': depth, 'ch': ch, 'px': [W, H], 'psb': ver == 2}
+            f.seek(struct.unpack('>I', f.read(4))[0], 1)             # 색 모드 데이터
+            ir_len = struct.unpack('>I', f.read(4))[0]
+            end = f.tell() + ir_len
+            while f.tell() + 12 <= end:
+                if f.read(4) not in (b'8BIM', b'MeSa', b'AgHg', b'PHUT', b'DCSR'): break
+                rid = struct.unpack('>H', f.read(2))[0]
+                nl = f.read(1)[0]; f.seek(nl + ((1 + nl) % 2), 1)     # 짝수로 채운 파스칼 문자열
+                sz = struct.unpack('>I', f.read(4))[0]
+                if rid == 0x03ED and sz >= 16:                          # ResolutionInfo: 16.16 고정소수 ppi
+                    d = f.read(16)
+                    r['ppi'] = round(struct.unpack('>I', d[0:4])[0] / 65536.0, 2)
+                    f.seek(sz - 16 + (sz % 2), 1)
+                else:
+                    f.seek(sz + (sz % 2), 1)
+            f.seek(end)
+            n = 8 if ver == 2 else 4
+            lm = f.read(n)
+            if len(lm) == n and int.from_bytes(lm, 'big') > 0:
+                li = f.read(n)
+                if len(li) == n and int.from_bytes(li, 'big') > 0:
+                    r['layers_raw'] = abs(struct.unpack('>h', f.read(2))[0])   # 그룹 표시 레코드 포함 개수
+                else:
+                    r['layers_raw'] = 0
+            return r
+    except (OSError, struct.error, IndexError):
+        return None
+
+
+def ai_header(path, kind):
+    """AI의 머리 부분: PDF 판 번호, 옛 PS형이면 만든 프로그램 판(%%Creator)."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(65536)
     except OSError:
-        return 'unreadable'
-    if ext == 'ai':
-        if head.startswith(b'%PDF'): return 'ai_pdf'
-        if head.startswith(b'%!PS'): return 'ai_ps'
-        return 'other'
-    if ext == 'psd': return 'psd' if head.startswith(b'8BPS') else 'other'
-    return 'other'
+        return None
+    r = {}
+    if kind == 'ai_pdf':
+        r['pdf'] = head[5:8].decode('latin1', 'replace')
+    for line in head.split(b'\n')[:400]:
+        line = line.strip(b'\r')
+        if line.startswith(b'%%Creator:'):
+            r['creator'] = line[10:].decode('latin1', 'replace').strip()[:60]; break
+    return r
+
+
+def header_facts(path, ext, kind):
+    if ext == 'psd' and kind == 'psd': return psd_header(path)
+    if ext == 'ai' and kind in ('ai_pdf', 'ai_ps'): return ai_header(path, kind)
+    return None
 
 
 # ---------------------------------------------------------------- 점검
 def cmd_scan(a):
     con = db_open(a.db)
     t0 = time.time(); n = 0
+    have = {p: (sz, h is not None) for p, sz, h in con.execute('SELECT path,size,hdr FROM files')}
     for root, _, names in os.walk(a.src):
         for nm in names:
             ext = nm.rsplit('.', 1)[-1].lower() if '.' in nm else ''
@@ -54,7 +115,15 @@ def cmd_scan(a):
             p = os.path.join(root, nm)
             try: size = os.path.getsize(p)
             except OSError: continue
-            con.execute('INSERT OR IGNORE INTO files(path,ext,kind,size) VALUES(?,?,?,?)', (p, ext, sniff(p, ext), size))
+            old = have.get(p)
+            if old is None:
+                kind = sniff(p, ext)
+                con.execute('INSERT OR IGNORE INTO files(path,ext,kind,size,stem,hdr) VALUES(?,?,?,?,?,?)',
+                            (p, ext, kind, size, stem_of(p), json.dumps(header_facts(p, ext, kind), ensure_ascii=False)))
+            elif not old[1] or old[0] != size:      # 옛 DB의 행 또는 크기가 바뀐 파일: 머리 정보만 채운다(상태는 그대로)
+                kind = sniff(p, ext)
+                con.execute('UPDATE files SET kind=?,size=?,stem=?,hdr=? WHERE path=?',
+                            (kind, size, stem_of(p), json.dumps(header_facts(p, ext, kind), ensure_ascii=False), p))
             n += 1
             if n % 5000 == 0: con.commit(); print('  ...', n)
     con.commit()
