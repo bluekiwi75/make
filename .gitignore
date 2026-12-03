@@ -3,3 +3,10 @@
 /bridge/dist/
 /handoff/*.zip
 /handoff/*.json
+
+# 로컬 시험용 DB·서버 사본(커밋하지 않음)
+/test-server.sqlite3*
+/server-app-*.js
+/server-worker-live-compare.mjs
+/test-restart.mjs
+/test-server-check.mjs

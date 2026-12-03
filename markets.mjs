@@ -215,7 +215,8 @@ async function collectNaver(credentials,date,test) {
 const collectors={coupang:collectCoupang,naver:collectNaver,eleven:collectEleven,auction:collectEsm,gmarket:collectEsm};
 const marketLineKey = o => JSON.stringify([o.channel,o.number,o.line]);
 
-function mergeMarketOrders(data, imported) {
+function mergeMarketOrders(data, imported, now) {
+  const flowOn=data.flowVersion===2; // 지비 새 주문 흐름: 출고 이후 주문을 마켓 상태로 되돌리지 않는다
   const orders=new Map(data.orders.map(o=>[marketLineKey(o),o]));
   const products=new Map(data.products.map(p=>[p.sku,p]));
   const matches=new Map((data.officeRecords||[]).filter(row=>row.type==="matches"&&products.has(row.detail)).map(row=>[row.name,row.detail]));
@@ -245,13 +246,27 @@ function mergeMarketOrders(data, imported) {
         next.fee=fee;
         next.discount=discount;
       }
+      if(flowOn)Object.assign(next,flowApplyMarket(previous,item.status,now??new Date().toISOString()));
       if(JSON.stringify(previous)!==JSON.stringify(next)){orders.set(key,next);updated++;}
     }else{
-      orders.set(key,{...item,sku,cost:products.get(sku)?.cost??0});
+      const created={...item,sku,cost:products.get(sku)?.cost??0};
+      orders.set(key,flowOn?{...created,...flowNewFromMarket(item)}:created);
       added++;
     }
   }
   return {data:{...data,orders:[...orders.values()]},added,updated,skipped};
+}
+
+// 네이버 송장 전송 성공 기록. 새 주문 흐름이 꺼져 있으면 예전 문장과 글자·순서가 같다.
+function dispatchWrite({index,order,today,ownerKey,revision,flowOn,at}){
+  const path="$.orders["+index+"]";
+  const guard=" AND json_extract(payload,?)=? AND json_extract(payload,?)=? AND json_extract(payload,?)=? AND json_extract(payload,?) IN ('신규','포장중')";
+  const guardArgs=[path+".id",order.id,path+".tracking",order.tracking,path+".carrier",order.carrier,path+".status"];
+  if(!flowOn)return {sql:"UPDATE market_state SET revision=revision+1,payload=json_set(payload,?,'발송완료',?,?) WHERE owner_id=?"+guard,
+    args:[path+".status",path+".shipDate",today,ownerKey,...guardArgs]};
+  const patch=flowDispatched(order,at);
+  return {sql:"UPDATE market_state SET revision=revision+1,payload=json_set(payload,?,'발송완료',?,?,?,'전송완료',?,'발송완료',?,json(?)) WHERE owner_id=? AND revision=?"+guard,
+    args:[path+".status",path+".shipDate",today,path+".flow",path+".marketStatus",path+".flowHistory",JSON.stringify(patch.flowHistory),ownerKey,revision,...guardArgs]};
 }
 
 async function storeMarketOrders(env,owner,business,market,sealed,items) {
@@ -317,7 +332,7 @@ async function marketRoute(request,env,url) {
     const ownerKey=businessKey(owner,business);
     const row=await env.DB.prepare("SELECT revision,payload FROM market_state WHERE owner_id = ?").bind(ownerKey).first();
     if(!row||row.revision!==input.rev)throw new MarketError("주문 목록을 새로고침해 주세요.",409);
-    const {orders,officeRecords=[]}=JSON.parse(row.payload);
+    const {orders,officeRecords=[],flowVersion}=JSON.parse(row.payload);
     const index=orders.findIndex(o=>o.id===input.id);
     const order=orders[index];
     if(order?.market!=="naver"||!["신규","포장중"].includes(order.status)||!order.line||!order.tracking||!order.carrier)throw new MarketError("전송할 주문과 송장 정보를 확인해 주세요.");
@@ -330,8 +345,8 @@ async function marketRoute(request,env,url) {
     const headers={...await naverToken(credentials),"Content-Type":"application/json"};
     const r=await marketFetch("naver",naverOrdersUrl+"/dispatch",{method:"POST",headers,body:JSON.stringify({dispatchProductOrders:[{productOrderId:order.line,deliveryMethod:"DELIVERY",deliveryCompanyCode:code,trackingNumber:order.tracking,dispatchDate:new Date().toISOString()}]})});
     if(!r.data?.successProductOrderIds?.map(String).includes(order.line))throw new MarketError(r.data?.failProductOrderInfos?.[0]?.message||"전송 결과를 판매자센터에서 확인해 주세요.",422);
-    const path="$.orders["+index+"]";
-    const changed=await env.DB.prepare("UPDATE market_state SET revision=revision+1,payload=json_set(payload,?,'발송완료',?,?) WHERE owner_id=? AND json_extract(payload,?)=? AND json_extract(payload,?)=? AND json_extract(payload,?)=? AND json_extract(payload,?) IN ('신규','포장중')").bind(path+".status",path+".shipDate",today,ownerKey,path+".id",order.id,path+".tracking",order.tracking,path+".carrier",order.carrier,path+".status").run();
+    const w=dispatchWrite({index,order,today,ownerKey,revision:row.revision,flowOn:flowVersion===2,at:new Date().toISOString()});
+    const changed=await env.DB.prepare(w.sql).bind(...w.args).run();
     if(!changed.meta.changes)throw new MarketError("네이버 전송 완료. 목록이 변경되어 주문 상태를 다시 수집해 주세요.",409);
     return json({sent:true});
   }

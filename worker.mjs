@@ -1,14 +1,16 @@
 const empty = { orders: [], products: [] };
-const businessDefaults = { "1": "사업자 1", "2": "사업자 2" };
+const businessDefaults = { "1": "해목", "2": "지비", "3": "레이온" };
 const channels = ["쿠팡", "네이버", "11번가", "옥션", "지마켓", "올웨이즈", "올레즈", "기타"];
 const statuses = ["신규", "포장중", "발송완료", "취소", "반품"];
+const flowTopKeys = ["flowVersion","flowSettings","stockLedger","dispatchJobs"];
+const flowBusinesses = ["2"]; // 새 주문 흐름을 켤 수 있는 사업자(지비). 확대할 때 여기만 고친다.
 const expiry = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const json = (body, status = 200) => Response.json(body, { status, headers: expiry });
 const string = (value, required = false) => typeof value === "string" &&
   value.length <= 120 && (!required || !!value.trim());
 const amount = (value, min = 0, max = 1e9) => Number.isInteger(value) && value >= min && value <= max;
 const unique = (rows, getKey) => new Set(rows.map(getKey)).size === rows.length;
-const businessKey = (owner, business) => business === "1" ? owner : JSON.stringify(["business", owner, 2]);
+const businessKey = (owner, business) => business === "1" ? owner : JSON.stringify(["business", owner, Number(business)]);
 
 const recipeText=value=>typeof value==="string"&&value.length<=2000&&Boolean(value.trim());
 
@@ -35,10 +37,16 @@ function validData(data) {
   const rules=data.printRules??[];
   const records=data.officeRecords??[];
   if(data.costSheet!==undefined&&!validCostSheet(data.costSheet))return false;
+  if(data.flowVersion!==undefined&&data.flowVersion!==2)return false;
+  if(data.flowSettings!==undefined&&(!data.flowSettings||typeof data.flowSettings!=="object"||Array.isArray(data.flowSettings)||JSON.stringify(data.flowSettings).length>4000))return false;
+  for(const [key,max] of [["stockLedger",50000],["dispatchJobs",5000]]){
+    const rows=data[key];
+    if(rows!==undefined&&(!Array.isArray(rows)||rows.length>max||!rows.every(row=>row&&typeof row==="object"&&string(row.id,true))||!unique(rows,row=>row.id)))return false;
+  }
   if(!Array.isArray(records)||records.length>5000||!records.every(row=>row&&
-    ["carriers","suppliers","matches","support","recipes"].includes(row.type)&&
+    ["carriers","suppliers","matches","support","recipes","purchaseOrder"].includes(row.type)&&
     string(row.id,true)&&string(row.name,true)&&
-    (row.type==="recipes"?validRecipeCycle(row)&&recipeText(row.detail)&&(row.note===undefined||(typeof row.note==="string"&&row.note.length<=2000))&&validRecipeMaterials(row)&&["autoPack","manualPack"].every(key=>row[key]===undefined||(typeof row[key]==="string"&&row[key].length<=200))&&["autoNeeds","manualNeeds"].every(key=>row[key]===undefined||(typeof row[key]==="string"&&row[key].length<=2000)):string(row.detail)&&string(row.note))
+    (row.type==="purchaseOrder"?validPurchaseOrder(row):row.type==="recipes"?validRecipeCycle(row)&&recipeText(row.detail)&&(row.note===undefined||(typeof row.note==="string"&&row.note.length<=2000))&&validRecipeMaterials(row)&&["autoPack","manualPack"].every(key=>row[key]===undefined||(typeof row[key]==="string"&&row[key].length<=200))&&["autoNeeds","manualNeeds"].every(key=>row[key]===undefined||(typeof row[key]==="string"&&row[key].length<=2000)):string(row.detail)&&string(row.note))
   )||!unique(records,row=>row.id))return false;
   if(!Array.isArray(rules)||rules.length>50||!rules.every(rule=>rule&&
     ["name","deliveryMemo"].includes(rule.field)&&string(rule.find,true)&&string(rule.replacement)))return false;
@@ -58,6 +66,12 @@ function validData(data) {
     (o.shipDate===undefined||(typeof o.shipDate==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(o.shipDate)&&Number.isFinite(Date.parse(o.shipDate))&&new Date(o.shipDate).toISOString().slice(0,10)===o.shipDate)) &&
     (o.exchanged===undefined||typeof o.exchanged==="boolean") &&
     (o.stockOverride===undefined||typeof o.stockOverride==="boolean") &&
+    (o.flow===undefined||flowStates.includes(o.flow)) &&
+    (o.marketStatus===undefined||statuses.includes(o.marketStatus)) &&
+    (o.flowHistory===undefined||(Array.isArray(o.flowHistory)&&o.flowHistory.length<=20&&o.flowHistory.every(h=>h&&typeof h.at==="string"&&h.at.length<=40&&flowStates.includes(h.from)&&flowStates.includes(h.to)&&typeof h.by==="string"&&h.by.length<=20&&(h.note===undefined||string(h.note))))) &&
+    (o.cancelReason===undefined||flowCancelReasons.includes(o.cancelReason)) &&
+    (o.cancelNote===undefined||string(o.cancelNote)) &&
+    (o.returnGrade===undefined||flowReturnGrades.includes(o.returnGrade)) &&
     (o.customer===undefined||string(o.customer)) &&
     ["settlement","shippingPaid"].every(k=>o[k]===undefined||amount(o[k])) &&
     available.includes(o.channel) && statuses.includes(o.status) &&
@@ -68,6 +82,13 @@ function validData(data) {
   return validProducts && validOrders && unique(data.products, p => p.sku) &&
     unique(data.orders, o => o.id) &&
     unique(data.orders, o => JSON.stringify([o.channel, o.number, o.line]));
+}
+
+function validPurchaseOrder(row){
+  const date=v=>typeof v==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString().slice(0,10)===v;
+  return date(row.date)&&(row.dueDate===""||date(row.dueDate))&&string(row.supplier,true)&&string(row.contact)&&string(row.address)&&string(row.note)&&
+    ["작성","발주완료","입고완료","취소"].includes(row.status)&&Array.isArray(row.items)&&row.items.length>0&&row.items.length<=50&&
+    row.items.every(item=>item&&string(item.name,true)&&string(item.spec)&&string(item.unit)&&Number.isFinite(item.qty)&&item.qty>0&&item.qty<=1e6&&Math.abs(Math.round(item.qty*1000)-item.qty*1000)<1e-7&&amount(item.price)&&["과세","면세"].includes(item.tax));
 }
 
 function validRecipeCycle(row){
@@ -104,21 +125,19 @@ async function state(request, env, url) {
   const business = url.searchParams.get("business") ?? "1";
   if (!Object.hasOwn(businessDefaults, business)) return json({error: "사업자를 선택해 주세요."}, 400);
   // Keep the original owner key so existing records belong to the first business.
-  const keys = { "1": businessKey(owner, "1"), "2": businessKey(owner, "2") };
+  const keys = Object.fromEntries(Object.keys(businessDefaults).map(slot => [slot, businessKey(owner, slot)]));
   const currentKey = keys[business];
   const readCurrent = () => env.DB.prepare("SELECT revision, payload FROM market_state WHERE owner_id = ?").bind(currentKey).first();
   if (request.method === "GET") {
-    const other = business === "1" ? "2" : "1";
-    const [row, otherRow] = await Promise.all([
+    const others = Object.keys(businessDefaults).filter(slot => slot !== business);
+    const [row, ...otherRows] = await Promise.all([
       readCurrent(),
-      env.DB.prepare("SELECT json_extract(payload, '$.businessName') AS name FROM market_state WHERE owner_id = ?").bind(keys[other]).first()
+      ...others.map(slot => env.DB.prepare("SELECT json_extract(payload, '$.businessName') AS name FROM market_state WHERE owner_id = ?").bind(keys[slot]).first())
     ]);
     const {sellerLogins=[], ...data} = row ? JSON.parse(row.payload) : empty;
     if(sellerLogins.length)data.loginChannels=sellerLogins.map(entry=>entry.channel);
-    const names = {
-      [business]: data.businessName || businessDefaults[business],
-      [other]: otherRow?.name || businessDefaults[other]
-    };
+    const names = { [business]: data.businessName || businessDefaults[business] };
+    others.forEach((slot, i) => { names[slot] = otherRows[i]?.name || businessDefaults[slot]; });
     return json({ rev: row?.revision ?? 0, data: {...data, businessName: names[business]}, names });
   }
   if (request.method !== "PUT") return json({error: "지원하지 않는 요청입니다."}, 405);
@@ -147,8 +166,8 @@ async function state(request, env, url) {
     new Date(row.date).toISOString().slice(0,10)===row.date&&["kg","봉","개","박스"].includes(row.unit)&&
     Number.isFinite(row.qty)&&row.qty>=0.001&&row.qty<=1000000&&
     (row.unit==="kg"?Math.round(row.qty*1000)/1000===row.qty:Number.isInteger(row.qty))&&amount(row.price)&&
-    (row.type===undefined||row.type==="special"||(row.type==="bulk"&&row.unit==="박스"))&&
-    (row.type==="special"||(row.type==="bulk"&&row.vat!==undefined)?amount(row.vat):row.vat===undefined)&&
+    (row.type===undefined||row.type==="special"||row.type==="supplies"||(row.type==="bulk"&&row.unit==="박스"))&&
+    (row.type==="special"||row.type==="supplies"||(row.type==="bulk"&&row.vat!==undefined)?amount(row.vat):row.vat===undefined)&&
     validPurchasePayment(row)&&
     (row.paymentDueDate===undefined||(typeof row.paymentDueDate==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(row.paymentDueDate)&&
       Number.isFinite(Date.parse(row.paymentDueDate))&&new Date(row.paymentDueDate).toISOString().slice(0,10)===row.paymentDueDate))&&
@@ -189,6 +208,9 @@ async function state(request, env, url) {
     return json({error:"판매처 수수료율은 0~100% 사이로, 판매처마다 하나씩 입력해 주세요."},400);
   if(input.data.customChannels===undefined)input.data.customChannels=previous.customChannels;
   if(input.data.deletedChannels===undefined)input.data.deletedChannels=previous.deletedChannels;
+  for(const key of flowTopKeys)if(input.data[key]===undefined)input.data[key]=previous[key];
+  if(input.data.flowVersion===null)input.data.flowVersion=undefined; // 되돌리기: null을 보내면 플래그 삭제
+  if(input.data.flowVersion!==undefined&&!flowBusinesses.includes(business))return json({error:"이 사업자는 새 주문 흐름을 사용할 수 없습니다."},400);
   const custom=input.data.customChannels??[];
   if(!Array.isArray(custom)||(previous.customChannels||[]).some(name=>!custom.includes(name)))return json({error:"판매처 삭제 메뉴를 이용해 주세요."},400);
   const archived=input.data.deletedChannels??[];
@@ -196,12 +218,22 @@ async function state(request, env, url) {
   const removed=archived.filter(n=>!previous.deletedChannels?.includes(n));
   if(removed.length && (removed.length!==1 || input.deletion?.name!==removed[0] || input.deletion?.pin!=="0000"))return json({error:"삭제 비밀번호가 일치하지 않습니다."},403);
   if (!input || !amount(input.rev, 0, Number.MAX_SAFE_INTEGER - 1) || !validData(input.data)) return json({error: "주문·상품의 필수 항목, 중복과 저장 용량을 확인해 주세요."}, 400);
+  if(input.data.flowVersion===2){
+    const bad=flowCheckOrders(previous.orders||[],input.data.orders,previous.flowVersion===2,previous.stockLedger);
+    if(bad.length)return json({error:"주문 상태 변경을 확인해 주세요: "+bad.slice(0,5).map(b=>b.number+"("+b.reason+")").join(", ")+(bad.length>5?" 외 "+(bad.length-5)+"건":""),orders:bad},422);
+    const stockAt=input.data.flowSettings?.stockAt;
+    if(stockAt!==undefined&&(typeof stockAt!=="string"||stockAt.length>40))return json({error:"재고 원장 설정을 확인해 주세요."},400);
+    if(ledgerOn(input.data)){
+      const wrong=ledgerCheck(previous,input.data);
+      if(wrong.length)return json({error:"재고 원장을 확인해 주세요: "+wrong.slice(0,3).join(", ")+(wrong.length>3?" 외 "+(wrong.length-3)+"건":""),ledger:wrong},422);
+    }
+  }
   const oldProduction=new Map((previous.production||[]).map(row=>[row.id,row]));
   const currentRecipes=new Map((input.data.officeRecords||[]).filter(row=>row.type==="recipes").map(row=>[row.id,row]));
   for(const row of production){
     const old=oldProduction.get(row.id), snapshot=row.recipe;
     if(!snapshot){
-      if(snapshot!==undefined||!old||old.recipe)return json({error:"원물 차감 기준이 설정된 제품 레시피를 선택해 주세요."},400);
+      if(snapshot!==undefined||!old||old.recipe)return json({error:"원재료 차감 기준이 설정된 제품 레시피를 선택해 주세요."},400);
       continue;
     }
     const recipe=old?.recipe||currentRecipes.get(snapshot.id);
@@ -214,7 +246,7 @@ async function state(request, env, url) {
     row.recipe={id:recipe.id,unit:recipe.unit,materials:recipe.materials};
   }
   const shortage=rawStockShortage(purchases,production);
-  if(shortage)return json({error:shortage.name+" 원물 재고가 부족합니다. 사입 중량과 생산량을 확인해 주세요."},422);
+  if(shortage)return json({error:shortage.name+" 원재료 재고가 부족합니다. 사입 중량과 생산량을 확인해 주세요."},422);
   let businessName = input.data.businessName;
   if (businessName !== undefined && (!string(businessName, true) || businessName.trim().length > 40)) {
     return json({error: "사업자명은 1~40자로 입력해 주세요."}, 400);
@@ -233,7 +265,7 @@ async function state(request, env, url) {
     const sealed=await sealMarket(env,aad,{username:username.trim(),password});
     sellerLogins=sellerLogins.filter(entry=>entry.channel!==channel).concat({channel,sealed});
   }
-  const output = JSON.stringify({costSheet:input.data.costSheet,officeRecords:input.data.officeRecords,collectionColumns:input.data.collectionColumns,purchases:input.data.purchases,production:input.data.production,schedules:input.data.schedules,scheduleTypes:input.data.scheduleTypes,sellerLogins:sellerLogins.length?sellerLogins:undefined,orders: input.data.orders, products: input.data.products, customChannels:input.data.customChannels, channelFees:input.data.channelFees, deletedChannels:input.data.deletedChannels, printRules:input.data.printRules, businessName: businessName?.trim()});
+  const output = JSON.stringify({costSheet:input.data.costSheet,officeRecords:input.data.officeRecords,collectionColumns:input.data.collectionColumns,purchases:input.data.purchases,production:input.data.production,schedules:input.data.schedules,scheduleTypes:input.data.scheduleTypes,sellerLogins:sellerLogins.length?sellerLogins:undefined,orders: input.data.orders, products: input.data.products, customChannels:input.data.customChannels, channelFees:input.data.channelFees, deletedChannels:input.data.deletedChannels, printRules:input.data.printRules, businessName: businessName?.trim(), flowVersion:input.data.flowVersion, flowSettings:input.data.flowSettings, stockLedger:input.data.stockLedger, dispatchJobs:input.data.dispatchJobs});
   const write = input.rev === 0
     ? env.DB.prepare("INSERT INTO market_state (owner_id, revision, payload) VALUES (?, 1, ?) ON CONFLICT(owner_id) DO NOTHING").bind(currentKey, output)
     : env.DB.prepare("UPDATE market_state SET revision = revision + 1, payload = ? WHERE owner_id = ? AND revision = ?").bind(output, currentKey, input.rev);

@@ -41,9 +41,16 @@
 .office-dropdown{position:absolute;top:100%;left:0;z-index:5;min-width:185px;max-height:min(65vh,560px);overflow:auto;padding:5px;display:grid;gap:2px;background:#fff;border:1px solid var(--line);border-radius:9px;box-shadow:0 8px 22px #14292422}
 .main-nav details:nth-last-child(-n+3) .office-dropdown{left:auto;right:0}
 .office-dropdown a,.office-dropdown button{width:100%;text-align:left;padding:7px 9px;min-height:34px;border:0;white-space:nowrap;font-size:13px}
+.main-nav .office-submenu{position:static}
+.main-nav .office-submenu>summary{padding:7px 9px;font-size:13px}
+.office-submenu-items{display:grid;gap:2px;padding-left:12px}
 .shell.compact-sidebar{grid-template-columns:minmax(0,1fr)}
 .compact-sidebar aside{display:none}
 .hidden-column{visibility:collapse}
+/* Keep menu buttons clear of their enclosing panel on every page. */
+.panel > .buttons{padding:16px 18px 18px}
+.panel > .panelhead + .buttons{padding-top:0}
+@media(max-width:760px){.panel > .buttons{padding:13px}.panel > .panelhead + .buttons{padding-top:0}}
 .office-workspace{display:flex;flex-wrap:wrap;align-items:flex-start;margin-bottom:16px}
 .office-workspace .button{color:#264237}
 .office-workspace.vertical{display:grid;justify-content:start}
@@ -86,7 +93,16 @@
 .fields .purchase-detail[hidden]{display:none}
 
 .recipe-text{white-space:pre-wrap;overflow-wrap:anywhere;min-width:15ch}
-#standard-cost-form input{width:8.5rem;text-align:right}
+.purchase-order-items input{width:100%;min-width:78px}.purchase-order-items input[name^="itemName"]{min-width:150px}.purchase-order-items select{min-width:75px}.purchase-order-items td,.purchase-order-items th{padding:6px}
+.duplicate-sku{color:#b00020;font-weight:800}
+#standard-cost-form input{width:6rem;min-width:0;text-align:right;padding:6px}
+#standard-cost-form button[type="submit"]{display:none}
+#standard-cost-form .panelhead{justify-content:flex-start;gap:20px;flex-wrap:wrap}
+#standard-cost-form .panelhead label{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#standard-cost-form th,#standard-cost-form td{padding:8px 6px}
+#standard-cost-form th{white-space:normal;line-height:1.3}
+#standard-cost-form td:first-child{white-space:normal;min-width:120px}
+#standard-cost-form select[name="estimate-tax"]{width:5.2rem;padding:6px}
 .amount-estimate{font-weight:750;white-space:nowrap}
 .bulk-price-form{display:flex;align-items:center;gap:6px}
 .bulk-price-form input{width:7.5rem;text-align:right}
@@ -156,6 +172,9 @@
 .recipe-blocks{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:0}
 .recipe-block{padding:12px 16px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);min-width:0}
 .recipe-block h4{margin:0 0 6px;font-size:13px;color:var(--green)}
+.recipe-block-heading{display:flex;align-items:center;gap:10px;margin-bottom:6px;white-space:nowrap}
+.recipe-block-heading h4,.recipe-block-heading .lap-input{margin:0}
+.recipe-block-heading .muted{font-size:12px}
 .recipe-block>.muted{font-size:12px;margin:0 0 6px}
 table.mini{width:100%;border-collapse:collapse;white-space:normal;font-size:12.5px}
 table.mini th{background:#eef2ee;font-size:11px;padding:6px 8px;text-align:left}
@@ -168,3 +187,178 @@ table.mini td:first-child,table.mini th:first-child{white-space:nowrap}table.min
 .cost-summary{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;color:var(--muted)}.cost-summary b{color:var(--ink);font-size:15px}
 .recipe-block form{display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap}.recipe-block form textarea{flex:1 1 200px;min-width:0}.recipe-block form input{width:10rem;text-align:right}
 .recipe-block{overflow-x:auto}.recipe-cards2.wide .recipe-blocks{grid-template-columns:repeat(auto-fit,minmax(360px,1fr))}
+.recipe-blocks.recipe-paired{grid-template-columns:repeat(auto-fit,minmax(min(100%,620px),1fr))}
+.recipe-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));min-width:0}
+.recipe-pair .recipe-block-heading{height:40px}
+.recipe-pair table.mini th,.recipe-pair table.mini td{height:32px}
+@media(max-width:600px){.recipe-pair{grid-template-columns:1fr}}
+
+/* 지비(2) 표·상자 안 글자가 가장자리에 붙지 않도록 안쪽 여백을 넓힙니다. */
+html[data-biz="2"] main th{padding:13px 17px}
+html[data-biz="2"] main td{padding:13px 17px}
+html[data-biz="2"] main .panelhead{padding:18px 22px}
+html[data-biz="2"] main input:not([type=checkbox]):not([type=radio]):not([type=file]),html[data-biz="2"] dialog input:not([type=checkbox]):not([type=radio]):not([type=file]){padding:8px 11px}
+html[data-biz="2"] main select,html[data-biz="2"] dialog select{padding:9px 13px}
+html[data-biz="2"] main button,html[data-biz="2"] dialog button{padding:8px 13px}
+html[data-biz="2"] main .short{padding:6px 12px}
+html[data-biz="2"] main .button,html[data-biz="2"] main .primary{padding:10px 17px}
+html[data-biz="2"] nav a,html[data-biz="2"] nav summary{padding:9px 14px}
+html[data-biz="2"] .office-dropdown a,html[data-biz="2"] .office-dropdown button{padding:8px 14px}
+html[data-biz="2"] .panel > .buttons{padding:18px 22px 20px}
+html[data-biz="2"] #standard-cost-form th,html[data-biz="2"] #standard-cost-form td{padding:10px 12px}
+html[data-biz="2"] #active-business{font-size:11px;font-weight:400;opacity:.75;letter-spacing:0}
+html[data-biz="2"] .range-filter{background:#eaf3dd;border-color:#d9e8cd}
+html[data-biz="2"] .card.plain{background:#fff;border-color:#dfe7df}
+
+/* 지비: 레시피 등록창을 짧게 — 중량·배합 입력은 한 줄, 자동·수동·한 바퀴 기준은 접기 */
+html[data-biz="2"] dialog .recipe-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;align-items:end}
+html[data-biz="2"] dialog .recipe-row3{grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto}
+html[data-biz="2"] dialog .recipe-row label{min-width:0}
+html[data-biz="2"] dialog .recipe-extra{border:1px solid #d8dfd5;border-radius:10px;padding:8px 12px}
+html[data-biz="2"] dialog .recipe-extra summary{cursor:pointer;font-weight:700;padding:6px 0}
+html[data-biz="2"] dialog .recipe-extra[open] summary{margin-bottom:8px}
+html[data-biz="2"] dialog .recipe-extra .fields{grid-template-columns:minmax(0,1fr)}
+
+html[data-biz="2"] .recipe-turn-block select[name="recipe-turn-kind"]{width:auto;min-width:8.5rem;font-weight:700}
+
+html[data-biz="2"] .panel select[name="recipe-pick"]{width:auto;min-width:10rem;max-width:100%;font-weight:700}
+
+/* 지비: 레시피 수정 창의 원재료 행 */
+html[data-biz="2"] dialog .rec-mat{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-items:end;border:1px solid #d8dfd5;border-radius:10px;padding:8px;margin-bottom:8px}
+html[data-biz="2"] dialog .rec-mat .rec-name{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center}
+html[data-biz="2"] dialog .rec-mat label{min-width:0}
+
+/* 지비: 레시피 수정 창 — 자동 수량 입력 화면처럼 한 줄에 팩·kg·배합 */
+html[data-biz="2"] dialog .rec-mat input{width:100%;min-width:0;box-sizing:border-box}
+
+/* 지비: 레시피 카드 — 머리글 버튼을 한 줄로, 턴수 줄바꿈, 원재료비 강조 */
+html[data-biz="2"] .recipe-card2>header{flex-wrap:wrap;gap:8px}
+html[data-biz="2"] .recipe-card2>header h3{flex:0 0 auto;margin:0}
+html[data-biz="2"] .recipe-card2>header .recipe-expiry{flex:1 1 auto;margin:0;font-size:13px}
+html[data-biz="2"] .recipe-card2>header .buttons{flex:1 1 100%;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+html[data-biz="2"] .recipe-card2>header .buttons .short{width:100%}
+html[data-biz="2"] .recipe-turn-block .recipe-block-heading{flex-wrap:wrap}
+html[data-biz="2"] .recipe-turn-block [data-turn-pack]{display:none}
+html[data-biz="2"] .recipe-cost{margin:6px 0 8px;font-weight:700;color:#1f5f4a}
+html[data-biz="2"] .recipe-turn-block table.mini td,html[data-biz="2"] .recipe-turn-block table.mini th{padding-left:8px;padding-right:8px}
+html[data-biz="2"] .recipe-turn-block .recipe-block-heading{height:auto;min-height:40px;white-space:normal}
+html[data-biz="2"] .recipe-turn-block [data-turn-pack]{white-space:normal}
+html[data-biz="2"] .recipe-card2>header .buttons .short{text-align:center;justify-content:center}
+
+
+/* 지비: 휴대폰 화면 맨 위 검정 메뉴를 한 줄로 줄임 — 로고와 작업 버튼 4개를 가로 한 줄에 */
+@media(max-width:760px){
+html[data-biz="2"] aside{flex-direction:row;align-items:center;gap:8px;padding:6px 10px}
+html[data-biz="2"] .brand{padding:0;flex:none}
+html[data-biz="2"] .brand-info{display:none}
+html[data-biz="2"] aside nav{flex:1;min-width:0;overflow-x:auto;scrollbar-width:none}
+html[data-biz="2"] aside nav::-webkit-scrollbar{display:none}
+html[data-biz="2"] aside nav a{padding:7px 9px;white-space:nowrap}
+}
+html[data-biz="2"] dialog .rec-mat{grid-template-columns:repeat(2,minmax(0,1fr))}
+
+/* 지비: 레시피 카드 맨 위 기본·실제 원가 비교 */
+html[data-biz="2"] .recipe-compare{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 10px;padding:10px 12px;border:1px solid #d8dfd5;border-radius:10px;background:#f3f8ef;font-size:.9rem}
+html[data-biz="2"] .recipe-compare small{font-weight:400;opacity:.7}
+html[data-biz="2"] .recipe-compare em{font-style:normal;font-weight:700}
+
+html[data-biz="2"] .recipe-expiry{margin:2px 0 6px;font-size:14px}
+html[data-biz="2"] .recipe-expiry b{color:#b45309}
+
+
+
+.brand a.logo{text-decoration:none;color:inherit;cursor:pointer}
+
+html[data-biz="2"] dialog .rec-mat .exp-box{position:relative;display:flex;align-items:center;box-sizing:border-box;width:100%;min-height:44px;padding:0 12px;border:1px solid #cfd8cc;border-radius:8px;background:#fff;font-size:16px;overflow:hidden}
+html[data-biz="2"] dialog .rec-mat .exp-box input{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;padding:0;border:0;cursor:pointer}
+
+html[data-biz="2"] dialog .rec-mat .rec-sub{grid-column:1/-1;margin:4px 0 0;font-size:13px;font-weight:700;color:#2f6f3a}
+
+html[data-biz="2"] dialog .rec-mat .rec-price{font-weight:600;color:#b45309}
+
+html[data-biz="2"] .cost-gram{display:inline-flex;align-items:center;gap:4px;margin-left:8px;font-size:13px;font-weight:600}
+html[data-biz="2"] .cost-gram input{width:5.5rem;padding:3px 6px;text-align:right}
+
+html[data-biz="2"] .recipe-turn-block{display:grid;grid-template-columns:auto 1fr;column-gap:12px;align-items:center}
+html[data-biz="2"] .recipe-turn-block>.recipe-block-heading{grid-area:1/2}
+html[data-biz="2"] .recipe-turn-block>[data-turn-body]{display:contents}
+html[data-biz="2"] .recipe-turn-block .recipe-cost{grid-area:1/2;margin:0 0 6px;font-weight:700}
+html[data-biz="2"] .recipe-turn-block table.mini,html[data-biz="2"] .recipe-turn-block .recipe-text{grid-column:1/-1}
+html[data-biz="2"] .recipe-turn-block tfoot td:first-child{white-space:nowrap}
+
+html[data-biz="2"] .recipe-turn-block .recipe-actual{grid-area:1/1;margin:0 0 6px}
+html[data-biz="2"] .recipe-block>.recipe-compare{margin:0 0 6px;padding:0;background:none;border:0}
+
+html[data-biz="2"] .recipe-turn-block{grid-template-columns:auto 1fr}
+
+html[data-biz="2"] .recipe-turn-block>.recipe-block-heading{justify-self:end}
+
+
+html[data-biz="2"] dialog .rec-mat .rec-sub{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+html[data-biz="2"] dialog .rec-mat .rec-price{margin-left:auto;text-align:right;font-size:14px}
+
+
+html[data-biz="2"] dialog .rec-mat .rec-sub{justify-content:flex-start}
+html[data-biz="2"] dialog .rec-mat .rec-price{margin-left:0;text-align:left;font-size:13px}
+
+
+html[data-biz="2"] dialog .rec-mat .rec-sub{gap:0}
+html[data-biz="2"] dialog .rec-mat .rec-price{color:inherit;font-weight:400}
+
+
+html[data-biz="2"] dialog .rec-gone{display:none!important}
+
+
+html[data-biz="2"] dialog .dialog-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px}
+html[data-biz="2"] dialog .dialog-foot .product-delete{margin-right:auto;color:#b42318;border-color:#e4b4b0;background:#fff}
+
+
+html[data-biz="2"] .hero .buttons a.button[href="#recipes"]{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:112px;height:40px}
+
+
+html[data-biz="2"] .recipe-turn-block{column-gap:8px;align-items:start}
+html[data-biz="2"] .recipe-turn-block>.recipe-block-heading{flex-wrap:nowrap;gap:6px;margin-bottom:6px;height:auto;min-height:0}
+html[data-biz="2"] .recipe-turn-block>.recipe-block-heading select{width:7.5rem;min-width:0}
+html[data-biz="2"] .recipe-turn-block>.recipe-block-heading .lap-input{margin:0}
+html[data-biz="2"] .recipe-turn-block>.recipe-block-heading .lap-input input{width:3.6rem}
+html[data-biz="2"] .recipe-turn-block .recipe-actual,html[data-biz="2"] .recipe-block>.recipe-compare{min-height:38px;display:flex;align-items:center;margin:0 0 6px}
+html[data-biz="2"] .recipe-actual .cost-gram input,html[data-biz="2"] .recipe-compare .cost-gram input{width:4.6rem}
+
+html[data-biz="2"] .recipe-card2>header .recipe-expiry{font-size:16px;font-weight:300;letter-spacing:-.03em}
+html[data-biz="2"] .recipe-card2>header .recipe-expiry b,html[data-biz="2"] .recipe-card2>header .recipe-expiry small{font-size:inherit;font-weight:300}
+
+
+html[data-biz="2"] .recipe-actual .recipe-actual-line,html[data-biz="2"] .recipe-actual>span,html[data-biz="2"] .recipe-compare>span{white-space:nowrap}
+html[data-biz="2"] .recipe-actual>span{display:inline-flex;align-items:center;gap:4px}
+@media (max-width:560px){
+  html[data-biz="2"] .recipe-turn-block{column-gap:4px}
+  html[data-biz="2"] .recipe-turn-block .recipe-actual>span{font-size:12px;gap:3px;letter-spacing:-.04em}
+  html[data-biz="2"] .recipe-actual .cost-gram{margin-left:2px;gap:2px;font-size:12px}
+  html[data-biz="2"] .recipe-actual .cost-gram input{width:3.1rem;min-height:34px;padding:2px 4px;font-size:14px}
+  html[data-biz="2"] .recipe-turn-block>.recipe-block-heading{gap:3px}
+  html[data-biz="2"] .recipe-turn-block>.recipe-block-heading select{width:5.4rem;min-height:34px;padding:2px 2px 2px 6px;font-size:13px}
+  html[data-biz="2"] .recipe-turn-block>.recipe-block-heading .lap-input input{width:2.6rem;min-height:34px;padding:2px 4px;font-size:14px}
+  html[data-biz="2"] .recipe-compare>span{font-size:13px;letter-spacing:-.04em}
+  html[data-biz="2"] .recipe-compare .cost-gram input{width:3.4rem;min-height:34px;padding:2px 4px;font-size:14px}
+}
+
+html[data-biz="2"] .recipe-turn-block>[data-lap-body]{grid-column:1/-1}
+
+
+@media (max-width:560px){
+  html[data-biz="2"] .recipe-turn-block table.mini{width:100%;table-layout:fixed;min-width:0}
+  html[data-biz="2"] .recipe-turn-block table.mini th,html[data-biz="2"] .recipe-turn-block table.mini td{padding:10px 5px;font-size:13px;letter-spacing:-.04em;overflow-wrap:anywhere}
+  html[data-biz="2"] .recipe-turn-block table.mini th:nth-child(1),html[data-biz="2"] .recipe-turn-block table.mini td:nth-child(1){width:31%}
+  html[data-biz="2"] .recipe-turn-block table.mini th:nth-child(2),html[data-biz="2"] .recipe-turn-block table.mini td:nth-child(2){width:19%}
+  html[data-biz="2"] .recipe-turn-block table.mini th:nth-child(3),html[data-biz="2"] .recipe-turn-block table.mini td:nth-child(3){width:21%}
+  html[data-biz="2"] .recipe-turn-block table.mini th:nth-child(4),html[data-biz="2"] .recipe-turn-block table.mini td:nth-child(4){width:29%}
+  html[data-biz="2"] .recipe-turn-block tfoot td:first-child{white-space:normal}
+  html[data-biz="2"] .recipe-turn-block table.mini th:first-child,html[data-biz="2"] .recipe-turn-block table.mini td:first-child{padding-left:6px}
+}
+
+html[data-biz="2"] .recipe-card2>header .recipe-turn-control{display:inline-flex;align-items:center;gap:6px;margin:0}
+html[data-biz="2"] .recipe-card2>header .recipe-turn-control select{width:7.2rem;min-height:34px;padding:2px 6px;font-size:14px}
+html[data-biz="2"] .recipe-card2>header .recipe-turn-control .lap-input{margin:0}
+html[data-biz="2"] .recipe-card2>header .recipe-turn-control input{width:3.6rem;min-height:34px;padding:2px 6px;font-size:14px;text-align:right}
+html[data-biz="2"] .recipe-turn-block{grid-template-columns:1fr}
+html[data-biz="2"] .recipe-turn-block .recipe-actual{grid-area:auto}

@@ -23,7 +23,7 @@ if (!demoMode) {
     .replace("export default {", "globalThis.__marketWorker = {");
   if (worker.includes("export default") || !worker.includes("globalThis.__marketWorker")) throw Error("worker transform failed");
   persistScripts = "<script>" + readFileSync(new URL("./artifact-persist.js", import.meta.url), "utf8").replace(/<\/script/gi, "<\\/script") + "</script>\n" +
-    "<script>(()=>{\n" + worker.replace(/<\/script/gi, "<\\/script") + "\nglobalThis.__marketLib = { mergeMarketOrders };\n})();</script>\n";
+    "<script>(()=>{\n" + worker.replace(/<\/script/gi, "<\\/script") + "\nglobalThis.__marketLib = { mergeMarketOrders, flowDispatched };\n})();</script>\n";
 }
 
 const scan = p("purchase-scan.js");
@@ -61,6 +61,7 @@ const out = `<title>마켓데스크</title>
 <style>body{background:#f4f6f2;color:#1d3029}${css}</style>
 ${body.replace(/<script[^>]*><\/script>/g, "")}
 ${persistScripts}<script>${esc(p("raw-stock.js"))}</script>
+<script>${esc(p("order-flow.js"))}</script>
 <script>${esc(p("statement.js"))}</script>
 <script type="module">${esc(app)}</script>
 `;

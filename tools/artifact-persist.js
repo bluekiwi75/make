@@ -212,7 +212,7 @@
         const at = fresh.body.data.orders.findIndex(o => o.id === order.id);
         const target = fresh.body.data.orders[at];
         if (at < 0 || target.tracking !== order.tracking || target.carrier !== order.carrier || !["신규", "포장중"].includes(target.status)) return reply({ error: "네이버 전송 완료. 목록이 변경되어 주문 상태를 다시 수집해 주세요." }, 409);
-        const next = { ...fresh.body.data, orders: fresh.body.data.orders.map((o, i) => i === at ? { ...o, status: "발송완료", shipDate: kstDay() } : o) };
+        const next = { ...fresh.body.data, orders: fresh.body.data.orders.map((o, i) => i === at ? { ...o, status: "발송완료", shipDate: kstDay(), ...(fresh.body.data.flowVersion === 2 ? globalThis.__marketLib.flowDispatched(o, new Date().toISOString()) : {}) } : o) };
         const saved = await stateCall("PUT", business, { rev: fresh.body.rev, data: next });
         if (saved.status !== 200) return reply({ error: "네이버 전송 완료. 목록이 변경되어 주문 상태를 다시 수집해 주세요." }, 409);
         return reply({ sent: true }, 200);
