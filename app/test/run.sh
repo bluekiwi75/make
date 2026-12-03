@@ -11,4 +11,4 @@ trap 'run "$BIN/pg_ctl -D $DATA -m immediate stop >/dev/null" || true; rm -rf "$
 psql -h /tmp -p 54330 -U postgres -q -c "create database t" postgres
 cp "$DIR/../design/schema.sql" /tmp/schema_app.sql && chmod a+r /tmp/schema_app.sql
 psql -h /tmp -p 54330 -U postgres -d t -v ON_ERROR_STOP=1 -q -f /tmp/schema_app.sql
-cd "$DIR" && DATABASE_URL="postgres://postgres@/t?host=/tmp&port=54330" node --test test/api.test.js test/extra.test.js test/auth.test.js test/classes.test.js test/history.test.js
+cd "$DIR" && DATABASE_URL="postgres://postgres@/t?host=/tmp&port=54330" node --test test/api.test.js test/extra.test.js test/auth.test.js test/classes.test.js test/history.test.js test/ops.test.js

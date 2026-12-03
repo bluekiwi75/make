@@ -21,8 +21,9 @@ if (rows.length !== 1) {
 const c = await pool.connect();
 try {
   await c.query('begin');
-  const { code, expiresAt } = await issueCode(c, SECRET, { memberId: rows[0].id, revokeSessions: true });
+  const { code, expiresAt, link } = await issueCode(c, SECRET, { memberId: rows[0].id, revokeSessions: true });
   await c.query('commit');
   console.log(`${rows[0].studio} ${rows[0].name}: ${code}  (${new Date(expiresAt).toLocaleString('ko-KR')}까지, 한 번만 사용)`);
+  console.log(`개인 링크: ${process.env.PUBLIC_URL ?? ''}${link}  (30일, 여러 번 사용 가능)`);
 } catch (e) { await c.query('rollback'); throw e; }
 finally { c.release(); await pool.end(); }

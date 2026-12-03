@@ -5,7 +5,7 @@
 <style id="css"></style></head>
 <body><div class="wrap" id="app"></div><nav class="nav" id="nav" hidden></nav>
 <script type="module">
-import { $, el, api, getToken, setToken, fmtTime, fmtDay, dayKey, toast, baseCss, passHistoryView } from './common.js';
+import { $, el, api, getToken, setToken, fmtTime, fmtDay, dayKey, toast, baseCss, passHistoryView, linkLogin } from './common.js';
 $('#css').textContent = baseCss;
 const app = $('#app'), nav = $('#nav');
 const state = { tab: 'classes', day: null, classes: [], pass: null, busy: new Set() };
@@ -39,7 +39,9 @@ async function renderLogin() {
   };
   app.append(form);
   app.append(el('p', 'muted', cfg.signup ? (studio ? '' : '스튜디오에서 받은 링크로 들어와야 가입할 수 있어요.')
-    : '스튜디오에서 받은 인증번호 6자리로 로그인하세요. 번호를 잃어버렸으면 스튜디오에 다시 요청하세요.'));
+    : '스튜디오에서 카톡으로 받은 링크를 누르면 바로 로그인돼요. 인증번호 6자리를 받았으면 여기에 넣으세요. 링크나 번호를 잃어버렸으면 스튜디오에 다시 요청하세요.'));
+  const pv = el('p', 'muted'); const pa = el('a', null, '개인정보 안내'); pa.href = '/privacy.html';
+  pv.append('로그인하면 ', pa, '에 동의한 것으로 봐요.'); app.append(pv);
   const g = el('a', null, '처음이세요? 사용 안내 보기'); g.href = '/guide.html'; app.append(g);
 }
 
@@ -142,5 +144,11 @@ async function start() {
   if (!getToken()) return renderLogin();
   try { renderNav(); await refresh(); } catch (e) { toast(e.message, 'bad'); }
 }
-start();
+(async () => {
+  const r = await linkLogin();
+  if (r && r !== 'bad' && r.role === 'member') setToken(r.token);
+  start();
+  if (r === 'bad') toast('링크가 만료됐거나 새로 발급된 링크가 있어요. 스튜디오에 새 링크를 요청하세요.', 'bad');
+  else if (r && r.role !== 'member') toast('관리자 계정은 관리자 화면 링크로 들어오세요.', 'bad');
+})();
 </script></body></html>

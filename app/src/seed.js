@@ -16,9 +16,10 @@ try {
   const { rows: [s] } = await c.query('insert into studios (name) values ($1) returning id', [name]);
   const { rows: [m] } = await c.query(`insert into members (studio_id, name, phone, role) values ($1, $2, $3, 'admin') returning id`,
     [s.id, adminName, normalizePhone(phone)]);
-  const { code, expiresAt } = await issueCode(c, SECRET, { memberId: m.id, revokeSessions: false });
+  const { code, expiresAt, link } = await issueCode(c, SECRET, { memberId: m.id, revokeSessions: false });
   await c.query('commit');
   console.log(`스튜디오 만듦. studioId = ${s.id}`);
   console.log(`관리자 첫 로그인 인증번호: ${code}  (${new Date(expiresAt).toLocaleString('ko-KR')}까지, 한 번만 사용)`);
+  console.log(`개인 링크: ${process.env.PUBLIC_URL ?? ''}${link}  (30일, 여러 번 사용 가능)`);
 } catch (e) { await c.query('rollback'); throw e; }
 finally { c.release(); await pool.end(); }

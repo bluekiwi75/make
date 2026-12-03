@@ -14,23 +14,35 @@
 | 모드 | 로그인 | 가입 | 용도 |
 |---|---|---|---|
 | `off` | 501 | 501 | 기본값. 점검 중 로그인 막기 |
-| `admin_code` | 관리자가 발급한 6자리 코드 | 막힘(관리자가 등록) | **파일럿.** 문자 업체 없이 운영 |
+| `admin_code` | 관리자가 발급한 개인 링크 또는 6자리 번호 | 막힘(관리자가 등록) | **파일럿.** 문자 업체 없이 운영 |
 | `sms` | 문자로 받은 코드 | 다시 열 예정 | 업체 연동 후 |
 | `dev` | `000000` | 열림 | 개발 전용. 운영(`NODE_ENV=production`)에서는 서버가 시작을 거부 |
 
 | 메서드 | 경로 | 설명 |
 |---|---|---|
-| GET | `/auth/config` | `{mode, signup}` 로그인 화면이 가입 링크를 보일지 정함 |
-| POST | `/auth/login` | `{phone, code}` → `{token, name, role}` |
+| GET | `/auth/config` | `{mode, signup, operator, contact, dataRegion}` 로그인 화면과 개인정보 안내가 씀 |
+| POST | `/auth/login` | `{phone, code}` → `{token, name, role}`. `code`는 6자리 번호 또는 링크 토큰(32자) |
 | POST | `/auth/signup` | `dev`에서만. `admin_code`에서는 403 `SIGNUP_DISABLED` |
 
-- 코드: 숫자 6자리, 24시간 유효, 1회용, 5번 틀리면 폐기. DB에는 `HMAC(SECRET, member_id:code)`만 저장한다(`login_codes`).
+- 발급(`issueCode`) 한 번에 두 가지가 나온다. 이전 것은 둘 다 폐기.
+  - **6자리 번호**(`kind='code'`): 7일, 1회용. 대면 등록용.
+  - **개인 링크**(`kind='link'`): `/#p=전화&t=토큰`(관리자는 `/admin.html#…`), 30일, 기간 안에 여러 번 사용. 카톡 인앱 브라우저에서 써도 같은 메시지를 다시 누르면 다른 브라우저에서도 로그인된다. 토큰은 `#` 뒤라 서버 로그에 남지 않고, 화면이 읽은 뒤 주소에서 지운다.
+  - 틀린 시도는 같은 종류에만 센다(번호를 5번 틀리면 번호만 폐기, 링크는 유지). DB에는 `HMAC(SECRET, member_id:값)`만 저장한다(`login_codes`).
 - 없는 번호, 틀림, 만료, 사용됨은 모두 같은 응답(401 `BAD_CODE`)이다. 가입 여부를 알아낼 수 없게 하기 위해서다.
-- IP별로 15분에 10번 실패하면 429 `TOO_MANY_ATTEMPTS`. 프록시 뒤에서는 `TRUST_PROXY=1`.
+- IP별로 15분에 10번 실패하면 429 `TOO_MANY_ATTEMPTS`. 프록시 뒤에서는 `TRUST_PROXY=<앞단 프록시 개수>`(X-Forwarded-For 오른쪽에서 그 번째 값을 씀).
 - 같은 번호가 여러 스튜디오에 있으면 코드가 맞는 쪽 회원으로 로그인된다.
-- 토큰(30일)에는 `token_epoch`가 들어 있다. 요청마다 DB의 역할·스튜디오·epoch를 확인하므로, 재발급(epoch+1)하면 기존 기기는 바로 로그아웃되고 역할 변경도 즉시 반영된다.
+- 토큰(180일)에는 `token_epoch`가 들어 있다. 요청마다 DB의 역할·스튜디오·epoch를 확인하므로, 재발급(epoch+1)하면 기존 기기는 바로 로그아웃되고 역할 변경도 즉시 반영된다.
 
 이후 모든 요청은 `Authorization: Bearer <token>`. `role`이 `admin`인 회원만 `/admin/*` 사용.
+
+### 운영 (`OPS_TOKEN` 설정 시에만, 헤더 `x-ops-token`)
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| GET | `/ops/health` | `{ok, problems, counts, seenIp, forwardedFor}`. `problems`는 `ops/consistency.sql` 결과 |
+| POST | `/ops/studios` | `{name, adminName, adminPhone}` → 스튜디오·관리자 생성, 관리자 링크·번호 |
+| POST | `/ops/admin-link` | `{phone, studioId?}` → 관리자 링크·번호 재발급(기존 로그인 끊김) |
+
+`OPS_TOKEN`이 없으면 404, 틀리면 403.
 
 ## 회원
 | 메서드 | 경로 | 설명 |

@@ -2,24 +2,28 @@
 
 예약, 취소, 대기, 수강권 횟수 차감. 설계는 `../design/`.
 
+배포: Render(`../render.yaml`, 안내 `../ops/deploy-render.md`). 대비 경로는 `../ops/deploy-dipa.md`.
+
 ## 실행
 ```bash
-createdb studiomate && psql studiomate -f ../design/schema.sql
+createdb studiomate                                       # 빈 DB면 서버가 처음 켜질 때 스키마를 만든다
 npm install
 export DATABASE_URL=postgres://localhost/studiomate
 export SECRET=$(openssl rand -hex 32)                     # 서버와 CLI가 같은 값을 써야 한다. 바꾸면 발급한 인증번호가 무효
 node src/seed.js "서교점" "관리자 이름" 010-1234-5678     # 스튜디오, 관리자, 관리자 첫 인증번호 출력
 AUTH_MODE=admin_code npm start                            # http://localhost:3000
 ```
-- 관리자: `/admin.html`에서 전화번호와 출력된 인증번호로 로그인 → "회원" 탭에서 회원 등록 → 화면에 뜬 6자리를 회원에게 전달.
-- 회원: `/`에서 전화번호와 받은 인증번호로 로그인. 번호를 잃어버리면 관리자가 "인증번호 재발급"(기존 기기는 로그아웃).
+- 관리자: 출력된 관리자 링크를 열면 로그인 → "회원" 탭에서 회원 등록 → "카톡용 링크 복사"로 회원 전용 링크 전달(30일, 여러 번 사용). 앞에 있는 회원에게는 6자리 번호(7일, 1회).
+- 회원: 링크를 누르면 로그인. 안 되면 관리자가 "로그인 링크 재발급"(예전 링크와 기존 기기 로그아웃).
 - 관리자 인증번호를 잃어버리면 서버에서 `node src/issue-code.js 010-1234-5678` (기존 로그인은 끊김).
 - `AUTH_MODE`: `off`(기본, 로그인 막힘) · `admin_code`(파일럿) · `sms`(업체 연동 후) · `dev`(개발용 `000000`, 운영에서는 시작 거부).
-- 운영에서는 `NODE_ENV=production`, `SECRET`, HTTPS가 필요하다. 프록시 뒤라면 `TRUST_PROXY=1`.
+- 운영에서는 `NODE_ENV=production`, `SECRET`, HTTPS가 필요하다. 프록시 뒤라면 `TRUST_PROXY=<프록시 개수>`.
+- `OPS_TOKEN`(24자 이상)을 주면 `/ops/*` 운영 경로가 열린다: 상태 점검, 스튜디오 생성, 관리자 링크 재발급. 서버 접속 없이 운영할 수 있다.
+- 개인정보 안내(`/privacy.html`)에 나오는 값: `OPERATOR_NAME`, `OPERATOR_CONTACT`, `DATA_REGION`.
 
 ## 테스트
 ```bash
-npm test     # 임시 PostgreSQL 16을 띄워 테스트 51개(예약, 부하·보안, 인증번호 로그인, 수업 수정·폐강, 수강권 내역) 실행. root 권한 필요(postgres 계정 사용)
+npm test     # 임시 PostgreSQL 16을 띄워 테스트 59개(예약, 부하·보안, 인증번호·링크 로그인, 수업 수정·폐강, 수강권 내역, 운영 경로) 실행. root 권한 필요(postgres 계정 사용)
 ```
 
 ## 구조

@@ -1,8 +1,9 @@
 # 운영 절차 (MVP)
 
 ## 매일
-- `psql "$DATABASE_URL" -At -f ops/consistency.sql` 를 하루 한 번 실행한다. **출력이 없으면 정상.** 한 줄이라도 나오면 그 수업·수강권을 확인하고 원장(`pass_ledger`)으로 바로잡는다.
-- DB 백업: `pg_dump -Fc "$DATABASE_URL" -f backup-$(date +%F).dump` (매일, 최근 14일 보관, 서버 밖 저장소에도 한 부).
+- **Render**: 이 세션의 예약 작업이 `GET /ops/health`(헤더 `x-ops-token`)를 하루 한 번 부른다. `ok: true`면 정상, `problems`에 한 줄이라도 있으면 대표님께 알리고 그 수업·수강권을 원장(`pass_ledger`)으로 바로잡는다. 백업은 Render DB의 자동 백업(보존 기간은 요금제 화면에서 확인).
+- **직접 운영 서버**: `psql "$DATABASE_URL" -At -f ops/consistency.sql` 출력이 없으면 정상. 백업은 `pg_dump -Fc "$DATABASE_URL" -f backup-$(date +%F).dump` (매일, 14일 보관, 서버 밖에도 한 부).
+- 관리자가 잠기면 `POST /ops/admin-link {phone}`으로 새 관리자 링크를 만든다.
 
 ## 복구
 ```bash
@@ -14,8 +15,8 @@ psql studiomate_restored -At -f ops/consistency.sql      # 문제 없는지 확�
 
 ## 문제가 커졌을 때 기존 방식으로 되돌리기 (파일럿 기간)
 1. 스튜디오에 알린다: 지금부터 전화·메신저로 예약을 받는다(파일럿 중에는 병행하고 있으므로 이미 가능).
-2. 앱을 점검 상태로 둔다: 서버를 멈추거나 `AUTH_MODE=off`로 재시작해 로그인을 막는다.
-3. 현재 예약표를 내보낸다: 관리자 화면 "오늘 수업 현황 → 명단", 또는
+2. 앱을 점검 상태로 둔다: 서버를 멈추거나 `AUTH_MODE=off`로 재시작해 로그인을 막는다(Render: Environment에서 값 변경 → 자동 재시작).
+3. 현재 예약표를 내보낸다: 관리자 화면 "수업 → 명단", 또는
    `select c.starts_at, c.name, m.name, m.phone, r.status from reservations r join classes c on c.id=r.class_id join members m on m.id=r.member_id where r.status in ('CONFIRMED','WAITLISTED') and c.starts_at > now() order by 1;`
 4. 앱 사용 중 차감된 횟수는 `pass_balance` 에서 회원별로 확인해 스튜디오 장부에 옮긴다.
 5. 원인을 고친 뒤 다시 열고, 회원에게 공지한다.

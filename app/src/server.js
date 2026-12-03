@@ -1,5 +1,6 @@
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { sign, verify, normalizePhone } from './auth.js';
@@ -8,12 +9,14 @@ import { issueCode, verifyCode } from './codes.js';
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css' };
-const TOKEN_DAYS = 30;
+const TOKEN_DAYS = 180;
 
 // authMode: 'off'(로그인 막음) | 'dev'(000000, 개발용) | 'admin_code'(관리자가 발급한 코드) | 'sms'(업체 연동 후)
 // otpMode 는 예전 이름. otpMode:'dev' 는 authMode:'dev' 와 같다.
 export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'Asia/Seoul',
-  loginLimit = { max: 10, windowMs: 15 * 60e3 }, trustProxy = false } = {}) {
+  loginLimit = { max: 10, windowMs: 15 * 60e3 }, trustProxy = false, opsToken = '', info = {} } = {}) {
+  // trustProxy: 앞단 프록시 개수. X-Forwarded-For 오른쪽에서 이 번째 값을 회원 IP로 본다(nginx 하나면 1).
+  const hops = trustProxy === true ? 1 : Number(trustProxy) || 0;
   if (!secret) throw new Error('secret is required');
   const mode = authMode ?? (otpMode === 'dev' ? 'dev' : 'off');
   if (!['off', 'dev', 'admin_code', 'sms'].includes(mode)) throw new Error(`unknown authMode ${mode}`);
@@ -49,7 +52,48 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
   };
 
   /* ---------- 인증 ---------- */
-  route('GET', '/auth/config', async () => ({ body: { mode, signup: signupOpen } }), { auth: false });
+  route('GET', '/auth/config', async () => ({ body: { mode, signup: signupOpen,
+    operator: info.operator || null, contact: info.contact || null, dataRegion: info.dataRegion || null } }), { auth: false });
+
+  /* ---------- 운영(OPS_TOKEN, 헤더 x-ops-token) ---------- */
+  const opsOk = (headers) => {
+    if (!opsToken) throw new ApiError('NOT_FOUND');
+    const h = (v) => createHash('sha256').update(String(v ?? '')).digest();
+    if (!timingSafeEqual(h(headers['x-ops-token']), h(opsToken))) throw new ApiError('FORBIDDEN');
+  };
+  const OPS = { auth: false };
+  // 상태 점검: DB 연결, 데이터 점검(ops/consistency.sql) 결과, 규모, 서버가 본 접속 IP
+  route('GET', '/ops/health', async ({ headers, ip }) => {
+    opsOk(headers);
+    const sql = await readFile(path.join(PUBLIC, '..', '..', 'ops', 'consistency.sql'), 'utf8');
+    const problems = await q(sql);
+    const [n] = await q(`select (select count(*) from studios)::int studios, (select count(*) from members where role = 'member')::int members,
+      (select count(*) from classes where starts_at > now() and canceled_at is null)::int upcoming_classes,
+      (select count(*) from reservations where requested_at > now() - interval '1 day')::int reservations_24h,
+      now() as db_now, current_setting('TimeZone') as db_tz`);
+    return { body: { ok: problems.length === 0, problems, counts: n, seenIp: ip, forwardedFor: headers['x-forwarded-for'] ?? null } };
+  }, OPS);
+  // 스튜디오와 관리자 만들기 → 관리자 로그인 링크
+  route('POST', '/ops/studios', async ({ headers, body }) => {
+    opsOk(headers);
+    need(body.name?.trim() && body.adminName?.trim() && body.adminPhone);
+    const phone = normalizePhone(body.adminPhone); need(phone.length >= 9 && phone.length <= 15);
+    return tx(async (c) => {
+      const { rows: [s] } = await c.query('insert into studios (name) values ($1) returning id, name', [body.name.trim()]);
+      const { rows: [m] } = await c.query(`insert into members (studio_id, name, phone, role) values ($1, $2, $3, 'admin') returning id`,
+        [s.id, body.adminName.trim(), phone]);
+      return { status: 201, body: { studio: s, ...(await issueCode(c, secret, { memberId: m.id, revokeSessions: false })) } };
+    });
+  }, OPS);
+  // 관리자 로그인 링크 재발급(관리자가 잠겼을 때). 기존 로그인은 끊긴다.
+  route('POST', '/ops/admin-link', async ({ headers, body }) => {
+    opsOk(headers);
+    need(body.phone);
+    const rows = await q(`select id from members where phone = $1 and role = 'admin' and ($2::uuid is null or studio_id = $2::uuid)`,
+      [normalizePhone(body.phone), isUuid(body.studioId ?? '') ? body.studioId : null]);
+    if (rows.length !== 1) throw new ApiError(rows.length ? 'BAD_REQUEST' : 'NOT_FOUND');
+    return tx(async (c) => ({ status: 201, body: await issueCode(c, secret, { memberId: rows[0].id }) }));
+  }, OPS);
 
   route('POST', '/auth/signup', async ({ body }) => {
     if (mode === 'off') throw new ApiError('OTP_NOT_CONFIGURED');
@@ -290,10 +334,10 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
     const rows = await q(`
       select m.id, m.name, m.phone, m.role, m.last_login_at,
              coalesce((select sum(b.remaining) from pass_balance b where b.member_id = m.id and b.expires_on >= current_date), 0)::int as remaining,
-             (select case when lc.used_at is not null then 'none'
-                          when lc.revoked_at is null and lc.expires_at > now() then 'pending'
+             (select case when max(lc.created_at) is null or m.last_login_at >= max(lc.created_at) then 'none'
+                          when bool_or(lc.used_at is null and lc.revoked_at is null and lc.expires_at > now()) then 'pending'
                           else 'expired' end
-              from login_codes lc where lc.member_id = m.id order by lc.created_at desc limit 1) as code_status
+              from login_codes lc where lc.member_id = m.id) as code_status
       from members m where m.studio_id = $1 order by m.name`, [user.studio]);
     return { body: { members: rows.map((r) => ({ id: r.id, name: r.name, phone: r.phone, role: r.role,
       remaining: r.remaining, codeStatus: r.code_status ?? 'none', lastLoginAt: r.last_login_at })) } };
@@ -309,8 +353,8 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       if (dup.rowCount) throw new ApiError('PHONE_TAKEN');
       const { rows: [m] } = await c.query(`insert into members (studio_id, name, phone) values ($1, $2, $3)
                                            returning id, name, phone`, [user.studio, body.name.trim(), phone]);
-      const { code, expiresAt } = await issueCode(c, secret, { memberId: m.id, issuedBy: user.sub, revokeSessions: false });
-      return { status: 201, body: { member: m, code, expiresAt } };
+      const issued = await issueCode(c, secret, { memberId: m.id, issuedBy: user.sub, revokeSessions: false });
+      return { status: 201, body: { member: m, ...issued } };
     });
   }, A);
 
@@ -322,9 +366,9 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
         [params.id, user.studio]);
       if (!m) throw new ApiError('NOT_FOUND');
       if (m.role !== 'member') throw new ApiError('ADMIN_CODE_VIA_CLI');
-      const { code, expiresAt } = await issueCode(c, secret, { memberId: m.id, issuedBy: user.sub,
+      const issued = await issueCode(c, secret, { memberId: m.id, issuedBy: user.sub,
         revokeSessions: body.revokeSessions !== false });
-      return { status: 201, body: { code, expiresAt } };
+      return { status: 201, body: issued };
     });
   }, A);
 
@@ -383,7 +427,8 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
         try { body = raw ? JSON.parse(raw) : {}; } catch { throw new ApiError('BAD_REQUEST'); }
         if (body === null || typeof body !== 'object') throw new ApiError('BAD_REQUEST');
       }
-      const ip = (trustProxy && String(req.headers['x-forwarded-for'] || '').split(',').pop().trim())
+      const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+      const ip = (hops && xff.length >= hops && xff[xff.length - hops])
         || req.socket.remoteAddress || '';
       const out = await rt.handler({ user, body, params: rt.re.exec(url.pathname).groups ?? {},
         query: url.searchParams, headers: req.headers, ip });

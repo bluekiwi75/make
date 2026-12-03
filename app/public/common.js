@@ -96,3 +96,11 @@ label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mute
 button.passbar{width:100%;border:0;color:var(--fg);font:inherit;text-align:left;gap:8px}button.passbar .muted{margin-left:auto}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 `;
+
+// 개인 링크(#p=전화&t=토큰)로 들어왔으면 주소에서 지우고 로그인 시도. 결과: 로그인 응답, 실패 시 'bad', 링크 없으면 null
+export async function linkLogin() {
+  const h = new URLSearchParams(location.hash.slice(1)); const p = h.get('p'), t = h.get('t');
+  if (!p || !t) return null;
+  try { history.replaceState(null, '', location.pathname + location.search); } catch {}
+  try { return await api('POST', '/auth/login', { phone: p, code: t }); } catch { return 'bad'; }
+}

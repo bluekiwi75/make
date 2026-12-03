@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>개인정보 안내 · 스튜디오메이트</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;700&display=swap">
+<link rel="stylesheet" href="guide.css"></head>
+<body><main>
+<a class="back" href="/">← 예약 화면으로</a>
+<h1>개인정보 안내</h1>
+<p class="lead">스튜디오메이트 예약 서비스가 어떤 정보를 왜, 얼마 동안 보관하는지 알려 드려요.</p>
+
+<section><h2>모으는 정보</h2>
+<ul><li>이름, 휴대폰 번호 (스튜디오 관리자가 회원 등록할 때 입력)</li>
+<li>예약·취소 기록, 수강권 지급·사용 기록</li>
+<li>로그인 시각, 접속 IP (로그인 시도 제한에만 쓰고 저장하지 않아요)</li></ul></section>
+
+<section><h2>쓰는 곳</h2>
+<ul><li>수업 예약과 취소, 대기 자동 확정</li><li>본인 확인(로그인)</li><li>수강권 횟수 관리와 내역 안내</li></ul>
+<p>광고, 판매, 다른 서비스 제공에는 쓰지 않아요.</p></section>
+
+<section><h2>보관 기간</h2>
+<ul><li>회원으로 이용하는 동안 보관해요.</li>
+<li>시범 운영 뒤 서비스를 계속하지 않으면 종료일로부터 30일 안에 모두 지워요.</li>
+<li>삭제를 요청하면 지체 없이 지워요. 이미 끝난 수강권 기록은 분쟁 확인을 위해 지운 사람을 알 수 없게 바꿔 둘 수 있어요.</li></ul></section>
+
+<section><h2>보관 위치와 맡긴 곳</h2>
+<p id="region">서버와 데이터베이스는 외부 호스팅 업체에 맡겨 보관해요. 위치: <b data-k="dataRegion">[보관 위치]</b></p></section>
+
+<section><h2>내 정보 보기, 고치기, 지우기</h2>
+<p>다니는 스튜디오나 아래 운영자에게 요청하세요. 앱의 "내 예약", "수강권" 화면에서도 내 기록을 볼 수 있어요.</p>
+<div class="tip">운영: <b data-k="operator">[운영자]</b><br>문의: <b data-k="contact">[연락처]</b></div></section>
+
+<section><h2>이 기기에 저장되는 것</h2>
+<p>로그인 상태를 유지하려고 브라우저 저장공간에 로그인 정보 하나만 저장해요. 광고·분석용 쿠키는 쓰지 않아요. 공용 기기라면 쓰고 난 뒤 "로그아웃"을 눌러 주세요.</p></section>
+</main>
+<script>
+fetch('/auth/config').then((r) => r.json()).then((c) => {
+  for (const el of document.querySelectorAll('[data-k]')) if (c[el.dataset.k]) el.textContent = c[el.dataset.k];
+}).catch(() => {});
+</script>
+</body></html>

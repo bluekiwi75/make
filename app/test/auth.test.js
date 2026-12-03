@@ -109,7 +109,7 @@ test('9. 셀프 가입은 막히고 000000 도 안 된다', async () => {
   await register(A, '개발코드', '01011110010');
   assert.equal((await login('01011110010', '000000')).status === 200, false);
   const cfg = await call('/auth/config');
-  assert.deepEqual(cfg.body, { mode: 'admin_code', signup: false });
+  assert.deepEqual(cfg.body, { mode: 'admin_code', signup: false, operator: null, contact: null, dataRegion: null });
 });
 
 test('10. 권한: 회원은 발급 불가, 다른 스튜디오 회원 404, 관리자 대상은 CLI로만', async () => {
@@ -142,10 +142,11 @@ test('12. 같은 번호가 두 스튜디오에 있으면 코드가 맞는 쪽으
 test('13. DB에 평문 코드가 없고, 회원당 살아 있는 코드는 하나', async () => {
   const r = await register(A, '저장', '01011110015');
   await reissue(A, r.body.member.id); await reissue(A, r.body.member.id);
-  const { rows } = await pool.query('select code_hash, used_at, revoked_at from login_codes where member_id = $1', [r.body.member.id]);
-  assert.equal(rows.length, 3);
-  assert.ok(rows.every((x) => !x.code_hash.includes(r.body.code) && x.code_hash.length === 64));
-  assert.equal(rows.filter((x) => !x.used_at && !x.revoked_at).length, 1);
+  const { rows } = await pool.query('select code_hash, kind, used_at, revoked_at from login_codes where member_id = $1', [r.body.member.id]);
+  assert.equal(rows.length, 6, '발급마다 번호 1 + 링크 1');
+  const tok = r.body.link.split('t=')[1];
+  assert.ok(rows.every((x) => !x.code_hash.includes(r.body.code) && !x.code_hash.includes(tok) && x.code_hash.length === 64));
+  assert.deepEqual(rows.filter((x) => !x.used_at && !x.revoked_at).map((x) => x.kind).sort(), ['code', 'link']);
 });
 
 test('14. 권한은 DB 기준: 관리자에서 내리면 기존 토큰으로 관리자 기능 불가', async () => {
@@ -174,4 +175,45 @@ test('15. 회원 목록에 코드 상태가 보인다', async () => {
 test('16. authMode off 이면 로그인 501', async () => {
   const url = await start({ authMode: 'off' });
   assert.equal((await login('01011110001', '123456', url)).status, 501);
+});
+
+/* ---------- 개인 링크 ---------- */
+const tokenOf = (link) => new URLSearchParams(link.slice(link.indexOf('#') + 1)).get('t');
+
+test('링크: 같은 링크로 여러 번 로그인, 번호는 7일·1회', async () => {
+  const r = await register(A, '링크', '01011110101');
+  assert.match(r.body.link, /^\/#p=01011110101&t=[A-Za-z0-9_-]{32}$/);
+  const days = (Date.parse(r.body.expiresAt) - Date.now()) / 864e5;
+  assert.ok(days > 6.9 && days < 7.1, `번호 유효 ${days}일`);
+  const t = tokenOf(r.body.link);
+  for (let i = 0; i < 3; i++) assert.equal((await login('010-1111-0101', t)).status, 200);
+  assert.equal((await login('01011110101', r.body.code)).status, 200, '링크를 써도 번호는 따로 살아 있음');
+  assert.equal((await login('01011110101', r.body.code)).status, 401);
+  const m = (await call('/admin/members', { token: A.admin })).body.members.find((x) => x.phone === '01011110101');
+  assert.equal(m.codeStatus, 'none');
+});
+
+test('링크: 재발급하면 예전 링크와 예전 로그인이 모두 무효', async () => {
+  const r = await register(A, '재링크', '01011110102'); const old = tokenOf(r.body.link);
+  const sess = (await login('01011110102', old)).body.token;
+  const again = await reissue(A, r.body.member.id);
+  assert.equal((await login('01011110102', old)).status, 401);
+  assert.equal((await call('/me/pass', { token: sess })).status, 401);
+  assert.equal((await login('01011110102', tokenOf(again.body.link))).status, 200);
+});
+
+test('링크: 번호를 5번 틀려도 링크는 살아 있고, 기간이 지나면 무효', async () => {
+  const srv = await start({ loginLimit: { max: 100, windowMs: 60e3 } });
+  const r = await register(A, '틀림', '01011110103'); const t = tokenOf(r.body.link);
+  for (let i = 0; i < 5; i++) await login('01011110103', r.body.code === '000001' ? '000002' : '000001', srv);
+  assert.equal((await login('01011110103', r.body.code, srv)).status, 401, '번호는 5번 틀려서 폐기');
+  assert.equal((await login('01011110103', t, srv)).status, 200, '링크는 그대로');
+  await pool.query(`update login_codes set expires_at = now() - interval '1 second' where member_id = $1 and kind = 'link'`, [r.body.member.id]);
+  assert.equal((await login('01011110103', t, srv)).status, 401);
+});
+
+test('링크: 다른 번호에 내 토큰을 붙이면 실패', async () => {
+  const a = await register(A, '갑', '01011110104'), b = await register(B, '을', '01011110105');
+  assert.equal((await login('01011110105', tokenOf(a.body.link))).status, 401);
+  assert.equal((await login('01011110104', tokenOf(b.body.link))).status, 401);
 });

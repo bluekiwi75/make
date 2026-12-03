@@ -28,6 +28,8 @@ create table login_codes (
   member_id       uuid not null references members(id),
   code_hash       text not null,
   channel         text not null check (channel in ('admin', 'sms')),
+  -- code: 6자리, 한 번만 / link: 개인 링크의 긴 토큰, 기간 안에 여러 번 사용 가능
+  kind            text not null default 'code' check (kind in ('code', 'link')),
   issued_by       uuid references members(id),
   expires_at      timestamptz not null,
   failed_attempts int not null default 0,
@@ -35,8 +37,8 @@ create table login_codes (
   revoked_at      timestamptz,
   created_at      timestamptz not null default now()
 );
--- 회원당 살아 있는 코드는 하나
-create unique index login_codes_one_active on login_codes (member_id)
+-- 회원당 종류별로 살아 있는 것은 하나
+create unique index login_codes_one_active on login_codes (member_id, kind)
   where used_at is null and revoked_at is null;
 
 create table classes (
