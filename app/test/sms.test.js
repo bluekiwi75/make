@@ -65,17 +65,21 @@ test('하루 5회 제한, admin_code 모드와 발송기 없음은 501', async (
 });
 
 test('발송함: 알림을 한 번만 보내고, 두 번 돌려도 중복 없음, 1시간 지난 것은 포기, 실패는 다음에 재시도', async () => {
-  await pool.query(`update notifications set sent_at = now() where sent_at is null`);
   const { rows: [cl] } = await pool.query(`insert into classes (studio_id, name, instructor, starts_at, ends_at, capacity)
     select studio_id, '매트', '지윤', now() + interval '1 day', now() + interval '1 day 1 hour', 3 from members where id = $1 returning id`, [memberId]);
   await pool.query(`insert into notifications (member_id, type, class_id, data) values ($1, 'PROMOTED', $2, '{}')`, [memberId, cl.id]);
   await pool.query(`insert into notifications (member_id, type, class_id, data, created_at) values ($1, 'PROMOTED', $2, '{}', now() - interval '2 hours')`, [memberId, cl.id]);
-  const got = []; const ok = { name: 't', async send(m) { got.push(m); } };
-  const bad = { name: 't', async send() { throw new Error('down'); } };
-  assert.deepEqual(await drainOutbox(pool, bad), { sent: 0, failed: 1 });
-  assert.deepEqual(await drainOutbox(pool, ok), { sent: 1, failed: 0 });
-  assert.deepEqual(await drainOutbox(pool, ok), { sent: 0, failed: 0 });
-  assert.equal(got.length, 1); assert.equal(got[0].to, '01073730001'); assert.match(got[0].text, /대기하던 수업이 확정됐어요/);
+  // 다른 테스트 파일이 동시에 알림을 만들 수 있으므로 이 회원 번호로 간 것만 센다.
+  const PH = '01073730001'; const got = [];
+  const ok = { name: 't', async send(m) { if (m.to === PH) got.push(m); } };
+  const bad = { name: 't', async send(m) { if (m.to === PH) throw new Error('down'); } };
+  const sentRows = async () => (await pool.query(`select count(*) filter (where sent_at is not null)::int s, count(*)::int n
+    from notifications where member_id = $1 and class_id = $2`, [memberId, cl.id])).rows[0];
+  await drainOutbox(pool, bad);
+  assert.deepEqual(await sentRows(), { s: 0, n: 2 });
+  await drainOutbox(pool, ok); await drainOutbox(pool, ok);
+  assert.equal(got.length, 1); assert.match(got[0].text, /대기하던 수업이 확정됐어요/);
+  assert.deepEqual(await sentRows(), { s: 1, n: 2 });   // 2시간 전 알림은 보내지 않음
 });
 
 test('console 발송기는 번호 뒤 4자리와 가린 번호만 찍음', async () => {
