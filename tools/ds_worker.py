@@ -19,7 +19,9 @@ catalog.json: 상품 번호 -> 원본 파일. 웹에서 온 요청은 파일 경
   DS_WORKER_TOKEN            작업기 토큰(필수)
   DS_LEASE_SEC               대기열의 점유 제한(초, 기본 600). 대기열 서버와 같은 값으로
   DS_WORKER_HEARTBEAT_SEC    점유 연장 간격(초, 기본 60)
-  DS_WORKER_RENDER_TIMEOUT   렌더 1회 시간 제한(초, 기본 1800). 서버가 점유 연장을 모르면 점유 제한보다 짧게 자동 축소
+  DS_WORKER_RENDER_TIMEOUT   렌더 1회를 강제로 끝내는 시간(초). 기본: 렌더 자체 상한(DS_RENDER_TIMEOUT, 기본 1800) + 120.
+                             렌더가 먼저 스스로 멈춰 결과 파일(retryable)을 남기도록 렌더 상한보다 길게 둔다(짧으면 시작 때 경고).
+                             서버가 점유 연장을 모르면 점유 제한보다 짧게 자동 축소
   DS_WORKER_RETRY_DELAYS     재시도 간격(초, 쉼표, 기본 "60,300,900" = 3회 재시도)
   DS_WORKER_MAX_BACKOFF      서버 무응답 시 최대 대기(초, 기본 60)
   DS_WORKER_NAME             생존 신호에 보낼 작업기 이름(기본: 호스트 이름)
@@ -34,7 +36,16 @@ catalog.json: 상품 번호 -> 원본 파일. 웹에서 온 요청은 파일 경
 점유 연장: POST /api/worker/heartbeat {"worker","jobs"} → 200 {"ok":true,"lost":[…]}. 404·405면 서버가 모르는 것으로 보고
   렌더 제한을 점유 제한보다 짧게 줄인다(작업마다 다시 확인하므로 서버를 올리면 저절로 풀림). lost에 이 작업이 있으면
   렌더·그림 받기·업로드를 그 자리에서 멈추고 올리지 않는다.
-  DS_WORKER_TMP              작업 임시 폴더(dsw_…)를 만들 위치(기본: 시스템 임시 폴더)
+  DS_WORKER_WORK             작업 전용 폴더(--work와 같음). 작업마다 그 안에 dsw_… 폴더를 만들고 render_job.py도
+                             --work <dsw_…/render>로 실행한다(렌더 임시 파일이 시스템 /tmp에 흩어지지 않게).
+                             기본: 시도 기록 폴더(--state) 안의 work/. 옛 이름 DS_WORKER_TMP도 읽는다.
+                             시작할 때와 한 시간마다, 작업기가 강제 종료돼 남은 dsw_… 중 DS_WORK_STALE_HOURS(기본 24)보다
+                             오래된 것을 지운다(회원 글자가 든 job.json이 남지 않게).
+
+시작 점검(렌더 필수 설정): render_job.py는 DS_ICC(CMYK ICC 파일)가 없으면 모든 작업을 실패시킨다(A06).
+  작업기는 시작할 때 ds_config로 같은 설정을 읽어 DS_ICC가 없거나, 파일이 없거나 읽을 수 없거나, CMYK 프로파일이
+  아니면 작업을 하나도 가져오지 않고 그 이유를 알리며 끝난다(회원 작업을 실패로 만들지 않게).
+  시험용 DS_ALLOW_NO_ICC=1이면 경고만 한다.
 """
 import argparse, datetime, hashlib, http.client, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
@@ -71,6 +82,42 @@ class Transient(Exception):
 
 class LeaseLost(Exception):
     """대기열이 이 작업의 점유를 다른 쪽에 넘겼다고 알려 옴"""
+
+
+RENDER_GRACE_SEC = 120.0     # 작업기의 강제 종료 시간 = 렌더 자체 상한 + 이 값
+
+
+def check_render_env(env=None):
+    """render_job.py가 반드시 필요로 하는 설정을 작업기 시작 때 확인한다. -> (ds_config 값, 경고 목록).
+    고칠 때까지 모든 렌더가 실패하는 설정 문제는 SystemExit(이유)로 알린다(작업을 가져와 실패시키지 않게)."""
+    try:
+        cfg = ds_config.load(env)
+    except ds_config.ConfigError as e:
+        raise SystemExit('렌더 설정 오류(ds_config): %s — 고칠 때까지 작업기를 시작하지 않습니다' % e)
+    warns = []
+    icc = cfg.get('icc')
+    if icc:
+        if not os.path.isfile(icc):
+            raise SystemExit('DS_ICC 파일이 없습니다: %s — 인쇄소 CMYK ICC 경로를 확인하세요(없으면 모든 렌더가 실패)' % icc)
+        if not os.access(icc, os.R_OK):
+            raise SystemExit('DS_ICC 파일을 읽을 수 없습니다(권한): %s — 작업기 계정이 읽을 수 있어야 합니다' % icc)
+        try:
+            with open(icc, 'rb') as f:
+                head = f.read(128)
+        except OSError as e:
+            raise SystemExit('DS_ICC 파일을 읽지 못했습니다: %s (%s)' % (icc, type(e).__name__))
+        if len(head) < 128 or head[36:40] != b'acsp':
+            raise SystemExit('DS_ICC 가 ICC 프로파일이 아닙니다: %s' % icc)
+        if head[16:20] != b'CMYK':
+            raise SystemExit('DS_ICC 가 CMYK 프로파일이 아닙니다(색 공간 %r): %s — 인쇄소 CMYK 출력 프로파일을 주세요'
+                             % (head[16:20].decode('latin1').strip(), icc))
+    elif cfg.get('pdfx') != 'none':
+        if cfg.get('allow_no_icc'):
+            warns.append('경고: DS_ICC 없이 DS_ALLOW_NO_ICC=1(시험용)로 렌더합니다 — 출력 의도 없음, 운영에서는 쓰지 마세요')
+        else:
+            raise SystemExit('DS_ICC 가 설정되지 않았습니다. render_job.py는 CMYK ICC(D02) 없이는 모든 작업을 실패시킵니다. '
+                             '작업기 환경 파일(/etc/ds/worker.env)에 DS_ICC=/경로/인쇄소_CMYK.icc 를 넣으세요')
+    return cfg, warns
 
 
 # ------------------------------------------------------------ 설정
@@ -228,7 +275,7 @@ class LeaseGuard:
 # ------------------------------------------------------------ 작업기
 class Worker:
     def __init__(self, server, catalog_path, out, *, render=None, state=None, timeout=None, interval=5.0,
-                 sleep=time.sleep, log=None, token=None, asset_dir=None, tmp_dir=None):
+                 sleep=time.sleep, log=None, token=None, asset_dir=None, tmp_dir=None, check_env=True):
         self.server = server.rstrip('/')
         tok = token if token is not None else os.environ.get('DS_WORKER_TOKEN', '')
         if not tok:
@@ -238,25 +285,43 @@ class Worker:
         self._cat, self._cat_mtime = None, None
         self.out = os.path.abspath(out)
         self.render_prog = render or os.environ.get('DS_WORKER_RENDER') or os.path.join(HERE, 'render_job.py')
+        self.log = log or (lambda *a: print(*a, flush=True))
+        # 렌더 필수 설정(DS_ICC 등) 점검: 틀리면 작업을 가져오기 전에 이유를 알리고 끝낸다
+        if check_env:
+            rcfg, warns = check_render_env()
+            for m in warns:
+                self.log(m)
+        else:
+            try:
+                rcfg = ds_config.load()
+            except ds_config.ConfigError:
+                rcfg = {}
+        self.render_limit = float(rcfg.get('render_timeout') or 1800)      # render_job 자체 시간 상한
+        self.work_stale_hours = float(rcfg.get('work_stale_hours') or 24)
         self.lease = _env_num('DS_LEASE_SEC', 600.0, float, 1)
         self.hb_sec = _env_num('DS_WORKER_HEARTBEAT_SEC', 60.0, float, 0.05)
-        self.render_timeout = float(timeout) if timeout else _env_num('DS_WORKER_RENDER_TIMEOUT', 1800.0, float, 1)
+        # 강제 종료 시간은 렌더 자체 상한보다 길게: 렌더가 먼저 멈춰 result-json(retryable)을 남기게 한다
+        self.render_timeout = float(timeout) if timeout else _env_num('DS_WORKER_RENDER_TIMEOUT', self.render_limit + RENDER_GRACE_SEC, float, 1)
+        if self.render_timeout <= self.render_limit:
+            self.log('경고: 작업기 렌더 제한(%gs)이 렌더 자체 상한 DS_RENDER_TIMEOUT(%gs) 이하입니다. 렌더가 결과 파일을 남기기 전에 '
+                     '강제 종료될 수 있습니다(%gs 이상 권장)' % (self.render_timeout, self.render_limit, self.render_limit + RENDER_GRACE_SEC))
         self.delays = _env_delays('DS_WORKER_RETRY_DELAYS', (60, 300, 900))
         self.max_backoff = _env_num('DS_WORKER_MAX_BACKOFF', 60.0, float, 0.01)
         # 대기열은 이름을 출력할 수 있는 ASCII 64자로만 받는다(그 밖의 글자는 _로)
         self.name = re.sub(r'[^\x21-\x7e]', '_', os.environ.get('DS_WORKER_NAME') or socket.gethostname() or 'ds-worker')[:64]
         self.asset_dir = asset_dir if asset_dir is not None else (os.environ.get('DS_WORKER_ASSET_DIR') or None)
-        self.tmp_dir = tmp_dir if tmp_dir is not None else (os.environ.get('DS_WORKER_TMP') or None)
+        self._tmp_given = tmp_dir if tmp_dir is not None else (os.environ.get('DS_WORKER_WORK') or os.environ.get('DS_WORKER_TMP') or None)
         self.image_max_side = _env_num('DS_IMAGE_MAX_SIDE', 10000, int, 1)
         self.interval = float(interval)
         self.sleep = sleep
-        self.log = log or (lambda *a: print(*a, flush=True))
+        self._last_stale = 0.0
         self.hb_supported = None       # None = 아직 모름, True/False
         self._last_idle_hb = 0.0
         self.backoff = 0.0              # 서버 무응답 시 대기(초), 응답이 오면 0
         self._caps = None
         self.prepare_out()
         self.ledger = Ledger(state or os.path.join(self.out, '.ds_worker'))
+        self.tmp_dir = self.prepare_work(self._tmp_given or os.path.join(self.ledger.dir, 'work'))
         if self.asset_dir:
             self.log('경고: DS_WORKER_ASSET_DIR(개발용)이 설정되어 회원 그림을 대기열이 아니라 로컬 폴더에서 가져옵니다')
 
@@ -274,6 +339,45 @@ class Worker:
         elif not os.path.lexists(mk):
             self.log('경고: 결과 폴더에 표식 파일(%s)이 없습니다. 정리(ds_cleanup.py)를 쓰려면 '
                      '`python3 -I tools/ds_cleanup.py init --out 폴더`로 만드세요' % MARKER)
+
+    def prepare_work(self, path):
+        """작업 전용 폴더: 없으면 700으로 만들고, 심볼릭 링크·쓸 수 없는 폴더는 거부, 남은 오래된 dsw_… 정리"""
+        path = os.path.abspath(path)
+        if os.path.islink(path):
+            raise SystemExit('작업 폴더(--work)가 심볼릭 링크입니다. 실제 폴더를 주세요: %s' % path)
+        try:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+        except OSError as e:
+            raise SystemExit('작업 폴더(--work)를 만들 수 없습니다: %s (%s)' % (path, type(e).__name__))
+        if not os.path.isdir(path) or not os.access(path, os.W_OK | os.X_OK):
+            raise SystemExit('작업 폴더(--work)에 쓸 수 없습니다: %s' % path)
+        if os.path.realpath(path) == os.path.realpath(self.out):
+            raise SystemExit('작업 폴더(--work)는 결과 폴더(--out)와 달라야 합니다')
+        self.clean_stale_work(path)
+        return path
+
+    def clean_stale_work(self, path=None):
+        """작업기가 강제 종료돼 남은 dsw_… 폴더 중 오래된 것(DS_WORK_STALE_HOURS) 지우기. 지운 수"""
+        path = path or self.tmp_dir
+        self._last_stale = time.monotonic()
+        if not path or not self.work_stale_hours:
+            return 0
+        cut, n = time.time() - self.work_stale_hours * 3600, 0
+        try:
+            names = os.listdir(path)
+        except OSError:
+            return 0
+        for name in names:
+            p = os.path.join(path, name)
+            try:
+                if name.startswith('dsw_') and not os.path.islink(p) and os.path.isdir(p) and os.lstat(p).st_mtime < cut:
+                    shutil.rmtree(p, ignore_errors=True)
+                    n += 1
+            except OSError:
+                pass
+        if n:
+            self.log('알림: 작업 폴더에 남은 오래된 임시 폴더 %d개를 지웠습니다' % n)
+        return n
 
     def catalog(self):
         """카탈로그를 읽는다(파일이 바뀌면 다시 읽음 — 며칠씩 도는 작업기를 재시작하지 않아도 되게)"""
@@ -301,6 +405,8 @@ class Worker:
             self._caps = {'result_json': '--result-json' in txt, 'work': '--work' in txt}
             if not self._caps['result_json']:
                 self.log('알림: render_job.py에 --result-json이 없어 출력 문장으로 결과 폴더를 찾습니다(호환 경로)')
+            if not self._caps['work']:
+                self.log('알림: render_job.py에 --work가 없어 렌더 임시 파일이 시스템 임시 폴더에 생깁니다(호환 경로)')
         return self._caps
 
     # ---- 서버 통신
@@ -863,8 +969,8 @@ class Worker:
     # ---- 반복
     def run(self, once=False, max_loops=None):
         """대기열을 계속 확인한다. once: 대기 작업이 없으면 0, 서버에 닿지 못하면 1을 돌려주고 끝"""
-        self.log('작업기 시작: %s (점유 제한 %ds, 렌더 제한 %ds, 재시도 %s)' % (
-            self.server, self.lease, self.render_timeout, ','.join('%g' % d for d in self.delays)))
+        self.log('작업기 시작: %s (점유 제한 %ds, 렌더 제한 %ds, 재시도 %s, 작업 폴더 %s)' % (
+            self.server, self.lease, self.render_timeout, ','.join('%g' % d for d in self.delays), self.tmp_dir))
         loops = 0
         while max_loops is None or loops < max_loops:
             loops += 1
@@ -917,6 +1023,8 @@ class Worker:
         if now - self._last_idle_hb >= self.hb_interval():
             self._last_idle_hb = now
             self.heartbeat([])
+        if now - self._last_stale >= 3600:
+            self.clean_stale_work()
 
 
 def is_transient_error(err):
@@ -948,10 +1056,11 @@ def main():
     ap.add_argument('--interval', type=float, default=5, help='대기 작업이 없을 때 확인 간격(초)')
     ap.add_argument('--timeout', type=float, default=None, help='렌더 1회 제한(초). 기본 DS_WORKER_RENDER_TIMEOUT 또는 1800')
     ap.add_argument('--state', default=None, help='시도 기록 폴더(기본: 결과폴더/.ds_worker)')
+    ap.add_argument('--work', default=None, help='작업 전용 폴더(기본: DS_WORKER_WORK 또는 시도 기록 폴더/work). 렌더 임시 파일도 이 안에')
     ap.add_argument('--render', default=None, help=argparse.SUPPRESS)
     ap.add_argument('--once', action='store_true', help='대기 작업이 없을 때까지 처리하고 종료(서버에 닿지 못하면 종료 코드 1)')
     a = ap.parse_args()
-    w = Worker(a.server, a.catalog, a.out, render=a.render, state=a.state, timeout=a.timeout, interval=a.interval)
+    w = Worker(a.server, a.catalog, a.out, render=a.render, state=a.state, timeout=a.timeout, interval=a.interval, tmp_dir=a.work)
     try:
         sys.exit(w.run(once=a.once))
     except KeyboardInterrupt:

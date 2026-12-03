@@ -25,7 +25,7 @@ def catalog(tmp, path):
 
 def run_worker(srv, tmp, cat, render=None, extra_env=None, timeout=300):
     e = clean_env()
-    e.update({k: v for k, v in os.environ.items() if k in ('DS_ICC', 'DS_CHROMIUM')})   # 렌더 설정(conftest가 정함)
+    e.update({k: v for k, v in os.environ.items() if k in ('DS_ICC', 'DS_ALLOW_NO_ICC', 'DS_CHROMIUM')})   # 렌더 설정(conftest가 정함)
     e.update({'DS_WORKER_TOKEN': srv.keys['DS_WORKER_TOKEN'], 'DS_WORKER_TMP': str(tmp / 'wtmp'),
               'PYTHONDONTWRITEBYTECODE': '1'})
     e.update(extra_env or {})

@@ -14,7 +14,7 @@
 import json, math, os, sys
 
 # 렌더 결과가 바뀌는 수정을 하면 올립니다. meta.json에 기록되어 어떤 코드로 만든 파일인지 추적합니다.
-RENDER_VERSION = '2026.12.2'
+RENDER_VERSION = '2026.12.3'
 
 # (기본값, 설명) — 설명은 README 표와 `ds_config.py` 출력에 씁니다.
 DEFAULTS = {
@@ -47,6 +47,15 @@ DEFAULTS = {
     'marks_text_pt': (6.0, '여백의 발급번호 글자 크기 pt'),
     # ---- 글자 교체 (REVIEW R1)
     'text_min_scale_pct': (60.0, '새 글자가 원래 폭보다 길 때 가로로 줄이는 최소 %(이보다 더 넘치면 hold)'),
+    'text_overlap': ('hold', 'AI에서 바꾼 글자 상자가 다른 글자 상자와 겹칠 때: hold(보류) / warn(경고만) / off(검사 안 함)'),
+    'text_overlap_tol_pt': (0.5, '글자 상자 겹침으로 보지 않는 허용 폭 pt(맞닿은 글자의 반올림 오차)'),
+    'unaligned_text': ('keep', '정렬을 읽지 못한 AI 글자: keep(왼쪽 정렬로 보고 경고) / exclude(카탈로그 편집 목록에서 뺌)'),
+    # ---- PSD 합성 (A33, A34, A35)
+    'psd_diff_max_pct': (2.0, 'PSD에 반영 못 하는 요소(효과·클리핑·혼합 모드 등)가 있을 때, 저장된 합성 그림과 다른 화소가 이 %를 넘으면 편집 불가(hold)'),
+    'psd_diff_tol': (24, '화소가 "다르다"고 보는 채널 차이(0~255)'),
+    'psd_check_px': (1000, '합성 그림 비교에 쓰는 긴 변 화소(줄여서 비교)'),
+    'psd_strip_rows': (512, 'PSD 직접 합성에서 한 번에 처리하는 행 수(작을수록 임시 메모리가 적음)'),
+    'psd_image_max_ppi': (1200, '회원 그림을 PSD에 넣을 때 재단 크기 기준 이 ppi를 넘으면 줄임(해상도는 버리지 않되 지나친 크기만 줄임)'),
     # ---- 렌더 격리·자원 한도 (A19)
     'render_timeout': (1800, '렌더 1건 전체 제한 시간(초). 넘으면 fail(재시도 대상)'),
     'render_max_mem_mb': (16384, '렌더 과정(자식 포함) 데이터 메모리 상한 MB(RLIMIT_DATA). 0이면 걸지 않음'),
@@ -66,6 +75,7 @@ DEFAULTS = {
     # ---- 회원 그림(D20). 로컬에서 한 번 더 거는 한도
     'image_max_bytes': (20_000_000, '회원 그림 파일 최대 바이트'),
     'image_max_pixels': (50_000_000, '회원 그림 최대 화소 수'),
+    'image_max_side': (10000, '회원 그림 긴 변 최대 화소(웹서버·작업기의 DS_IMAGE_MAX_SIDE와 같은 이름·값)'),
 }
 
 ENV_PREFIX = 'DS_'
@@ -107,14 +117,16 @@ def load(env=None):
     if not (0 <= cfg['bleed_max_mm'] <= 10):
         raise ConfigError('bleed_max_mm은 0~10 사이여야 합니다')
     choices = {'pdfx': ('x1a', 'x4', 'none'), 'icc_intent': ('perceptual', 'relative', 'saturation', 'absolute'),
-               'chromium_sandbox': ('auto', 'on', 'off'), 'pdf_compat': ('1.3', '1.4', '1.5', '1.6', '1.7')}
+               'chromium_sandbox': ('auto', 'on', 'off'), 'pdf_compat': ('1.3', '1.4', '1.5', '1.6', '1.7'),
+               'text_overlap': ('hold', 'warn', 'off'), 'unaligned_text': ('keep', 'exclude')}
     for k, ok in choices.items():
         if cfg[k] not in ok:
             raise ConfigError('설정 %s%s 값은 %s 중 하나여야 합니다' % (ENV_PREFIX, k.upper(), '/'.join(ok)))
     if cfg['pdfx'] == 'x1a' and cfg['pdf_compat'] not in ('1.3', '1.4'):
         raise ConfigError('pdfx=x1a에는 pdf_compat 1.3 또는 1.4만 쓸 수 있습니다')
     for k in ('flatten_ppi', 'flatten_max_px', 'min_ppi_large', 'large_long_mm', 'page_max_mm', 'marks_line_pt',
-              'marks_text_pt', 'render_timeout', 'max_output_mb'):
+              'marks_text_pt', 'render_timeout', 'max_output_mb', 'psd_check_px', 'psd_strip_rows', 'psd_image_max_ppi',
+              'image_max_side'):
         if cfg[k] <= 0:
             raise ConfigError('%s는 0보다 커야 합니다' % k)
     for k in ('black_4c_warn_pct', 'marks_slug_mm', 'marks_gap_mm', 'render_max_mem_mb', 'work_stale_hours'):
@@ -122,6 +134,8 @@ def load(env=None):
             raise ConfigError('%s는 0 이상이어야 합니다' % k)
     if not (-1 <= cfg['black_rgb_max'] <= 255) or not (10 <= cfg['text_min_scale_pct'] <= 100):
         raise ConfigError('black_rgb_max는 0~255, text_min_scale_pct는 10~100이어야 합니다')
+    if not (0 <= cfg['psd_diff_max_pct'] <= 100) or not (0 <= cfg['psd_diff_tol'] <= 255) or cfg['text_overlap_tol_pt'] < 0:
+        raise ConfigError('psd_diff_max_pct는 0~100, psd_diff_tol은 0~255, text_overlap_tol_pt는 0 이상이어야 합니다')
     if cfg['marks_gap_mm'] >= cfg['marks_slug_mm'] > 0:
         raise ConfigError('marks_gap_mm은 marks_slug_mm보다 작아야 합니다')
     return cfg

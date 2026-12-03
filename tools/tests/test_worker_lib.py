@@ -6,6 +6,7 @@
   STUB_RESULT  1이면 --result-json을 안다(도움말에 나옴)
   STUB_COUNT   호출마다 한 줄씩 붙일 파일
   STUB_LAST    받은 작업 명세를 복사해 둘 파일
+  STUB_ERR     실패 사유 문장(기본: 모드별), STUB_RETRY 1/0이면 결과 파일의 retryable을 그 값으로
   STUB_LINE    출력 문장 앞부분(기본 '작업') — 결과 파일 방식이 출력 문구에 기대지 않음을 보이는 데 씀
 """
 import hashlib, http.server, importlib.util, json, os, sys, threading, time
@@ -48,6 +49,7 @@ folder = os.path.join(a.out, now.strftime('%Y'), now.strftime('%m'), jid)
 os.makedirs(folder, exist_ok=True)
 status = {'ok': 'ready', 'hold': 'hold', 'fail': 'fail', 'failtmp': 'fail'}[mode]
 err = {'fail': "LayerError: 레이어 없음 '/원본/비밀폴더/a.ai'", 'failtmp': 'TimeoutExpired: gs 300초'}.get(mode)
+err = os.environ.get('STUB_ERR') or err         # 오류 문장만 바꿔 retryable 판정이 문장에 기대지 않음을 보일 때
 sha = None
 if status in ('ready', 'hold'):
     data = b'%PDF-1.4\n' + json.dumps(job, ensure_ascii=False).encode('utf8') + os.urandom(64)
@@ -61,7 +63,8 @@ json.dump(meta, open(os.path.join(folder, 'meta.json'), 'w', encoding='utf8'), e
 if RES:
     json.dump({'job_id': jid, 'status': status, 'folder': folder, 'pdf': os.path.join(folder, 'print.pdf') if sha else None,
                'meta': os.path.join(folder, 'meta.json'), 'error': err,
-               'retryable': mode == 'failtmp'}, open(a.result_json, 'w', encoding='utf8'))
+               'retryable': mode == 'failtmp' if not os.environ.get('STUB_RETRY') else os.environ['STUB_RETRY'] == '1'},
+              open(a.result_json, 'w', encoding='utf8'))
 print('%s %s: %s (0.0초) -> %s' % (os.environ.get('STUB_LINE', '작업'), jid, status, folder))
 sys.exit(0 if status == 'ready' else 2)
 '''

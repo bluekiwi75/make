@@ -25,7 +25,8 @@ def job(jid=JID, pid='P1', **kw):
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     for k in list(os.environ):
-        if k.startswith(('DS_', 'STUB_')):
+        # 렌더 필수 설정(DS_ICC, conftest가 정함)은 남긴다: 작업기가 시작할 때 점검한다
+        if k.startswith(('DS_', 'STUB_')) and k not in ('DS_ICC', 'DS_ALLOW_NO_ICC'):
             monkeypatch.delenv(k)
     src = tmp_path / 'src'
     src.mkdir()
