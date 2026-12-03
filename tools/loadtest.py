@@ -27,15 +27,16 @@ TEXTS = ['텍스트 1', '텍스트 2']
 GS_ICC = '/usr/share/color/icc/ghostscript/default_cmyk.icc'
 
 # 시험용 넉넉한 한도(--limits relaxed): 속도 제한·발급 한도를 풀어 서버·작업기 처리 자체를 잰다
-RELAXED = {'DS_RATE_IP_PER_MIN': 0, 'DS_RATE_MEMBER_PER_MIN': 0, 'DS_RATE_ISSUE_PER_MIN': 0, 'DS_DEDUP_SEC': 0,
+RELAXED = {'DS_RATE_IP_PER_MIN': 0, 'DS_RATE_IP_MEMBER_PER_MIN': 0, 'DS_RATE_MEMBER_PER_MIN': 0, 'DS_RATE_ISSUE_PER_MIN': 0, 'DS_DEDUP_SEC': 0,
            'DS_LIMIT_PREMIUM_MONTH': 100000, 'DS_LIMIT_PREMIUM_DAY': 100000, 'DS_RATE_STATUS_PER_MIN': 0, 'DS_RATE_STATUS_IP_PER_MIN': 0,
            'DS_RATE_JOBS_LIST_PER_MIN': 0, 'DS_RATE_PREVIEW_PER_MIN': 0, 'DS_RATE_PREVIEW_IP_PER_MIN': 0, 'DS_PREVIEW_DAY_MAX': 0,
            'DS_MAX_ACTIVE': 1000, 'DS_PREVIEW_MAX_ACTIVE': 1000, 'DS_RATE_DOWNLOAD_PER_MIN': 0, 'DS_RATE_DOWNLOAD_IP_PER_MIN': 0}
 # 보고에 함께 적는 서버 한도 설정 이름(ds_queue.py 설정표의 기본값)
-LIMIT_KEYS = ('DS_RATE_IP_PER_MIN', 'DS_RATE_MEMBER_PER_MIN', 'DS_RATE_ISSUE_PER_MIN', 'DS_RATE_STATUS_PER_MIN', 'DS_RATE_STATUS_IP_PER_MIN',
+LIMIT_KEYS = ('DS_RATE_IP_PER_MIN', 'DS_RATE_IP_MEMBER_PER_MIN', 'DS_RATE_MEMBER_PER_MIN', 'DS_RATE_ISSUE_PER_MIN', 'DS_RATE_STATUS_PER_MIN', 'DS_RATE_STATUS_IP_PER_MIN',
               'DS_RATE_PREVIEW_PER_MIN', 'DS_RATE_PREVIEW_IP_PER_MIN', 'DS_MAX_ACTIVE', 'DS_PREVIEW_MAX_ACTIVE', 'DS_PREVIEW_DAY_MAX',
               'DS_LIMIT_PREMIUM_DAY', 'DS_LIMIT_PREMIUM_MONTH', 'DS_DEDUP_SEC', 'DS_MAX_CONN', 'DS_RATE_JOBS_LIST_PER_MIN',
-              'DS_RATE_DOWNLOAD_PER_MIN', 'DS_RATE_DOWNLOAD_IP_PER_MIN', 'DS_RATE_DOWNLOAD_FAIL_PER_MIN', 'DS_RATE_DOWNLOAD_FAIL_IP_PER_MIN', 'DS_TRUST_PROXY')
+              'DS_RATE_DOWNLOAD_PER_MIN', 'DS_RATE_DOWNLOAD_IP_PER_MIN', 'DS_RATE_DOWNLOAD_FAIL_PER_MIN', 'DS_RATE_DOWNLOAD_FAIL_IP_PER_MIN', 'DS_TRUST_PROXY',
+              'DS_PREVIEW_DAY_MAX_FREE')
 
 # 가짜 렌더: render_job.py와 같은 인자. STUB_DELAY초 쉬고 작은 PDF(또는 미리보기 PNG). 호출마다 STUB_LOG에 "번호 종류" 한 줄
 STUB = r'''
@@ -356,6 +357,7 @@ def run(opt):
                     if m: calls[(m.group(1), 'render')] = calls.get((m.group(1), 'render'), 0) + 1
         out.update(summarize(rec, calls, wall, mem, opt))
         out['alive'] = {'server': sp.poll() is None, 'workers': sum(1 for p in procs[1:] if p.poll() is None)}
+        out['server_429_by_limit'] = server_429_by_limit(os.path.join(tmp, 'server.log'))
         out['server_log_errors'] = [l for l in open(os.path.join(tmp, 'server.log'), encoding='utf8', errors='replace').read().splitlines()
                                     if re.search(r'Traceback|Error|오류', l)][:10]
     finally:
@@ -385,6 +387,21 @@ def server_limits(sp, env):
     for k in LIMIT_KEYS:
         if k in env: vals[k] = str(env[k])
     return vals
+
+
+def server_429_by_limit(path):
+    """서버 요청 기록의 429 줄 끝 "limit=통"(D43)을 통 종류·주소별로 센다. 예 {"pvip": {"POST /api/previews": 6}}"""
+    out = {}
+    try:
+        for line in open(path, encoding='utf8', errors='replace'):
+            m = re.search(r'"(\S+) (\S+)" 429 limit=(\w+)', line)
+            if m:
+                where = '%s %s' % (m.group(1), re.sub(r'/(?:DS|PV)-[0-9A-F-]+|/J\d{8}-[0-9A-F]+', '/<id>', m.group(2)))
+                d = out.setdefault(m.group(3), {})
+                d[where] = d.get(where, 0) + 1
+    except OSError:
+        pass
+    return out
 
 
 def summarize(rec, calls, wall, mem, opt):

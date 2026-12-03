@@ -90,10 +90,23 @@ DEFAULTS = {
                                  '중 작은 쪽을 지킨다'),
     # ---- 글꼴 대응표 (A23, D13-1)
     'fonts_json': (None, '글꼴 대응표(편집기와 같은 파일, version 2) 경로. 없으면 저장소 안 ds-editor/fonts.json. 없거나 형식이 틀리면 렌더 실패'),
+    'font_license_strict': ('auto', 'D39: 1이면 바꾼 칸을 라이선스 미확인(license_checked=false) 글꼴로 그릴 때 보류(hold), ds_editable check도 '
+                                    '미확인 글꼴 칸을 오류로. 0이면 기록·경고만(개발). auto(기본)는 DS_ICC_DEV=1이면 0, 아니면 1(운영 1, 개발 0)'),
+    # ---- 그림 비교(A46 preview --original·snapshot, A51 compare_pdfx). 숫자는 추측(D38 단계 1의 "다른 화소 1% 미만")
+    'compare_tol': (24, '두 그림을 비교할 때 화소가 "다르다"고 보는 채널 차이(0~255)'),
+    'compare_max_pct': (1.0, '다른 화소가 이 %를 넘으면 "달라짐"(preview --original은 칸 상자 기준, snapshot·compare_pdfx는 페이지 기준)'),
     # ---- 회원 그림(D20). 로컬에서 한 번 더 거는 한도
     'image_max_bytes': (20_000_000, '회원 그림 파일 최대 바이트'),
     'image_max_pixels': (50_000_000, '회원 그림 최대 화소 수'),
     'image_max_side': (10000, '회원 그림 긴 변 최대 화소(웹서버·작업기의 DS_IMAGE_MAX_SIDE와 같은 이름·값)'),
+    # ---- 대기열(웹서버) 속도 제한·약관 (ds_queue.py가 같은 이름의 환경변수를 직접 읽음. 여기는 기본값·설명을 한곳에 모은 것, 값은 같아야 함)
+    'rate_ip_member_per_min': (600, 'D43: IP별 분당 로그인 회원 일반 요청 수(한 사무실 상한, 0=끔). 비로그인은 DS_RATE_IP_PER_MIN(60)'),
+    'rate_download_per_min': (30, 'wave7: 로그인 회원별 분당 /d/ 요청 수(확인 화면·다운로드·재발급 단추, 0=끔)'),
+    'rate_download_ip_per_min': (600, 'wave7: IP별 분당 /d/ 요청 수(로그인 회원, 한 사무실 상한, 0=끔)'),
+    'rate_download_fail_per_min': (5, 'wave7: 회원별 분당 틀린 /d/ 링크 수(넘으면 그 회원의 /d/를 잠시 429, 0=끔)'),
+    'rate_download_fail_ip_per_min': (10, 'wave7: IP별 분당 틀린 /d/ 링크 수(넘으면 그 IP의 /d/를 잠시 429, 0=끔)'),
+    'terms_version': (None, 'D40: 대기열이 받아들이는 약관 판. 운영 모드(DS_TERMS_REQUIRED=1)에서 비어 있거나 draft로 시작하면 대기열이 시작하지 않음'),
+    'preview_day_max_free': (10, 'D32: 발급 등급이 아닌 회원의 하루 미리보기 수(DS_PREVIEW_TIERS를 넓혔을 때만, 0=DS_PREVIEW_DAY_MAX와 같음)'),
 }
 
 ENV_PREFIX = 'DS_'
@@ -137,7 +150,8 @@ def load(env=None):
     choices = {'pdfx': ('x1a', 'x4', 'auto', 'none'), 'icc_intent': ('perceptual', 'relative', 'saturation', 'absolute'),
                'chromium_sandbox': ('auto', 'on', 'off'), 'pdf_compat': ('1.3', '1.4', '1.5', '1.6', '1.7'),
                'overlap_action': ('hold', 'warn', 'off'), 'unaligned_text': ('keep', 'exclude'),
-               'ai_rgb_text': ('exclude', 'convert'), 'ai_rotated_text': ('exclude', 'allow')}
+               'ai_rgb_text': ('exclude', 'convert'), 'ai_rotated_text': ('exclude', 'allow'),
+               'font_license_strict': ('auto', '1', '0')}
     for k, ok in choices.items():
         if cfg[k] not in ok:
             raise ConfigError('설정 %s%s 값은 %s 중 하나여야 합니다' % (ENV_PREFIX, k.upper(), '/'.join(ok)))
@@ -154,7 +168,9 @@ def load(env=None):
               'image_max_side'):
         if cfg[k] <= 0:
             raise ConfigError('%s는 0보다 커야 합니다' % k)
-    for k in ('flatten_small_mm', 'black_4c_warn_pct', 'marks_slug_mm', 'marks_gap_mm', 'render_max_mem_mb', 'work_stale_hours', 'gs_image_bypass_px'):
+    for k in ('flatten_small_mm', 'black_4c_warn_pct', 'marks_slug_mm', 'marks_gap_mm', 'render_max_mem_mb', 'work_stale_hours', 'gs_image_bypass_px',
+              'rate_ip_member_per_min', 'rate_download_per_min', 'rate_download_ip_per_min', 'rate_download_fail_per_min',
+              'rate_download_fail_ip_per_min', 'preview_day_max_free'):
         if cfg[k] < 0:
             raise ConfigError('%s는 0 이상이어야 합니다' % k)
     if not (-1 <= cfg['black_rgb_max'] <= 255) or not (10 <= cfg['text_min_scale_pct'] <= 100):
@@ -166,7 +182,17 @@ def load(env=None):
         raise ConfigError('marks_gap_mm은 marks_slug_mm보다 작아야 합니다')
     if cfg['size_max_long_mm'] <= 0:
         raise ConfigError('size_max_long_mm는 0보다 커야 합니다')
+    if not (0 <= cfg['compare_tol'] <= 255) or not (0 <= cfg['compare_max_pct'] <= 100):
+        raise ConfigError('compare_tol은 0~255, compare_max_pct는 0~100이어야 합니다')
     return cfg
+
+
+def font_license_strict(cfg):
+    """D39 DS_FONT_LICENSE_STRICT: 1/0, auto면 운영(DS_ICC_DEV 꺼짐)은 참, 개발·시험(DS_ICC_DEV=1)은 거짓"""
+    v = (cfg or {}).get('font_license_strict') or 'auto'
+    if v == 'auto':
+        return not (cfg or {}).get('icc_dev')
+    return v == '1'
 
 
 def size_long_limit_mm(cfg, extra_mm=0.0):

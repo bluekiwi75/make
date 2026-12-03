@@ -5,6 +5,7 @@
 
   1) 점검     python3 -I tools/ds_batch.py scan   원본폴더 --db ds.sqlite
   2) 시험     python3 -I tools/ds_batch.py run    원본폴더 결과폴더 --db ds.sqlite --pilot 200
+     목록만    python3 -I tools/ds_batch.py run    원본폴더 결과폴더 --db ds.sqlite --list 상위300.txt   (상품 번호 또는 경로, D41 3단계)
   3) 전체     python3 -I tools/ds_batch.py run    원본폴더 결과폴더 --db ds.sqlite --workers 4
   4) 보고서   python3 -I tools/ds_batch.py report 결과폴더 --db ds.sqlite   (결과폴더/report.html, survey.json, failures.csv)
      report.html의 "결정 점검 요약"과 "실태 조사 표"가 DECISIONS의 가정(D02·D03·D05·D11·D12·D13-1·D15)을 숫자로 보여 줍니다.
@@ -426,6 +427,60 @@ def convert_one(job):
 
 
 # ---------------------------------------------------------------- 실행
+def read_list(path):
+    """--list 파일: 한 줄에 상품 번호 또는 원본 경로 하나. 빈 줄·#으로 시작하는 줄은 무시, CSV면 첫 칸만(머리줄 '상품번호'·'path' 등 무시).
+    -> 고유 항목 목록(순서 유지)"""
+    out, seen = [], set()
+    with open(path, encoding='utf-8-sig') as f:
+        for i, line in enumerate(f):
+            v = line.strip()
+            if not v or v.startswith('#'): continue
+            if ',' in v and not os.path.exists(v): v = next(csv.reader([v]))[0].strip()
+            if i == 0 and v.lower() in ('상품번호', '상품 번호', 'product_id', 'path', '경로'): continue
+            v = unicodedata.normalize('NFC', v)
+            if v and v not in seen:
+                seen.add(v); out.append(v)
+    return out
+
+
+def filter_by_list(con, rows, list_path, src):
+    """변환 대상(rows)을 목록에 있는 것만으로 줄인다. 경로(/ 또는 확장자 .ai/.psd가 있음)는 그 파일, 그 밖은 상품 번호(파일 이름 줄기)로
+    찾는다. 목록에 있으나 DB(scan)에 없는 항목, 이미 변환된 항목을 보고한다. 목록 파일을 못 읽으면 None"""
+    try:
+        items = read_list(list_path)
+    except (OSError, UnicodeDecodeError) as e:
+        print('목록 파일을 읽지 못했습니다: %s (%s)' % (list_path, type(e).__name__)); return None
+    allp = {}
+    for p, ext, st, stem in con.execute('SELECT path,ext,status,stem FROM files'):
+        allp[p] = (ext, st, stem if stem is not None else stem_of(p))
+    by_stem = {}
+    for p, (ext, st, stem) in allp.items():
+        by_stem.setdefault(stem, []).append(p)
+    want, missing, done_already = set(), [], []
+    for v in items:
+        is_path = '/' in v or os.sep in v or v.lower().endswith(('.ai', '.psd'))
+        if is_path:
+            cands = [v, os.path.normpath(os.path.join(src, v)), os.path.abspath(v)]
+            hit = next((c for c in cands if c in allp), None)
+            hits = [hit] if hit else []
+        else:
+            hits = by_stem.get(v, [])
+        if not hits:
+            missing.append(v); continue
+        want.update(hits)
+        for h in hits:
+            if allp[h][1] not in ('pending',): done_already.append('%s(%s)' % (h, allp[h][1]))
+    kept = [r for r in rows if r[0] in want]
+    print('목록 %s: 항목 %d개 → 파일 %d개 일치, 이번 변환 대상 %d개' % (list_path, len(items), len(want), len(kept)))
+    if missing:
+        print('  목록에 있으나 scan 결과에 없는 항목 %d개(오타·다른 폴더·scan 전): %s%s' % (
+            len(missing), ', '.join(missing[:20]), ' …' if len(missing) > 20 else ''))
+    if done_already:
+        print('  이미 처리된 파일 %d개는 다시 변환하지 않음(실패 건은 --retry-failed): %s%s' % (
+            len(done_already), ', '.join(os.path.basename(x) for x in done_already[:10]), ' …' if len(done_already) > 10 else ''))
+    return kept
+
+
 def cmd_run(a):
     con = db_open(a.db)
     if con.execute('SELECT COUNT(*) FROM files').fetchone()[0] == 0:
@@ -438,6 +493,10 @@ def cmd_run(a):
     if getattr(a, 'resurvey', False):   # 옛 판으로 변환해 실태 정보(meta)가 없는 성공 건도 다시 변환
         rows += con.execute("SELECT path,ext,kind FROM files WHERE status IN ('ok','partial') AND meta IS NULL AND ext IN (%s)"
                             % ','.join('?' * len(exts)), exts).fetchall()
+    if getattr(a, 'list', None):        # D41(A50): 목록 파일(상품 번호 또는 경로)에 있는 것만. 목록 밖은 건드리지 않는다
+        rows = filter_by_list(con, rows, a.list, a.src)
+        if rows is None:
+            return 1
     if a.pilot:
         random.seed(7); by = {}
         for r in rows: by.setdefault(r[1], []).append(r)
@@ -716,10 +775,11 @@ def main():
     p.add_argument('--pilot', type=int, help='확장자 비율대로 N개만 시험 변환'); p.add_argument('--ext', help='예: ai 또는 psd')
     p.add_argument('--scale', type=float, default=4.0); p.add_argument('--timeout', type=int, default=120)
     p.add_argument('--retry-failed', action='store_true')
+    p.add_argument('--list', help='대상 목록 파일(한 줄에 상품 번호 또는 원본 경로). 목록에 없는 파일은 건드리지 않음(D41)')
     p.add_argument('--resurvey', action='store_true', help='이전 판으로 변환해 실태 정보가 없는 성공 건도 다시 변환'); p.set_defaults(f=cmd_run)
     p = sp.add_parser('report'); p.add_argument('out'); p.add_argument('--db', default='ds.sqlite')
     p.add_argument('--ratio-tol', type=float, default=RATIO_TOL, help='AI·PSD 짝 비율 일치 허용 차이(기본 0.02 = 2%%)'); p.set_defaults(f=cmd_report)
-    a = ap.parse_args(); a.f(a)
+    a = ap.parse_args(); sys.exit(a.f(a) or 0)
 
 
 if __name__ == '__main__':

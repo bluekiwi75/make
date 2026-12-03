@@ -3,7 +3,8 @@
 작성 2026-12-03. 진행자가 `docs/TODO.md`, `tools/README.md`에 합칠 내용입니다.
 
 바꾼 파일: `ds-editor/app.js`, `ds-editor/config.js`, `ds-editor/fonts.json`, 시험 `tools/tests/test_editor_stub.py`(LIMITS),
-새 `tools/tests/test_editor_wave7.py`(6개). `tools/*.py`, `samples.js`, 다른 시험 파일은 고치지 않았습니다.
+`test_editor_wave5.py`·`test_editor_real.py`(샘플 PSD 칸 'dream'에 넣는 글자를 칸에 드는 5자 이하로: LEGACY→OLDER, TEXT ONLY→TEXT, DREAMY→DRAMA —
+새 규칙에서는 렌더처럼 칸 폭과 비교하므로 대체 글꼴(나눔고딕) 6자 이상은 넘침이 되어 미리보기가 막혔음), 새 `tools/tests/test_editor_wave7.py`(6개). `tools/*.py`, `samples.js`, 다른 시험 파일은 고치지 않았습니다.
 
 ## 1. PSD 글자 크기 (A31 xfail 원인) — 완료
 - 전: `buildLayer`가 PSD 글자를 처음 열 때 원본 글자 칸 폭에 맞춰 `Math.min(1.25, …)`로 **키움** → 화면 글자 24~28% 큼.
@@ -45,7 +46,12 @@
 
 ## 시험
 - `test_editor_wave7.py` 6개: PSD 키우지 않음·줄임·넘침, width_adjust·노토 AI/PSD 규칙·안내, 범위 밖 width_adjust 무시, 늦은 FontFace, 늦은 CSS, 한도 기본값.
-- 실행 결과는 아래 "실행 기록".
+- 늦은 글꼴 시험 2개는 캐시 비우기 줄을 빼면 실패함을 확인(폭 13.9px 차이).
+
+## 실행 기록
+- `DS_CHROMIUM=/opt/pw-browsers/chromium python3 -m pytest tools/tests/test_editor_*.py tools/tests/test_consistency_screen_print.py -rfxX`
+  → **72 통과, 2 XPASS(PSD), 실패 0**(5분 56초). 편집기 시험 65개(기존 59 + 새 6), 일치 시험 7 통과 + PSD 2 XPASS.
+- `test_render_fonts.py`, `test_config_profile.py`, `test_render_wave6.py`: 70 통과 1 건너뜀. `ds_config.py --check-fonts`: 문제 0개.
 
 ## 다른 파일에 필요한 변경 (제가 고치지 않음)
 1. `tools/tests/test_consistency_screen_print.py`: `PSD_KNOWN` 표시 제거(지금 XPASS). `WIDTH_KNOWN`의 나눔바른고딕도 이제 0.64%로 통과하므로 지워도 됨

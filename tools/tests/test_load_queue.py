@@ -28,7 +28,8 @@ def run(name, *args):
              r['http_5xx_or_conn_error'], j['lost'], j['duplicate_renders'], j['submit_to_ready_sec']['p50'], j['submit_to_ready_sec']['p95'],
              j['throughput_per_min'], res['server_rss_mb']['max']))
     if res['limits_hit']:
-        print('  한도: %s, 첫 429 전 요청 %s건' % (json.dumps(res['limits_hit'], ensure_ascii=False), res['requests_before_first_429']))
+        print('  한도: %s, 첫 429 전 요청 %s건, 서버 기록의 통: %s' % (json.dumps(res['limits_hit'], ensure_ascii=False), res['requests_before_first_429'],
+                                                         json.dumps(res.get('server_429_by_limit'), ensure_ascii=False)))
     return res
 
 
@@ -75,14 +76,17 @@ def test_load_default_limits_same_ip():
 
 
 def test_load_default_limits_same_ip_editor_calls():
-    """같은 조건 + 미리보기 + 편집기처럼 /api/me·내 작업 목록도 부름. 조회(작업·미리보기 상태, PNG, 작업 목록, 확인 화면, 다운로드)는
-    429가 없어야 함. 남는 429는 일반 IP 한도(로그인·/api/me·미리보기 요청·발급 접수)뿐이며 숫자로 남김(한도 값은 결정 사항)."""
+    """같은 조건 + 미리보기 + 편집기처럼 /api/me·내 작업 목록도 부름. D43(wave8): 로그인 회원의 일반 요청은 회원용 IP 상한(600)을 쓰므로
+    접수 성공 100%, 남는 429는 미리보기 요청의 IP 한도(DS_RATE_PREVIEW_IP_PER_MIN 30)뿐, 5xx·손실 0."""
     res = run('default-limits-20x2-editor', '--members', '20', '--jobs', '2', '--workers', '3', '--delay', '0.3', '--limits', 'default',
               '--preview', '--editor-calls', '--timeout', '200')
     assert_no_loss(res)
+    assert res['submit']['success_rate'] == 1.0 and res['submit']['accepted_201'] == 40, res['limits_hit']
     assert not lookup_429(res), res['limits_hit']
-    assert all(k.split(':')[0] in ('me', 'preview_submit', 'submit', 'login') for k in res['limits_hit']), res['limits_hit']
+    assert all(k.split(':')[0] == 'preview_submit' for k in res['limits_hit']), res['limits_hit']
+    assert set(res['server_429_by_limit']) <= {'pvip'}, res['server_429_by_limit']        # 서버 기록의 통 종류도 미리보기 IP 한도뿐
     assert res['submit']['accepted_201'] == res['jobs']['done'] == res['jobs']['downloaded']
+    assert res['server_limits'].get('DS_RATE_IP_PER_MIN') == '60' and res['server_limits'].get('DS_RATE_IP_MEMBER_PER_MIN') == '600'
 
 
 @needs_render

@@ -100,6 +100,27 @@ class LeaseLost(Exception):
 
 
 RENDER_GRACE_SEC = 120.0     # 작업기의 강제 종료 시간 = 렌더 자체 상한 + 이 값
+POLICY_TRIES = 3             # D34 짝 규칙: 시작 때 GET /api/config를 묻는 횟수(서버에 닿지 못할 때)
+POLICY_RECHECK_SEC = 3600    # D34 짝 규칙: 쉬는 동안 다시 확인하는 간격(초)
+
+
+def font_license_line(cfg=None):
+    """D39 6번 ③(A48): 작업기 시작 때 남기는 한 줄. 대응표의 라이선스 미확인 글꼴 수와 DS_FONT_LICENSE_STRICT.
+    대응표를 읽지 못하면 그 사실(렌더가 모두 실패하므로 경고)"""
+    cfg = cfg if cfg is not None else ds_config.load()
+    strict = ds_config.font_license_strict(cfg)
+    try:
+        t = ds_config.load_font_table(cfg)
+    except ds_config.ConfigError as e:
+        return '경고: 글꼴 대응표를 읽지 못했습니다(글자를 바꾸는 렌더가 실패함): %s' % e
+    fonts = t['fonts']
+    srv = [f for f in fonts if f['server']]
+    bad_srv = [f['id'] for f in srv if not f['license_checked']]
+    n_bad = sum(1 for f in fonts if not f['license_checked'])
+    return ('%s: 글꼴 라이선스 미확인 %d개/전체 %d개(인쇄 경로 서버 글꼴 %d개 중 %d개 미확인%s), DS_FONT_LICENSE_STRICT=%s(%s)' % (
+        '경고' if strict and bad_srv else '알림', n_bad, len(fonts), len(srv), len(bad_srv),
+        (': ' + ', '.join(bad_srv[:6])) if bad_srv else '', '1' if strict else '0',
+        '바꾼 칸에 미확인 글꼴이 쓰이면 보류' if strict else '기록만, 개발용'))
 
 
 def check_render_env(env=None):
@@ -319,11 +340,15 @@ class Worker:
             rcfg, warns = check_render_env()
             for m in warns:
                 self.log(m)
+            self.log(font_license_line(rcfg))          # D39 6번 ③(A48): 미확인 글꼴 수를 한 줄로
         else:
             try:
                 rcfg = ds_config.load()
             except ds_config.ConfigError:
                 rcfg = {}
+        # D34(A43): 겹침을 경고만(warn) 하거나 끈(off) 작업기는 서버가 미리보기를 필수로 요구할 때만 일한다(run 시작 때 확인)
+        self.overlap_action = rcfg.get('overlap_action') or 'hold'
+        self._last_policy = 0.0
         self.render_limit = float(rcfg.get('render_timeout') or 1800)      # render_job 자체 시간 상한
         self.work_stale_hours = float(rcfg.get('work_stale_hours') or 24)
         self.lease = _env_num('DS_LEASE_SEC', 600.0, float, 1)
@@ -1122,6 +1147,7 @@ class Worker:
     # ---- 반복
     def run(self, once=False, max_loops=None):
         """대기열을 계속 확인한다. once: 대기 작업이 없으면 0, 서버에 닿지 못하면 1을 돌려주고 끝"""
+        self.check_overlap_pairing()
         self.log('작업기 시작: %s (점유 제한 %ds, 렌더 제한 %ds, 재시도 %s, 작업 폴더 %s)' % (
             self.server, self.lease, self.render_timeout, ','.join('%g' % d for d in self.delays), self.tmp_dir))
         loops = 0
@@ -1178,6 +1204,58 @@ class Worker:
             self.heartbeat([])
         if now - self._last_stale >= 3600:
             self.clean_stale_work()
+        if self.overlap_action != 'hold' and now - self._last_policy >= POLICY_RECHECK_SEC:
+            self.check_overlap_pairing(start=False)     # 서버 설정이 도중에 바뀌어도(미리보기 필수를 끔) 짝 규칙을 지킨다
+
+    # ---- D34(A43) 짝 규칙: 겹침 warn/off 작업기 ↔ 미리보기 필수 서버
+    def server_preview_required(self):
+        """GET /api/config의 preview.required. -> True/False, 또는 None(옛 서버·형식이 다름: 값을 알려 주지 않음).
+        서버에 닿지 못하면 NET_ERRORS를 그대로 올린다."""
+        st, body = call(self.server + '/api/config', 'GET', None, {'Accept': 'application/json'}, 30)
+        if st != 200:
+            if st in (404, 405):
+                return None
+            raise OSError('GET /api/config 응답 %s' % st)
+        try:
+            d = json.loads(body)
+        except ValueError:
+            return None
+        pv = d.get('preview') if isinstance(d, dict) else None
+        req = pv.get('required') if isinstance(pv, dict) else None
+        return req if isinstance(req, bool) else None
+
+    def check_overlap_pairing(self, start=True):
+        """작업기 DS_OVERLAP_ACTION이 warn/off이면 서버가 미리보기를 필수로 요구하는지 확인한다(D34 4번).
+        필수가 아니거나 값을 알려 주지 않는 옛 서버면 작업을 하나도 가져오지 않고 끝낸다(SystemExit, 안전한 쪽).
+        시작 때 서버에 닿지 못하면 몇 번 다시 묻고, 그래도 안 되면 끝낸다(서비스 관리자가 다시 띄움). 도중 재확인의 연결 오류는 넘긴다."""
+        if self.overlap_action == 'hold':
+            return True
+        self._last_policy = time.monotonic()
+        tries = POLICY_TRIES if start else 1
+        last = None
+        for i in range(tries):
+            try:
+                req = self.server_preview_required()
+                break
+            except NET_ERRORS as e:
+                last = e
+                if i + 1 < tries:
+                    self.sleep(min(self.max_backoff, 2.0 * (i + 1)))
+        else:
+            if not start:
+                self.log('알림: 미리보기 필수 여부를 다시 확인하지 못했습니다(%s) — 다음에 다시 확인' % type(last).__name__)
+                return True
+            raise SystemExit('DS_OVERLAP_ACTION=%s 작업기는 서버가 미리보기를 필수로 요구해야 합니다(D34). 서버 설정(GET /api/config)을 '
+                             '확인하지 못해 시작하지 않습니다: %s' % (self.overlap_action, public_error(last, 120)))
+        if req is True:
+            if start:
+                self.log('알림: DS_OVERLAP_ACTION=%s — 서버가 미리보기를 필수로 요구함(preview.required=true)을 확인했습니다' % self.overlap_action)
+            return True
+        why = ('서버가 미리보기 필수 여부를 알려 주지 않습니다(옛 서버: /api/config에 preview.required 없음)' if req is None
+               else '서버의 DS_PREVIEW_REQUIRED가 꺼져 있습니다(preview.required=false)')
+        raise SystemExit('DS_OVERLAP_ACTION=%s 작업기는 미리보기 필수(DS_PREVIEW_REQUIRED=1) 서버에만 붙습니다(D34): %s — '
+                         '작업기를 DS_OVERLAP_ACTION=hold로 바꾸거나 서버에서 미리보기를 필수로 켜세요. 작업을 가져오지 않고 끝냅니다'
+                         % (self.overlap_action, why))
 
 
 def preview_meta(res, sha, spec_sha):

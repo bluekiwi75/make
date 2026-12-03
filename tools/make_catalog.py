@@ -11,6 +11,7 @@
 출력 (출력폴더, 기본은 결과폴더)
   - catalog.json         로컬 작업기 전용. 원본 경로(sources)를 담는다. 웹서버에 올리지 말 것.
   - catalog_public.json  웹 공개용 축약본. trim_mm, category, bleed_default_mm, sizes_mm, editable, layers_id만.
+  - catalog_approved.txt (--editable일 때만) 승인된 상품 번호 한 줄에 하나(D35 1번: 위즈홈 단추용, 공개해도 되는 값)
   - catalog_issues.csv   상품 번호 겹침, AI·PSD 비율 차이, 같은 레이어 이름 중복, 쓸 수 있는 원본 없음 등
 
 규칙 (DECISIONS D03, D11, D12)
@@ -253,6 +254,14 @@ def build(con, out, mapping=None, ratio_tol=RATIO_TOL, unaligned=None, cfg=None,
     return cat_out, pub, issues, st
 
 
+APPROVED_LIST = 'catalog_approved.txt'
+
+
+def approved_ids(public):
+    """공개본에서 승인된(template=approved) 상품 번호 목록(정렬). ds_editable.py approved-list와 같은 결과"""
+    return sorted(pid for pid, e in public.items() if isinstance(e, dict) and e.get('template') == 'approved')
+
+
 def editable_imgs(entry):
     return list((entry.get('editable') or {}).get('images') or [])
 
@@ -329,6 +338,12 @@ def main():
         tmp = os.path.join(dest, name + '.tmp')
         with open(tmp, 'w', encoding='utf8') as f: json.dump(obj, f, ensure_ascii=False, indent=1)
         os.replace(tmp, os.path.join(dest, name))
+    if ed is not None:
+        # D35 1번(A44): 승인된 상품 번호 목록(한 줄에 하나). 위즈홈 "디스로 편집" 단추를 달 상품. 승인제가 아니면 만들지 않는다
+        tmp = os.path.join(dest, APPROVED_LIST + '.tmp')
+        with open(tmp, 'w', encoding='utf8', newline='') as f:
+            f.writelines(pid + '\n' for pid in approved_ids(pub))
+        os.replace(tmp, os.path.join(dest, APPROVED_LIST))
     with open(os.path.join(dest, 'catalog_issues.csv'), 'w', encoding='utf-8-sig', newline='') as f:
         w = csv.writer(f); w.writerow(['종류', '상품번호', '경로', '내용']); w.writerows(issues)
     kinds = {}
@@ -336,7 +351,7 @@ def main():
     print('상품 %d개 중 카탈로그 %d개 (미변환 %d, 쓸 원본 없음 %d, 자동 렌더 불가 %d), 이름 중복으로 뺀 레이어 %d' %
           (st['products'], st['catalog'], st['not_converted'], st['no_source'], st['disabled'], st['dup_names']))
     if ed is not None:
-        print('승인제: 편집 칸 공개 %d개, 준비 중 %d개' % (st['approved'], st['pending']))
+        print('승인제: 편집 칸 공개 %d개, 준비 중 %d개 — 승인 상품 번호 목록: %s' % (st['approved'], st['pending'], os.path.join(dest, APPROVED_LIST)))
     print('문제 목록: %s' % (', '.join('%s %d' % kv for kv in sorted(kinds.items())) or '없음'))
     print('출력:', os.path.join(dest, 'catalog.json'), '(로컬 전용) /', os.path.join(dest, 'catalog_public.json'), '(웹 공개용) /',
           os.path.join(dest, 'catalog_issues.csv'))

@@ -324,7 +324,7 @@ def test_real_preview_overlaps_ack(browser, tmp_path):
         if not isinstance(cfg, dict) or not cfg.get('enabled'):
             pytest.skip('실서버 미리보기가 꺼져 있음(렌더 설정 없음): %r' % (cfg,))
         pg = c.page('?product=' + PID)
-        fill_field(pg, 'dream', 'DREAMY')
+        fill_field(pg, 'dream', 'DRAMA')
         open_issue(pg)
         pg.check('#iss-agree')
         assert pg.is_disabled('#iss-submit')
@@ -334,7 +334,7 @@ def test_real_preview_overlaps_ack(browser, tmp_path):
         pg.wait_for_function("document.getElementById('iss-pv').dataset.state === 'waiting'", timeout=8000)
         job = fulfill_preview(q, overlaps=ovs, blocking=['글자 겹침: dream'])
         pg.wait_for_function("document.getElementById('iss-pv').dataset.state === 'ready'", timeout=10000)
-        assert job['edits']['texts'] == [{'name': 'dream', 'text': 'DREAMY'}] and job['size'] == {'w_mm': 254}
+        assert job['edits']['texts'] == [{'name': 'dream', 'text': 'DRAMA'}] and job['size'] == {'w_mm': 254}
         assert pg.evaluate("document.getElementById('pv-img').naturalWidth") == 600          # 실제 서버의 PNG
         assert pg.locator('#pv-boxes .pvbox.r-overlap').count() == 1 and '"dream": 다른 글자와 겹칠 수 있음' in pg.inner_text('#pv-overlaps')
         assert '보류' in pg.inner_text('#pv-overlaps') and pg.is_visible('#pv-ack-overlap-row')

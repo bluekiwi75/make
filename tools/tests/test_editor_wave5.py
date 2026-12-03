@@ -202,7 +202,7 @@ def test_job_list_fallback_when_api_missing(member, stub):
     stub.job_list = lambda h: h.send(404, {'error': '없는 주소'})
     try:
         pg = member.page('?product=' + PID)
-        fill_field(pg, 'dream', 'LEGACY')
+        fill_field(pg, 'dream', 'OLDER')   # wave7: PSD 칸은 렌더처럼 칸 폭과 비교(6자 이상은 넘침)
         pg.click('#issue'); pg.wait_for_function("document.getElementById('iss-form').dataset.ready === '1'", timeout=8000)
         pg.check('#iss-agree'); preview_ready(pg); pg.click('#iss-submit')
         pg.wait_for_function("document.getElementById('job-state').textContent === '완료'", timeout=8000)
@@ -252,7 +252,7 @@ def test_image_slot_locked_when_closed(browser, stub):
         shot(pg, 'w5-slot-locked')
         btn.click(force=True); pg.wait_for_timeout(300)
         assert not pg.evaluate("document.getElementById('dlg-rights').open") and asset_posts(stub) == []
-        fill_field(pg, 'dream', 'TEXT ONLY')
+        fill_field(pg, 'dream', 'TEXT')   # wave7: 칸 폭 안에 드는 글자
         pg.click('#issue'); pg.wait_for_function("document.getElementById('iss-form').dataset.ready === '1'", timeout=8000)
         assert pg.inner_text('#iss-terms-ver') == '(정해지지 않음)'
         pg.check('#iss-agree'); preview_ready(pg); pg.click('#iss-submit')

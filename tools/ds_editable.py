@@ -10,6 +10,10 @@
   python3 -I tools/ds_editable.py import-csv editable.json 칸.csv                                # 고친 표 들여오기
   python3 -I tools/ds_editable.py check editable.json [--catalog catalog.json --layers 결과폴더]  # 오류 보고(있으면 종료 코드 1)
   python3 -I tools/ds_editable.py preview editable.json 상품번호 --catalog catalog.json --out 폴더  # 긴 예시 글자로 시험 미리보기(PNG)
+  python3 -I tools/ds_editable.py preview editable.json 상품번호 --catalog catalog.json --out 폴더 --original  # 원래 글자 재입력 = 원본인가(D36 ④)
+  python3 -I tools/ds_editable.py snapshot editable.json --catalog catalog.json --out 새폴더 [--compare 이전폴더]  # 승인 템플릿 시험 그림 일괄
+  python3 -I tools/ds_editable.py approved-list catalog_public.json [--out 목록.txt --format txt|csv|json]       # 승인 상품 번호(D35)
+  python3 -I tools/ds_editable.py deploy-assets catalog_public.json --src 결과폴더 --dest 배포폴더 [--apply [--prune]]  # 승인 자산만 복사
   python3 -I tools/ds_editable.py approve editable.json 상품번호… --by 이름                         # 오류가 없을 때만 승인
   python3 -I tools/ds_editable.py unapprove editable.json 상품번호…
 
@@ -29,7 +33,7 @@ editable.json 형식
 
 원본 파일은 읽기만 한다(add, preview는 원본을 열고, init은 결과폴더의 layers JSON만 읽는다).
 """
-import argparse, csv, datetime, hashlib, json, os, subprocess, sys, tempfile
+import argparse, csv, datetime, hashlib, json, os, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -40,7 +44,7 @@ import ds_spec    # noqa: E402
 FORMAT, VERSION = 'ds-editable', 1
 ALIGNS = ('left', 'center', 'right')
 OPERATOR_KEYS = ('editable', 'align', 'max_chars', 'note')
-FIELD_KEYS = {'name', 'text', 'excluded', 'detected_align', 'needs_align'} | set(OPERATOR_KEYS)
+FIELD_KEYS = {'name', 'text', 'font', 'excluded', 'detected_align', 'needs_align'} | set(OPERATOR_KEYS)
 PRODUCT_KEYS = {'type', 'layers_id', 'fingerprint', 'approved', 'approved_by', 'approved_at', 'approved_fp', 'fields', 'render'}
 CSV_HEAD = ['상품번호', '칸 이름', '원래 글자', '자동 제외 사유', '읽은 정렬', '정렬 지정 필요', '편집(Y/N)', '정렬(left/center/right)',
             '글자 수 한도', '메모']
@@ -73,6 +77,8 @@ def fields_from_layers(layers, typ, render=None, cfg=None):
         det = l.get('align') if l.get('align') in ALIGNS else None           # 양쪽 정렬(justify)·못 읽음 -> 운영자가 정함
         needs = det is None and (typ == 'ai' or l.get('align') == 'justify')
         f = {'name': name, 'text': str(l.get('text') or '')[:200], 'excluded': ex, 'detected_align': det, 'needs_align': bool(needs)}
+        if l.get('font'):
+            f['font'] = str(l['font'])[:100]                 # 원본 글꼴 이름(D39 check: 대응표·라이선스·대체 여부)
         if any(o['name'] == name for o in out):
             continue                                       # 같은 이름은 한 줄로(사유에 개수가 남음)
         out.append(f)
@@ -81,7 +87,8 @@ def fields_from_layers(layers, typ, render=None, cfg=None):
 
 def fingerprint(typ, fields):
     """변환기가 준 사실(이름·원래 글자·자동 제외·읽은 정렬)의 해시. 원본이 바뀌어 목록이 달라지면 승인을 무효로 한다."""
-    d = [typ] + [[f['name'], f['text'], sorted(f['excluded']), f['detected_align'], f['needs_align']] for f in fields]
+    d = [typ] + [[f['name'], f['text'], sorted(f['excluded']), f['detected_align'], f['needs_align']] + ([f['font']] if f.get('font') else [])
+                 for f in fields]
     return hashlib.sha256(json.dumps(d, ensure_ascii=False, sort_keys=True).encode('utf8')).hexdigest()
 
 
@@ -184,9 +191,57 @@ def layers_of_source(path):
                     al = {0: 'left', 1: 'right', 2: 'center'}.get(j)
                 except Exception:
                     pass
-                lays.append({'kind': 'text', 'name': l.name, 'text': (l.text or '').replace('\r', '\n'), 'align': al})
+                try:
+                    import ds_batch
+                    fnt = ds_batch._psd_text_extra(l).get('font')
+                except Exception:
+                    fnt = None
+                lays.append({'kind': 'text', 'name': l.name, 'text': (l.text or '').replace('\r', '\n'), 'align': al, 'font': fnt})
         return 'psd', lays
     raise EditableError('AI(.ai/.pdf) 또는 PSD만 넣을 수 있습니다: %s' % path)
+
+
+# ------------------------------------------------------------ 글꼴(D39, A48)
+def font_status(font, typ, table):
+    """칸의 원본 글꼴이 인쇄 경로에서 어떻게 그려지는가(render_job과 같은 판정).
+    -> {'font_id', 'substituted', 'why'(not_in_table/no_ttf/not_installed/None), 'license_checked', 'checked_at', 'source'}
+    AI(reportlab)는 대응표 서버 TTF 파일이 있어야, PSD(Chromium)는 fc-list에 그 글꼴 이름이 있어야 대체 없이 그린다.
+    확인 날짜·출처는 대응표 항목의 선택 키 license_checked_at, license_source(없어도 됨, 노트 wave8-R)"""
+    m = ds_config.map_font(table, font or '', True)
+    why = 'not_in_table' if m['substituted'] else None
+    if not why:
+        s = m['server']
+        if typ == 'ai':
+            fn = s['bold' if m['bold'] else 'regular']
+            why = 'no_ttf' if not fn else (None if ds_config.find_ttf(fn) else 'not_installed')
+        elif not ds_config.fc_has_family(s['family']):
+            why = 'not_installed'
+    fid = table['fallback']['id'] if why else m['id']
+    ent = next((f for f in table['fonts'] if f['id'] == fid), table['fallback'])
+    return {'font_id': fid, 'substituted': bool(why), 'why': why, 'license_checked': bool(ent.get('license_checked')),
+            'checked_at': ent.get('license_checked_at'), 'source': ent.get('license_source')}
+
+
+FONT_WHY = {'not_in_table': '대응표에 없는 글꼴', 'no_ttf': '서버 TTF가 없는 글꼴', 'not_installed': '서버에 설치되지 않은 글꼴'}
+
+
+def font_problems(at, f, typ, table, lic_strict):
+    """편집으로 연 칸 하나의 글꼴 문제 -> (오류 목록, 경고 목록). D39 5번: 대체 글꼴 칸은 열지 않음(언제나 오류),
+    6번 ①: 라이선스 미확인 글꼴 칸은 오류(DS_FONT_LICENSE_STRICT=0인 개발 환경에서는 경고)"""
+    errs, warns = [], []
+    lic_out = errs if lic_strict else warns
+    tail = '' if lic_strict else ' (DS_FONT_LICENSE_STRICT=0이라 경고)'
+    if not f.get('font'):
+        lic_out.append('%s: 원본 글꼴 정보가 없습니다 — init(또는 add)으로 갱신해야 글꼴을 확인할 수 있습니다%s' % (at, tail))
+        return errs, warns
+    st = font_status(f['font'], typ, table)
+    if st['substituted']:
+        errs.append('%s: 대체 글꼴로 그려집니다(%s %s → %s) — 대체가 필요한 칸은 열지 않습니다(D39)' % (at, FONT_WHY[st['why']], f['font'], st['font_id']))
+    if not st['license_checked']:
+        lic_out.append('%s: 라이선스 미확인 글꼴(%s, 대응표 license_checked=false)%s' % (at, st['font_id'], tail))
+    elif not st['checked_at'] or not st['source']:
+        warns.append('%s: 글꼴 %s의 확인 날짜·출처(license_checked_at, license_source)가 대응표에 없습니다' % (at, st['font_id']))
+    return errs, warns
 
 
 # ------------------------------------------------------------ 검사
@@ -196,6 +251,12 @@ def check(d, cfg=None, current=None, strict=False):
     cfg = cfg or ds_config.load()
     errs, warns = [], []
     lim = int(cfg['spec_max_text_len'])
+    lic_strict = ds_config.font_license_strict(cfg)
+    try:
+        table = ds_config.load_font_table(cfg)
+    except ds_config.ConfigError as e:
+        table = None
+        errs.append('글꼴 대응표를 읽지 못해 칸의 글꼴을 확인할 수 없습니다: %s' % e)
     for pid, p in sorted(d.get('products', {}).items()):
         if not isinstance(p, dict):
             errs.append('%s: 항목 형식 오류' % pid); continue
@@ -234,6 +295,9 @@ def check(d, cfg=None, current=None, strict=False):
                 errs.append('%s: 원본 정렬을 읽지 못했습니다 — align(left/center/right)을 정해야 편집으로 열 수 있습니다' % at)
             if mc is None:
                 warns.append('%s: 글자 수 한도(max_chars)가 없습니다(전체 한도 %d자만 적용)' % (at, lim))
+            if table is not None:
+                e_, w_ = font_problems(at, f, p.get('type'), table, lic_strict)
+                errs += e_; warns += w_
         if current is not None:
             cur = current.get(pid)
             if cur is None:
@@ -319,33 +383,251 @@ def long_sample(f, cfg):
     return s[:-1] + base[0] if s.endswith(' ') else s
 
 
-def preview_job(pid, prod, catalog, cfg=None):
+MODE_TAG = {'sample': 'E', 'original': 'O', 'blank': 'B'}
+
+
+def preview_job(pid, prod, catalog, cfg=None, mode='sample'):
+    """시험 미리보기 렌더 명세. mode: sample(칸마다 한도만큼 긴 예시 글자) / original(원래 글자를 그대로 다시 입력, A46) /
+    blank(편집 없음 = 원본 그대로)"""
     cfg = cfg or ds_config.load()
     e = catalog.get(pid)
     if not isinstance(e, dict): raise EditableError('카탈로그에 없는 상품: %s' % pid)
     src = ds_spec.entry_source(e)
-    texts = [{'name': f['name'], 'text': long_sample(f, cfg)} for f in prod.get('fields') or [] if f.get('editable')]
-    al = {f['name']: f.get('align') or f.get('detected_align') for f in prod.get('fields') or []
-          if f.get('editable') and (f.get('align') or f.get('detected_align')) in ALIGNS}
-    if al: src['text_align'] = al
+    opened = [f for f in prod.get('fields') or [] if f.get('editable')]
+    if mode == 'sample':
+        texts = [{'name': f['name'], 'text': long_sample(f, cfg)} for f in opened]
+    elif mode == 'original':
+        texts = [{'name': f['name'], 'text': f.get('text') or ''} for f in opened]
+    else:
+        texts = []
+    al = {f['name']: f.get('align') or f.get('detected_align') for f in opened if (f.get('align') or f.get('detected_align')) in ALIGNS}
+    if al and texts: src['text_align'] = al
     if src['type'] == 'psd' and e.get('render'): src['render'] = e['render']
-    return {'job_id': 'DS-%s-%s' % (datetime.date.today().strftime('%Y%m%d'), 'E' + hashlib.sha256(pid.encode()).hexdigest()[:11].upper()),
+    tag = MODE_TAG[mode] + hashlib.sha256(pid.encode()).hexdigest()[:11].upper()
+    return {'job_id': 'DS-%s-%s' % (datetime.date.today().strftime('%Y%m%d'), tag),
             'source': src, 'edits': {'texts': texts, 'images': []}, 'print': {'bleed_mm': 0}}
 
 
-def run_preview(pid, prod, catalog, out):
-    job = preview_job(pid, prod, catalog)
+def run_job_preview(job, out, env=None):
     os.makedirs(out, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='dse_') as td:
         jp, rp = os.path.join(td, 'job.json'), os.path.join(td, 'r.json')
         with open(jp, 'w', encoding='utf8') as f: json.dump(job, f, ensure_ascii=False)
-        r = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'render_job.py'), jp, '--preview', '--out', out, '--result-json', rp],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800)
+        r = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'render_job.py'), jp, '--preview', '--out', out, '--work', td,
+                            '--result-json', rp], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800,
+                           env=dict(os.environ, **(env or {})))
         try:
             with open(rp, encoding='utf8') as f: res = json.load(f)
         except (OSError, ValueError):
             raise EditableError('미리보기 렌더가 결과 없이 끝났습니다: %s' % r.stdout.decode('utf8', 'replace')[-300:])
-    return job, res
+    return res
+
+
+def run_preview(pid, prod, catalog, out, mode='sample', env=None):
+    job = preview_job(pid, prod, catalog, mode=mode)
+    return job, run_job_preview(job, out, env)
+
+
+# 시험 그림 비교용 렌더: 워터마크 설정이 바뀌어도 그림이 같도록 워터마크를 끈다
+TEST_ENV = {'DS_PREVIEW_WATERMARK': ''}
+
+
+# ------------------------------------------------------------ A46: 원래 글자 재입력 비교(preview --original)
+def original_check(pid, prod, catalog, out, cfg=None):
+    """원래 글자를 그대로 다시 넣은 렌더와 편집 없는 렌더(원본 그대로)를 같은 해상도 PNG로 만들어 비교한다(D36 기준 ④).
+    -> dict(ok, page_pct, fields{칸: %}, blocking, warnings, png_original, png_blank, diff_png, notes)
+    판정: 칸마다(칸 상자 + 2px) 다른 화소가 DS_COMPARE_MAX_PCT 이하이고 페이지 전체도 그 이하, 원래 글자 렌더에 보류 사유 없음."""
+    import compare_pdfx
+    cfg = cfg or ds_config.load()
+    opened = [f for f in prod.get('fields') or [] if f.get('editable')]
+    if not opened: raise EditableError('%s: 편집으로 연 칸이 없습니다' % pid)
+    notes = ['%s: 원래 글자가 200자에서 잘려 있어 정확히 다시 넣지 못했습니다' % f['name'] for f in opened if len(f.get('text') or '') >= 200]
+    _, ro = run_preview(pid, prod, catalog, os.path.join(out, 'original'), 'original', TEST_ENV)
+    _, rb = run_preview(pid, prod, catalog, os.path.join(out, 'blank'), 'blank', TEST_ENV)
+    for r_, what in ((ro, '원래 글자'), (rb, '원본 그대로')):
+        if r_.get('status') != 'preview':
+            raise EditableError('%s 렌더 실패: %s' % (what, r_.get('error')))
+    po, pb = ro['preview_png'], rb['preview_png']
+    boxes = {n: v['box_px'] for n, v in (ro.get('fields') or {}).items() if v.get('box_px')}
+    diff = os.path.join(out, '%s.original-diff.png' % pid)
+    c = compare_pdfx.compare_png(pb, po, cfg, boxes=boxes, diff_png=diff)
+    ok = c['same'] and not ro.get('blocking')
+    return {'ok': ok, 'page_pct': c['page_pct'], 'fields': c['boxes'], 'size': [c['size_a'], c['size_b']],
+            'blocking': ro.get('blocking') or [], 'warnings': ro.get('warnings') or [], 'png_original': po, 'png_blank': pb,
+            'diff_png': diff, 'notes': notes, 'limit_pct': cfg['compare_max_pct'], 'tol': cfg['compare_tol']}
+
+
+# ------------------------------------------------------------ A46: 승인 템플릿 시험 그림 일괄 재생성·비교(snapshot)
+SNAP_FILE = 'snapshot.json'
+SNAP_KINDS = ('sample', 'original')
+
+
+def _sha(path):
+    with open(path, 'rb') as f: return hashlib.sha256(f.read()).hexdigest()
+
+
+def snapshot(d, catalog, out, cfg=None, only=None, include_all=False, log=print):
+    """승인이 유효한 상품(include_all이면 편집 칸이 있는 모든 상품)의 시험 그림(긴 예시·원래 글자)을 out/<상품>/에 만들고
+    out/snapshot.json에 해시·렌더 판을 남긴다. -> 기록 dict"""
+    cfg = cfg or ds_config.load()
+    os.makedirs(out, exist_ok=True)
+    rec = {'format': 'ds-snapshot', 'version': 1, 'render_version': ds_config.RENDER_VERSION,
+           'created': datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
+           'compare_tol': cfg['compare_tol'], 'products': {}}
+    for pid, p in sorted(d['products'].items()):
+        if only and pid not in only: continue
+        if not include_all and published(p, cfg=cfg) is None: continue
+        if not any(f.get('editable') for f in p.get('fields') or []): continue
+        pd = os.path.join(out, pid)
+        ent = {'approved_fp': p.get('approved_fp'), 'approved': bool(p.get('approved'))}
+        for kind in SNAP_KINDS:
+            try:
+                job, res = run_preview(pid, p, catalog, os.path.join(pd, 'r'), kind, TEST_ENV)
+            except (EditableError, ds_spec.SpecError) as e:
+                ent[kind] = {'error': str(e)[:300]}; continue
+            if res.get('status') != 'preview':
+                ent[kind] = {'error': str(res.get('error'))[:300]}; continue
+            dst = os.path.join(pd, kind + '.png')
+            os.replace(res['preview_png'], dst)
+            ent[kind] = {'png': os.path.relpath(dst, out), 'sha256': _sha(dst), 'blocking': res.get('blocking') or [],
+                         'overlaps': len(res.get('overlaps') or []), 'render_version': res.get('render_version')}
+        shutil.rmtree(os.path.join(pd, 'r'), ignore_errors=True)
+        rec['products'][pid] = ent
+        log('  %s: %s' % (pid, ', '.join('%s %s' % (k, 'ok' if 'sha256' in ent.get(k, {}) else '실패') for k in SNAP_KINDS)))
+    with open(os.path.join(out, SNAP_FILE), 'w', encoding='utf8') as f:
+        json.dump(rec, f, ensure_ascii=False, indent=1)
+    return rec
+
+
+def load_snapshot(folder):
+    p = os.path.join(folder, SNAP_FILE)
+    try:
+        with open(p, encoding='utf8') as f: r = json.load(f)
+    except (OSError, ValueError) as e:
+        raise EditableError('이전 시험 그림 기록을 읽지 못했습니다(%s): %s' % (p, type(e).__name__))
+    if not isinstance(r, dict) or r.get('format') != 'ds-snapshot' or not isinstance(r.get('products'), dict):
+        raise EditableError('시험 그림 기록 형식이 아닙니다: %s' % p)
+    return r
+
+
+def compare_snapshots(old_dir, new_dir, cfg=None):
+    """이전·새 시험 그림 비교 -> {'changed':[(상품, 종류, %, 이유)], 'same': n, 'added':[], 'removed':[], 'old_rv', 'new_rv'}
+    해시가 같으면 같음, 다르면 화소 비교(다른 화소가 DS_COMPARE_MAX_PCT 넘으면 달라짐)"""
+    import compare_pdfx
+    cfg = cfg or ds_config.load()
+    o, n = load_snapshot(old_dir), load_snapshot(new_dir)
+    r = {'changed': [], 'same': 0, 'added': sorted(set(n['products']) - set(o['products'])),
+         'removed': sorted(set(o['products']) - set(n['products'])), 'old_rv': o.get('render_version'), 'new_rv': n.get('render_version')}
+    for pid in sorted(set(o['products']) & set(n['products'])):
+        for kind in SNAP_KINDS:
+            a, b = o['products'][pid].get(kind) or {}, n['products'][pid].get(kind) or {}
+            if 'sha256' not in a or 'sha256' not in b:
+                if a.get('error') != b.get('error') or 'sha256' in a or 'sha256' in b:
+                    r['changed'].append((pid, kind, None, '렌더 실패: %s' % (b.get('error') or a.get('error'))))
+                continue
+            if a['sha256'] == b['sha256']:
+                if sorted(a.get('blocking') or []) != sorted(b.get('blocking') or []):
+                    r['changed'].append((pid, kind, 0.0, '그림은 같고 보류 사유 바뀜'))
+                else:
+                    r['same'] += 1
+                continue
+            pa, pb = os.path.join(old_dir, a['png']), os.path.join(new_dir, b['png'])
+            os.makedirs(os.path.join(new_dir, pid), exist_ok=True)
+            c = compare_pdfx.compare_png(pa, pb, cfg, diff_png=os.path.join(new_dir, pid, kind + '.diff.png'))
+            why = []
+            if c['size_a'] != c['size_b']: why.append('그림 크기 %s -> %s' % (c['size_a'], c['size_b']))
+            if sorted(a.get('blocking') or []) != sorted(b.get('blocking') or []): why.append('보류 사유 바뀜')
+            if not c['same'] or why:
+                r['changed'].append((pid, kind, c['page_pct'], '; '.join(why) or '다른 화소 %s%%' % c['page_pct']))
+            else:
+                r['same'] += 1
+    return r
+
+
+# ------------------------------------------------------------ A44(D35): 승인 상품 목록 내보내기, 승인 상품 자산만 복사(배포 보조)
+def approved_ids(public):
+    """공개 카탈로그(catalog_public.json) -> 승인된 상품 번호 목록(정렬). 승인제가 아닌 공개본(template 없음)이면 EditableError"""
+    if not isinstance(public, dict): raise EditableError('공개 카탈로그 형식 오류')
+    if public and not any(isinstance(e, dict) and 'template' in e for e in public.values()):
+        raise EditableError('승인제(make_catalog --editable)로 만든 공개 카탈로그가 아닙니다: template 항목이 없습니다')
+    return sorted(pid for pid, e in public.items() if isinstance(e, dict) and e.get('template') == 'approved')
+
+
+LAYERS_ID_RE = __import__('re').compile(r'[A-Za-z0-9_-]{1,64}')       # ds_queue.LAYERS_ID_RE와 같은 규칙
+ASSET_PARTS = ('layers', 'assets', 'preview')
+
+
+def _remote_like(p):
+    return ('://' in p) or p.startswith('//') or (':' in p.split('/')[0] and not (len(p) > 1 and p[1] == ':' and p[0].isalpha()))
+
+
+def deploy_plan(public, src, dest):
+    """승인된 상품의 템플릿 자산(layers/<id>.json, assets/<id>/…, preview/<id>.png)만 dest로 복사하는 계획과,
+    dest에 있으나 승인되지 않은 자산(지울 후보) -> {'copy': [(원본, 대상)], 'skip': [이유], 'stale': [경로], 'approved': [...], 'lids': set}"""
+    for p, what in ((src, '--src'), (dest, '--dest')):
+        if _remote_like(p): raise EditableError('%s는 로컬 폴더만 됩니다(원격 전송은 하지 않음): %s' % (what, p))
+    rs, rd = os.path.realpath(src), os.path.realpath(dest)
+    if not os.path.isdir(rs): raise EditableError('--src 폴더가 없습니다: %s' % src)
+    if os.path.islink(dest.rstrip('/')): raise EditableError('--dest가 심볼릭 링크입니다: %s' % dest)
+    if rd == rs or rd.startswith(rs + os.sep) or rs.startswith(rd + os.sep):
+        raise EditableError('--dest와 --src는 서로 겹치지 않는 폴더여야 합니다')
+    ids = approved_ids(public)
+    plan = {'copy': [], 'skip': [], 'stale': [], 'approved': ids, 'lids': set()}
+    for pid in ids:
+        lid = public[pid].get('layers_id')
+        if not isinstance(lid, str) or not LAYERS_ID_RE.fullmatch(lid):
+            plan['skip'].append('%s: layers_id 형식 오류' % pid); continue
+        plan['lids'].add(lid)
+        lj = os.path.join(rs, 'layers', lid + '.json')
+        if not os.path.isfile(lj) or os.path.islink(lj):
+            plan['skip'].append('%s: 레이어 JSON이 없습니다(layers/%s.json)' % (pid, lid)); continue
+        plan['copy'].append((lj, os.path.join(rd, 'layers', lid + '.json')))
+        pv = os.path.join(rs, 'preview', lid + '.png')
+        if os.path.isfile(pv) and not os.path.islink(pv):
+            plan['copy'].append((pv, os.path.join(rd, 'preview', lid + '.png')))
+        ad = os.path.join(rs, 'assets', lid)
+        if os.path.isdir(ad) and not os.path.islink(ad):
+            for root, dirs, files in os.walk(ad):
+                dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(root, x))]
+                for fn in files:
+                    fp = os.path.join(root, fn)
+                    if os.path.islink(fp) or not os.path.isfile(fp): continue
+                    plan['copy'].append((fp, os.path.join(rd, 'assets', lid, os.path.relpath(fp, ad))))
+    # dest에 남은, 승인되지 않은 상품의 자산(승인 취소·승인 전) — 이름 규칙에 맞는 것만 후보로
+    for part in ASSET_PARTS:
+        base = os.path.join(rd, part)
+        if not os.path.isdir(base): continue
+        for nm in sorted(os.listdir(base)):
+            fp = os.path.join(base, nm)
+            if part == 'layers' and nm.endswith('.json') and os.path.isfile(fp): lid = nm[:-5]
+            elif part == 'preview' and nm.endswith('.png') and os.path.isfile(fp): lid = nm[:-4]
+            elif part == 'assets' and os.path.isdir(fp) and not os.path.islink(fp): lid = nm
+            else: continue                          # 규칙 밖의 파일은 건드리지 않는다
+            if LAYERS_ID_RE.fullmatch(lid) and lid not in plan['lids']:
+                plan['stale'].append(os.path.join(base, nm))
+    return plan
+
+
+def deploy_apply(plan, prune=False):
+    """계획대로 복사(바뀐 파일만, 임시 이름에 쓴 뒤 바꿔치기). prune이면 stale을 지운다. -> (복사 수, 같아서 건너뜀 수, 지운 수)"""
+    n_cp = n_same = n_rm = 0
+    for s_, d_ in plan['copy']:
+        if os.path.isfile(d_) and os.path.getsize(d_) == os.path.getsize(s_) and _sha(d_) == _sha(s_):
+            n_same += 1; continue
+        os.makedirs(os.path.dirname(d_), exist_ok=True)
+        tmp = d_ + '.tmp_ds'
+        shutil.copyfile(s_, tmp)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, d_)
+        n_cp += 1
+    if prune:
+        for p in plan['stale']:
+            if os.path.islink(p) or os.path.isfile(p):
+                os.unlink(p)
+            else:
+                shutil.rmtree(p)
+            n_rm += 1
+    return n_cp, n_same, n_rm
 
 
 # ------------------------------------------------------------ CLI
@@ -365,6 +647,19 @@ def main(argv=None):
     p = sub.add_parser('check'); p.add_argument('file'); p.add_argument('--catalog'); p.add_argument('--layers')
     p = sub.add_parser('preview', help='긴 예시 글자로 시험 미리보기'); p.add_argument('file'); p.add_argument('product')
     p.add_argument('--catalog', required=True); p.add_argument('--out', required=True)
+    p.add_argument('--original', action='store_true', help='원래 글자를 그대로 다시 넣은 결과와 원본 그대로를 비교(D36 ④, A46)')
+    p = sub.add_parser('snapshot', help='승인된 템플릿의 시험 그림 일괄 생성(--compare 이전 폴더와 비교, A46)')
+    p.add_argument('file'); p.add_argument('--catalog', required=True); p.add_argument('--out', required=True)
+    p.add_argument('--compare', help='이전 snapshot 폴더. 주면 그림이 달라진 상품만 보고(있으면 종료 코드 1)')
+    p.add_argument('--only', nargs='*'); p.add_argument('--all', action='store_true', help='승인 전 상품도(편집 칸이 있는 것 전부)')
+    p = sub.add_parser('approved-list', help='승인된 상품 번호 목록 내보내기(D35 1번: 위즈홈 단추용)')
+    p.add_argument('public', help='make_catalog --editable로 만든 catalog_public.json'); p.add_argument('--out', help='쓸 파일(없으면 화면)')
+    p.add_argument('--format', choices=('txt', 'csv', 'json'), default='txt')
+    p = sub.add_parser('deploy-assets', help='승인된 상품의 템플릿 자산만 로컬 폴더로 복사(D35 3번, 기본 dry-run)')
+    p.add_argument('public', help='catalog_public.json(승인제)'); p.add_argument('--src', required=True, help='ds_batch run 결과 폴더')
+    p.add_argument('--dest', required=True, help='웹서버 DS_TEMPLATE_DIR로 보낼 로컬 폴더(원격 주소는 거부)')
+    p.add_argument('--apply', action='store_true', help='실제로 복사(없으면 계획만 출력)')
+    p.add_argument('--prune', action='store_true', help='dest에 남은 승인되지 않은 상품의 자산을 지움(--apply와 함께)')
     p = sub.add_parser('approve'); p.add_argument('file'); p.add_argument('products', nargs='+'); p.add_argument('--by', required=True)
     p.add_argument('--catalog'); p.add_argument('--layers')
     p = sub.add_parser('unapprove'); p.add_argument('file'); p.add_argument('products', nargs='+')
@@ -435,6 +730,62 @@ def main(argv=None):
                 if pid in d['products']:
                     d['products'][pid].update(approved=False, approved_fp=None)
             save(a.file, d); print('승인 취소: %s' % ', '.join(a.products)); return 0
+        if a.cmd == 'preview' and a.original:
+            d = load(a.file, True)
+            prod = d['products'].get(a.product)
+            if prod is None: raise EditableError('없는 상품: %s' % a.product)
+            r = original_check(a.product, prod, _catalog(a.catalog), a.out, cfg)
+            for n, v in sorted(r['fields'].items()):
+                print('  칸 %s: 다른 화소 %s%%%s' % (n, v, '' if v <= r['limit_pct'] else '  <- 기준 %g%% 넘음' % r['limit_pct']))
+            print('  페이지 전체: 다른 화소 %s%% (채널 차이 > %d)' % (r['page_pct'], r['tol']))
+            for b in r['blocking']: print('  [원래 글자인데 보류 사유] %s' % b)
+            for x in r['notes']: print('  [알림] %s' % x)
+            print('원래 글자 재입력: %s / %s / 비교 %s' % (r['png_original'], r['png_blank'], r['diff_png']))
+            print('결과: %s' % ('원본과 같음(기준 이하) — 눈으로도 확인하세요' if r['ok'] else '원본과 다름 — 승인하지 마세요(D36 ④)'))
+            return 0 if r['ok'] else 1
+        if a.cmd == 'snapshot':
+            d = load(a.file, True)
+            print('시험 그림 만드는 중 -> %s (렌더 판 %s)' % (a.out, ds_config.RENDER_VERSION))
+            rec = snapshot(d, _catalog(a.catalog), a.out, cfg, a.only, a.all)
+            print('상품 %d개의 시험 그림을 만들었습니다: %s' % (len(rec['products']), os.path.join(a.out, SNAP_FILE)))
+            if not a.compare:
+                return 0
+            r = compare_snapshots(a.compare, a.out, cfg)
+            print('비교: 이전 렌더 판 %s -> 지금 %s' % (r['old_rv'], r['new_rv']))
+            for pid, kind, pc, why in r['changed']: print('  [달라짐] %s %s: %s' % (pid, kind, why))
+            for pid in r['added']: print('  [새로 생김] %s' % pid)
+            for pid in r['removed']: print('  [없어짐] %s(승인 취소 또는 --only)' % pid)
+            print('같음 %d, 달라짐 %d — 달라진 상품만 눈으로 보고 다시 승인하세요(D36 재승인 수동 2)' % (r['same'], len(r['changed'])))
+            return 1 if r['changed'] else 0
+        if a.cmd == 'approved-list':
+            ids = approved_ids(_catalog(a.public))
+            if a.format == 'json':
+                txt = json.dumps({'approved': ids, 'count': len(ids)}, ensure_ascii=False, indent=1) + '\n'
+            elif a.format == 'csv':
+                txt = 'product_id\n' + ''.join(x + '\n' for x in ids)
+            else:
+                txt = ''.join(x + '\n' for x in ids)
+            if a.out:
+                with open(a.out, 'w', encoding='utf8', newline='') as f: f.write(txt)
+                print('승인된 상품 %d개 -> %s' % (len(ids), a.out))
+            else:
+                sys.stdout.write(txt)
+            return 0
+        if a.cmd == 'deploy-assets':
+            if a.prune and not a.apply: raise EditableError('--prune은 --apply와 함께만 씁니다')
+            plan = deploy_plan(_catalog(a.public), a.src, a.dest)
+            for x in plan['skip']: print('  [건너뜀] %s' % x)
+            for x in plan['stale']: print('  [승인 안 됨, %s] %s' % ('지움' if a.prune else '지울 후보(--prune)', x))
+            if not a.apply:
+                for s_, d_ in plan['copy'][:20]: print('  [복사 예정] %s' % d_)
+                if len(plan['copy']) > 20: print('  … 그 밖 %d개' % (len(plan['copy']) - 20))
+                print('dry-run: 승인된 상품 %d개, 복사할 파일 %d개, 지울 후보 %d개 — 실제로 하려면 --apply' % (
+                    len(plan['approved']), len(plan['copy']), len(plan['stale'])))
+                return 0
+            n_cp, n_same, n_rm = deploy_apply(plan, a.prune)
+            print('복사 %d개, 같아서 건너뜀 %d개, 지움 %d개 -> %s' % (n_cp, n_same, n_rm, a.dest))
+            print('알림: 이 폴더를 웹서버로 보내는 일(rsync 등)은 운영자가 합니다. 이 도구는 원격 전송을 하지 않습니다')
+            return 1 if plan['skip'] else 0
         if a.cmd == 'preview':
             d = load(a.file, True)
             prod = d['products'].get(a.product)

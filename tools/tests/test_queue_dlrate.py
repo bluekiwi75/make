@@ -13,7 +13,7 @@ L = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(L)
 OFFICE = '203.0.113.7'
 # 일반 IP 한도만 아주 작게(5), 나머지 접수 한도는 풀어 둔다. 준비 요청은 회원마다 다른 IP에서 보내 사무실 IP의 일반 통을 쓰지 않음
 BASE = {'DS_TRUST_PROXY': 1, 'DS_RATE_IP_PER_MIN': 5, 'DS_RATE_MEMBER_PER_MIN': 0, 'DS_RATE_ISSUE_PER_MIN': 0, 'DS_DEDUP_SEC': 0,
-        'DS_MAX_ACTIVE': 1000, 'DS_RATE_JOBS_LIST_PER_MIN': 0, 'DS_RATE_STATUS_PER_MIN': 0}
+        'DS_MAX_ACTIVE': 1000, 'DS_RATE_JOBS_LIST_PER_MIN': 0, 'DS_RATE_STATUS_PER_MIN': 0, 'DS_RATE_IP_MEMBER_PER_MIN': 0}
 
 
 def xff(ip):
@@ -55,11 +55,12 @@ def bad_link(url):
 
 
 def test_office_members_download_while_general_ip_limit_is_used_up(tmp_path):
-    s = L.QServer(tmp_path, relax=False, **BASE)
+    # D43(wave8) 뒤로는 로그인 회원의 일반 요청이 회원용 IP 통(DS_RATE_IP_MEMBER_PER_MIN)을 쓰므로 그 통을 작게(5) 두고 같은 상황을 만든다
+    s = L.QServer(tmp_path, relax=False, **dict(BASE, DS_RATE_IP_MEMBER_PER_MIN=5))
     try:
         ms = [login(s, 'of%d' % i, '198.51.100.%d' % (10 + i)) for i in range(6)]
         jobs = [ready(s, m, '198.51.100.%d' % (10 + i)) for i, m in enumerate(ms)]
-        # 사무실 IP의 일반 통(분당 5)을 다 씀
+        # 사무실 IP의 회원 일반 통(분당 5)을 다 씀
         assert [s.req('GET', '/api/me', headers=ms[0].h(**xff(OFFICE))).status for _ in range(5)] == [200] * 5
         assert s.req('GET', '/api/me', headers=ms[0].h(**xff(OFFICE))).status == 429
         # 그래도 같은 IP의 회원 6명 모두 확인 화면·다운로드·작업 목록·상태 조회가 됨

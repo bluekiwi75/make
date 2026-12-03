@@ -1887,6 +1887,16 @@ def main():
             extra.update({'fonts_used': fu_, 'font_substituted': any(x['substituted'] for x in fu_),
                           # 라이선스 미확인(license_checked=false) 글꼴로 그린 칸이 있으면 표시(D13-1, 회원 안내 문구에는 넣지 않음)
                           'font_license_unchecked': sorted({x['font_id'] for x in fu_ if not x['license_checked']})})
+            # D39 6번 ②(A48): DS_FONT_LICENSE_STRICT(운영 1)이면 바꾼 칸을 미확인 글꼴로 그린 결과는 보류(운영자 확인)
+            strict_ = ds_config.font_license_strict(cfg)
+            extra['font_license_strict'] = strict_
+            if fu_ and strict_:                 # 개발(0)은 meta의 font_license_unchecked 기록만(검사 항목을 늘리지 않음)
+                bad_ = [x for x in fu_ if not x['license_checked']]
+                if bad_:
+                    checks.append(('글꼴 라이선스', 'fail',
+                                   '라이선스 미확인 글꼴로 그린 칸: %s' % ', '.join('%s(%s)' % (x['name'], x['font_id']) for x in bad_[:6])))
+                else:
+                    checks.append(('글꼴 라이선스', 'ok', '바꾼 칸 %d개 모두 확인된 글꼴' % len(fu_)))
             bleed_mm = pr['bleed_mm']
             marks = pr['marks']
             if marks and bleed_mm == 0:

@@ -197,7 +197,8 @@ def test_terms_version_codes(tmp_path):
         assert r.status == 400 and r.json()['code'] == 'spec_invalid'
     finally:
         s.stop()
-    s = L.QServer(tmp_path / 'b', DS_TERMS_REQUIRED=1)
+    # D40(wave8): 약관 필수(운영 모드)는 확정된 약관·권리 확인 판이 있어야 뜬다(draft·빈 값 거부는 test_queue_wave8.py)
+    s = L.QServer(tmp_path / 'b', DS_TERMS_REQUIRED=1, DS_TERMS_VERSION='v1', DS_RIGHTS_TERMS_VERSION='r1')
     try:
         m = s.login('t3')
         base = {'product_id': 'P1', 'edits': {'texts': [{'name': '텍스트 2', 'text': '안녕'}]}}

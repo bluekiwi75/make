@@ -13,12 +13,16 @@
   python3 -I tools/ds_queue.py settings                               (설정 표 출력: 환경변수, 기본값, 설명)
 
 환경변수: 비밀값 4개는 docs/WIZHOME_TOKEN.md, 나머지는 아래 SETTINGS 표(`settings` 부명령으로 출력).
+속도 제한(D43): 비로그인 요청은 IP별 DS_RATE_IP_PER_MIN(60), 로그인 회원의 일반 요청은 IP별 DS_RATE_IP_MEMBER_PER_MIN(600) + 회원별
+  DS_RATE_MEMBER_PER_MIN(60), 관리자 세션의 /admin은 DS_RATE_ADMIN_IP_PER_MIN(120). 429가 나면 요청 기록 줄 끝에 통 종류(limit=ip|ipm|m|…).
+약관(D40): DS_TERMS_REQUIRED=1(운영 모드, DS_DEV_AUTH 아님)이면 DS_TERMS_VERSION·DS_RIGHTS_TERMS_VERSION이 확정판(비어 있지 않고 draft로 시작하지 않음)이어야 시작.
 
 API (회원 쓰기 요청은 쿠키 + X-CSRF-Token 헤더. /d/ 화면의 폼은 csrf 필드)
   GET|POST /auth/handoff          위즈홈 토큰(token, next) -> 세션 쿠키(ds_session, ds_csrf) + 302 이동
   POST /auth/logout               세션 쿠키 삭제
-  GET  /api/me                    회원: 등급, 발급 가능 여부, 이번 달·오늘 남은 건수, csrf, image_edits, limits, poll, rights
-  GET  /api/config                공개: 편집기가 쓰는 서버 한도(크기·도련·글자·그림·디자인), image_edits, 조회 간격, 권리 확인 필요 여부
+  GET  /api/me                    회원: 등급, 발급 가능 여부, 이번 달·오늘 남은 건수, csrf, image_edits, limits, poll, rights, terms, preview
+  GET  /api/config                공개: 편집기가 쓰는 서버 한도(크기·도련·글자·그림·디자인), image_edits, 조회 간격, 권리 확인 필요 여부,
+                                  terms{version, rights_version, required, ready}(ready=false면 편집기가 "약관 준비 중", D40)
   GET|POST /api/rights            회원: 그림 권리 확인 상태 / 확인 기록 {"terms_version"} (회원 번호·판·시각만, D20)
   POST /api/jobs                  회원(프리미엄·골드): 편집 명세 -> 201 {"id","status"} / 같은 명세 10분 안 재요청은 200 {"duplicate":true}
                                   terms_version이 빈 문자열·null이면 없는 것으로 봄(DS_TERMS_REQUIRED=1이면 400 terms_required)
@@ -55,7 +59,7 @@ API (회원 쓰기 요청은 쿠키 + X-CSRF-Token 헤더. /d/ 화면의 폼은 
   GET  /api/worker/assets/<id>    작업기: 처리 중인 작업이 쓰는 회원 그림(인쇄용 사본). X-Content-SHA256 헤더
   GET  /api/templates/<상품>       회원: 편집기 템플릿 JSON (A24, wave2-E 계약). 하루 서로 다른 템플릿 DS_TEMPLATE_DAY_MAX개
   GET  /api/templates/<상품>/assets/<파일>   회원(그 템플릿을 연 회원): 레이어 그림
-  GET  /api/templates/<상품>/preview         공개: 작은 미리보기
+  GET  /api/templates/<상품>/preview         공개: 작은 미리보기 (승인 전 상품은 404, D35). 승인 전 상품의 템플릿 JSON은 "준비 중"이고 조회 수만 셈
   /admin …                        관리자 화면(A30). DS_ADMIN_KEY(32자 이상)가 있을 때만. 관리자가 아니면 404
     GET|POST /admin/login, GET /admin, GET /admin/jobs/<id>, POST /admin/jobs/<id>/reveal|requeue,
     POST /admin/outbox/<n>/retry, GET /admin/audit, POST /admin/logout  (POST는 모두 csrf 필드)
@@ -367,14 +371,33 @@ def public_config():
     """GET /api/config (로그인 없이). 비밀값·회원 정보 없음."""
     return {'image_edits': bool(CFG['image_edits']), 'limits': public_limits(), 'poll': poll_info(),
             'rights': {'required': bool(CFG['require_rights_ack']), 'terms_version': CFG['rights_terms_version'] or None},
-            'terms_required': bool(CFG['terms_required']), 'preview': preview_info()}
+            'terms_required': bool(CFG['terms_required']), 'preview': preview_info(), 'terms': terms_info()}
+
+
+def terms_final(v):
+    """D40: 확정된 약관·권리 확인 판인가(비어 있지 않고 draft로 시작하지 않음)"""
+    return isinstance(v, str) and bool(v.strip()) and not v.strip().lower().startswith('draft')
+
+
+def terms_info():
+    """편집기가 "약관 준비 중"을 보일지 정하는 값(D40). ready가 false면 발급 단추 대신 안내(편집기 몫)"""
+    tv, rv = CFG.get('terms_version') or None, CFG.get('rights_terms_version') or None
+    return {'version': tv, 'rights_version': rv, 'required': bool(CFG.get('terms_required')), 'ready': terms_final(tv) and terms_final(rv)}
 
 
 def preview_info():
     """미리보기(A40) 공개 설정: 쓸 수 있는 등급, 하루 한도, PNG 보관 초, 발급에 미리보기가 꼭 필요한지"""
     return {'enabled': _ds_spec is not None and CFG.get('render_cfg') is not None, 'tiers': list(CFG['preview_tiers']),
-            'day_max': CFG['preview_day_max'], 'ttl_sec': CFG['preview_ttl'], 'max_active': CFG['preview_max_active'],
+            'day_max': CFG['preview_day_max'], 'day_max_free': CFG['preview_day_max_free'] or CFG['preview_day_max'],
+            'ttl_sec': CFG['preview_ttl'], 'max_active': CFG['preview_max_active'],
             'required': bool(CFG['preview_required'])}
+
+
+def preview_day_limit(tier):
+    """D32: 회원의 하루 미리보기 한도(0=없음). 발급 등급이 아니면 DS_PREVIEW_DAY_MAX_FREE(0이면 DS_PREVIEW_DAY_MAX와 같음)"""
+    if tier not in CFG['issue_tiers'] and CFG.get('preview_day_max_free'):
+        return CFG['preview_day_max_free']
+    return CFG['preview_day_max']
 
 
 def preview_day_used(con, sub, now):
@@ -472,7 +495,9 @@ JOB_NEW_COLS = [('spec_hash', 'TEXT'), ('tier', 'TEXT'), ('issued', 'REAL'), ('r
                 # 작업기 쪽 변경(wave2-W): 점유 횟수(상한 넘으면 실패), 재발급 요청 일련번호, 관리자 재처리 횟수, 점유한 작업기 이름
                 ('claims', 'INTEGER DEFAULT 0'), ('reissue_req', 'INTEGER DEFAULT 0'), ('requeues', 'INTEGER DEFAULT 0'), ('worker', 'TEXT'),
                 # A40(D30): ds_spec.spec_hash(결과에 영향을 주는 항목만), 발급 전에 본 미리보기 번호, 회원 체크 두 개(인쇄될 모습·겹침 확인)
-                ('spec_sha256', 'TEXT'), ('preview_id', 'TEXT'), ('ack_preview', 'INTEGER'), ('ack_overlaps', 'INTEGER')]
+                ('spec_sha256', 'TEXT'), ('preview_id', 'TEXT'), ('ack_preview', 'INTEGER'), ('ack_overlaps', 'INTEGER'),
+                # A47(D37 4번): 발급으로 이어진 미리보기의 PNG 해시·경고 요약(종류와 칸 이름)·렌더 판(JSON). 발급 기록과 같이 5년(DS_RECORD_KEEP_DAYS)
+                ('preview_record', 'TEXT')]
 
 
 def init_db():
@@ -510,6 +535,8 @@ def init_db():
     con.execute('CREATE TABLE IF NOT EXISTS workers(name TEXT PRIMARY KEY, first_seen REAL, last_seen REAL, jobs INTEGER DEFAULT 0)')
     con.execute('CREATE TABLE IF NOT EXISTS ops_state(key TEXT PRIMARY KEY, active INTEGER, since REAL)')
     con.execute('CREATE TABLE IF NOT EXISTS template_views(sub TEXT, day REAL, pid TEXT, PRIMARY KEY(sub, day, pid))')
+    # "준비 중" 상품 조회 수(A45, D35 5번): 상품·날짜별 건수와 서로 다른 회원 수(대략)만. 회원 번호 열은 두지 않는다
+    con.execute('CREATE TABLE IF NOT EXISTS pending_views(pid TEXT, day REAL, views INTEGER DEFAULT 0, members INTEGER DEFAULT 0, PRIMARY KEY(pid, day))')
     con.execute('CREATE TABLE IF NOT EXISTS admin_audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, who TEXT, action TEXT, target TEXT, ip TEXT)')
     # 그림 권리 확인(D20): 회원 번호, 확인한 문구 판, 처음 확인한 시각만. 그림 내용·파일 이름은 남기지 않는다
     con.execute('CREATE TABLE IF NOT EXISTS rights_ack(sub TEXT, terms_version TEXT, ts REAL, PRIMARY KEY(sub, terms_version))')
@@ -692,6 +719,7 @@ def expire_sweep(now=None):
         con.execute('DELETE FROM admin_audit WHERE ts<?', (now - CFG['record_keep_days'] * 86400,))
         con.execute('DELETE FROM rights_ack WHERE ts<?', (now - CFG['record_keep_days'] * 86400,))
         con.execute('DELETE FROM template_views WHERE day<?', (now - 3 * 86400,))
+        con.execute('DELETE FROM pending_views WHERE day<?', (now - CFG.get('pending_views_keep_days', 90) * 86400,))
         return files, [p for a in gone for p in (a['print_path'], a['preview_path'])], preview_sweep(con, now)
     files, asset_files, pv_files = q(run)
     for fp in files:   # 파일 삭제는 잠금 밖에서
@@ -721,6 +749,26 @@ def preview_sweep(con, now):
         con.execute('DELETE FROM previews WHERE id=?', (r['id'],))
         files.append(r['file'])
     return [f for f in files if f]
+
+
+# "준비 중" 조회의 서로 다른 회원 수를 세는 데만 쓰는 메모리 표(하루치). 회원 번호 대신 프로세스마다 새로 만든 키의 HMAC 앞부분.
+# DB·로그에는 남지 않고, 서버를 다시 띄우면 그날 수가 조금 늘 수 있다(대략값).
+PENDING_SEEN = {'day': None, 'keys': set(), 'salt': secrets.token_bytes(32)}
+PENDING_SEEN_MAX = 200000
+
+
+def pending_view(pid, sub, now=None):
+    now = time.time() if now is None else now
+    day0 = period_starts(now)[0]
+    tag = hmac.new(PENDING_SEEN['salt'], ('%s\n%s' % (pid, sub)).encode(), hashlib.sha256).digest()[:12]
+    with DBLOCK:      # 메모리 표도 같은 잠금 안에서(짧음)
+        if PENDING_SEEN['day'] != day0:
+            PENDING_SEEN['day'], PENDING_SEEN['keys'] = day0, set()
+        new = tag not in PENDING_SEEN['keys'] and len(PENDING_SEEN['keys']) < PENDING_SEEN_MAX
+        if new:
+            PENDING_SEEN['keys'].add(tag)
+    q(lambda con: con.execute('INSERT INTO pending_views(pid,day,views,members) VALUES(?,?,1,?) ON CONFLICT(pid,day) '
+                              'DO UPDATE SET views=views+1, members=members+?', (pid, day0, int(new), int(new))))
 
 
 PREVIEW_TIMEOUT_MSG = '미리보기를 만드는 데 시간이 너무 걸려 멈췄습니다. 잠시 뒤 다시 요청해 주세요'
@@ -931,6 +979,31 @@ def public_text_fields(item, names):
         mc = mc if isinstance(mc, int) and not isinstance(mc, bool) and 0 < mc <= MAX_TEXT else None
         out[n] = {'align': al, 'max_chars': mc}
     return out
+
+
+def preview_record(meta, png_sha256):
+    """A47(D37 4번): 발급 기록에 옮겨 적는 미리보기 요약. 회원이 넣은 글자·자유 문장(detail, warnings 내용, 보류 사유 뒷부분)은 넣지 않는다.
+    issues = 칸 문제의 종류(reason)와 칸 이름(레이어 이름, 카탈로그 값)뿐, blocking = 검사 항목 이름(알려진 것만, 나머지 'other'),
+    warnings = 안내 개수. retention 'record' = 발급 기록과 같은 보관 기간(DS_RECORD_KEEP_DAYS, 5년), 편집 내용 축약(90일)에서 지우지 않음.
+    PNG 그림 자체는 남기지 않는다."""
+    meta = meta if isinstance(meta, dict) else {}
+    issues = []
+    for o in (meta.get('overlaps') if isinstance(meta.get('overlaps'), list) else [])[:50]:
+        if not isinstance(o, dict):
+            continue
+        x = {'kind': _clean_str(o.get('reason'), 20) or 'other', 'field': _clean_str(o.get('name'), MAX_NAME)}
+        if o.get('other'):
+            x['other'] = _clean_str(o['other'], MAX_NAME)
+        issues.append(x)
+    blocking = []
+    for b in (meta.get('blocking') if isinstance(meta.get('blocking'), list) else [])[:20]:
+        label = b.split(':', 1)[0].strip() if isinstance(b, str) else ''
+        blocking.append(label if label in CHECK_LABELS else 'other')
+    ws = meta.get('warnings')
+    rv = meta.get('render_version')
+    return {'v': 1, 'png_sha256': png_sha256 if isinstance(png_sha256, str) and SHA_RE.match(png_sha256) else None,
+            'render_version': _clean_str(rv, 40) if isinstance(rv, str) else None, 'issues': issues, 'blocking': blocking,
+            'warnings': len(ws) if isinstance(ws, list) else 0, 'retention': 'record'}
 
 
 def needs_overlap_ack(meta):
@@ -1229,7 +1302,8 @@ class H(BaseHTTPRequestHandler):
         path = (self.path or '').split('?', 1)[0]
         if path.startswith('/d/'):
             path = '/d/…'
-        self.log_message('"%s %s" %s', self.command, path[:200], code)
+        lim = getattr(self, '_limit', None)
+        self.log_message('"%s %s" %s%s', self.command, path[:200], code, (' limit=' + lim) if lim and str(code) == '429' else '')
 
     def log_error(self, fmt, *a):
         self.log_message('HTTP 오류 %s', a[0] if a and isinstance(a[0], int) else '')
@@ -1372,6 +1446,7 @@ class H(BaseHTTPRequestHandler):
     def rate(self, key, per_min, what='요청'):
         wait = RATE.hit(key, per_min)
         if wait:
+            self._limit = key.split(':', 1)[0]      # 요청 기록 한 줄에 통 종류만(ip·ipm·m·pvip…). IP·회원 번호는 남기지 않음(D43)
             raise HTTPErr(429, '%s이 너무 잦습니다. %d초 뒤에 다시 시도하세요' % (what, wait), headers=[('Retry-After', str(wait))],
                           code='rate_limited', retry_after=wait)
 
@@ -1425,7 +1500,7 @@ class H(BaseHTTPRequestHandler):
             pass
 
     def route(self):
-        self._sent, self._html, self._member, self._admin, self._consumed = False, False, False, None, 0
+        self._sent, self._html, self._member, self._admin, self._consumed, self._limit = False, False, False, None, 0, None
         try:
             self.dispatch()
             self.drain_unread()
@@ -1481,11 +1556,16 @@ class H(BaseHTTPRequestHandler):
             return self.list_jobs(url)
         if p[:1] == ['d']:
             return self.d_entry(m, p)
-        # 요청 속도 제한 (A15): IP별, 로그인 회원별
-        self.rate('ip:' + self.client_ip(), CFG['rate_ip'])
+        # 요청 속도 제한 (A15, D43): 로그인 회원은 IP별 회원용 상한(ipm:) + 회원별(m:), 비로그인(세션 없음·틀린·만료 쿠키)은 IP별 ip:.
+        # 한 사무실(같은 IP)의 회원 여럿이 비로그인 한도(분당 60)를 나눠 쓰지 않게. 관리자 세션만 있는 /admin은 admip:
         s = self.member()
         if s:
+            self.rate('ipm:' + self.client_ip(), CFG['rate_ip_member'])
             self.rate('m:' + s['sub'], CFG['rate_member'])
+        elif p[:1] == ['admin'] and p != ['admin', 'login'] and self.admin():
+            self.rate('admip:' + self.client_ip(), CFG['rate_admin_ip'], '관리자 화면 요청')
+        else:
+            self.rate('ip:' + self.client_ip(), CFG['rate_ip'])
         if p[:1] == ['auth']:
             return self.auth_routes(m, p, url)
         if p[:1] == ['admin']:
@@ -1573,11 +1653,12 @@ class H(BaseHTTPRequestHandler):
         # 편집기가 서버 값을 그대로 쓰게(config.js 복사본 불필요): 그림 발급 열림, 한도, 조회 간격, 권리 확인 상태
         acked, ver, ts = q(lambda con: rights_state(con, s['sub']))
         cfg = public_config()
-        out.update(image_edits=cfg['image_edits'], limits=cfg['limits'], poll=cfg['poll'], terms_required=cfg['terms_required'],
+        out.update(image_edits=cfg['image_edits'], limits=cfg['limits'], poll=cfg['poll'], terms_required=cfg['terms_required'], terms=cfg['terms'],
                    rights=dict(cfg['rights'], acked=acked, acked_version=ver, acked_at=ts))
         used = q(lambda con: preview_day_used(con, s['sub'], now))
-        out['preview'] = dict(cfg['preview'], allowed=s['tier'] in CFG['preview_tiers'], day_used=used,
-                              day_left=max(0, CFG['preview_day_max'] - used) if CFG['preview_day_max'] else None)
+        dmax = preview_day_limit(s['tier'])
+        out['preview'] = dict(cfg['preview'], allowed=s['tier'] in CFG['preview_tiers'], day_used=used, day_limit=dmax or None,
+                              day_left=max(0, dmax - used) if dmax else None)
         return self.send(200, out)
 
     def rights_routes(self, m):
@@ -1706,9 +1787,13 @@ class H(BaseHTTPRequestHandler):
         if CFG['terms_required'] and (tv is None or (isinstance(tv, str) and not tv.strip())):
             raise HTTPErr(400, '약관 동의(약관 판)가 필요합니다', code='terms_required')
         norm, aids = self.member_spec(s, d)
+        tv = d.get('terms_version')
+        if CFG['terms_version'] and tv is not None and tv != CFG['terms_version']:
+            # D40: 받아들이는 약관 판을 고정. 편집기가 옛 판을 보여 준 채 발급하면 새 판을 다시 보이고 동의받게
+            raise HTTPErr(409, '약관이 바뀌었습니다. 새 약관을 읽고 다시 동의해 주세요', code='terms_changed', terms_version=CFG['terms_version'])
         sha = spec_sha256(norm)
         if pv_id is not None:
-            pv = q(lambda con: con.execute('SELECT status,spec_sha256,meta FROM previews WHERE id=? AND user=?', (pv_id, s['sub'])).fetchone())
+            pv = q(lambda con: con.execute('SELECT status,spec_sha256,meta,png_sha256 FROM previews WHERE id=? AND user=?', (pv_id, s['sub'])).fetchone())
             if not pv:
                 raise HTTPErr(404, '미리보기를 찾을 수 없습니다. 미리보기를 다시 만들어 주세요', code='preview_not_found')
             if pv['status'] not in ('ready', 'expired'):
@@ -1722,6 +1807,9 @@ class H(BaseHTTPRequestHandler):
             if needs_overlap_ack(pmeta) and ack_o is not True:
                 raise HTTPErr(400, '미리보기에 표시된 글자 겹침·넘침을 확인했다는 체크가 필요합니다', code='overlap_unconfirmed',
                               overlaps=len(pmeta.get('overlaps') or []), blocking=len(pmeta.get('blocking') or []))
+            pv_rec = json.dumps(preview_record(pmeta, pv['png_sha256']), ensure_ascii=False, sort_keys=True)
+        else:
+            pv_rec = None
         spec_d = {k: d[k] for k in ('spec_version', 'design_id', 'size', 'edits', 'print', 'terms_version') if k in d}
         spec = json.dumps(spec_d, ensure_ascii=False)
         spec_hash = hashlib.sha256((d['product_id'] + '\n' + json.dumps(spec_d, ensure_ascii=False, sort_keys=True, separators=(',', ':'))).encode()).hexdigest()
@@ -1746,9 +1834,9 @@ class H(BaseHTTPRequestHandler):
                 jid = 'DS-%s-%s' % (time.strftime('%Y%m%d', time.gmtime(now + CFG['tz_hours'] * 3600)), secrets.token_hex(6).upper())
                 try:
                     con.execute('INSERT INTO jobs(id,user,product_id,spec,status,created,max_dl,spec_hash,tier,spec_sha256,preview_id,'
-                                'ack_preview,ack_overlaps) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                                'ack_preview,ack_overlaps,preview_record) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                                 (jid, s['sub'], d['product_id'], spec, 'queued', now, CFG['max_dl'], spec_hash, s['tier'], sha, pv_id,
-                                 None if ack_p is None else int(ack_p), None if ack_o is None else int(ack_o)))
+                                 None if ack_p is None else int(ack_p), None if ack_o is None else int(ack_o), pv_rec))
                     break
                 except sqlite3.IntegrityError:
                     continue
@@ -1791,15 +1879,16 @@ class H(BaseHTTPRequestHandler):
         spec_d = {k: d[k] for k in ('spec_version', 'design_id', 'size', 'edits', 'print') if k in d}
         spec = json.dumps(spec_d, ensure_ascii=False)
         pid, sub = d['product_id'], s['sub']
+        dmax = preview_day_limit(s['tier'])
 
         def ins(con):
             r = con.execute("SELECT id,status FROM previews WHERE user=? AND spec_sha256=? AND (status IN ('queued','rendering') "
                             "OR (status='ready' AND expires>?)) ORDER BY created DESC LIMIT 1", (sub, sha, now)).fetchone()
             if r:
                 return ('reuse', r['id'], r['status'])
-            if CFG['preview_day_max']:
+            if dmax:
                 n = preview_day_used(con, sub, now)
-                if n >= CFG['preview_day_max']:
+                if n >= dmax:
                     return ('day', n)
             # 같은 상품의 대기·처리 중 미리보기는 새 요청으로 바뀌므로 동시 진행 수에서 뺀다(아래에서 버림)
             n = con.execute("SELECT COUNT(*) FROM previews WHERE user=? AND status IN ('queued','rendering') AND product_id<>?",
@@ -1826,14 +1915,14 @@ class H(BaseHTTPRequestHandler):
                                    'poll_after_sec': CFG['preview_poll'] if r[2] != 'ready' else None})
         if r[0] == 'day':
             nday = period_starts(now)[2]
-            raise HTTPErr(429, '오늘 만들 수 있는 미리보기 수(%d건)를 모두 썼습니다' % CFG['preview_day_max'],
-                          headers=[('Retry-After', str(int(nday - now) + 1))], code='preview_day_limit', limit=CFG['preview_day_max'])
+            raise HTTPErr(429, '오늘 만들 수 있는 미리보기 수(%d건)를 모두 썼습니다' % dmax,
+                          headers=[('Retry-After', str(int(nday - now) + 1))], code='preview_day_limit', limit=dmax)
         if r[0] == 'active':
             raise HTTPErr(429, '만들고 있는 미리보기가 너무 많습니다 (%d건). 끝난 뒤 다시 요청해 주세요' % CFG['preview_max_active'],
                           headers=[('Retry-After', str(CFG['preview_poll']))], code='preview_active_limit')
         out = {'id': r[1], 'status': 'queued', 'reused': False, 'spec_sha256': sha, 'poll_after_sec': CFG['preview_poll']}
-        if CFG['preview_day_max']:
-            out['day_left'] = max(0, CFG['preview_day_max'] - r[2])
+        if dmax:
+            out['day_left'] = max(0, dmax - r[2])
         return self.send(202, out, headers=[('Retry-After', str(CFG['preview_poll']))])
 
     def own_preview(self, vid, s):
@@ -1952,7 +2041,9 @@ class H(BaseHTTPRequestHandler):
             raise HTTPErr(404, '없는 주소')
         pid = p[2]
         if len(p) == 4 and p[3] == 'preview':       # 공개: 작은 미리보기 한 장 (비로그인 안내 화면용)
-            _, lid = self.template_entry(pid)
+            item, lid = self.template_entry(pid)
+            if item.get('template') == 'pending':     # D35: 승인 전 상품은 파일이 웹서버에 남아 있어도 주지 않음(없는 상품과 같은 응답)
+                raise HTTPErr(404, '템플릿을 찾을 수 없습니다', code='not_found')
             fp = self.template_file('preview', lid + '.png')
             if not fp:
                 raise HTTPErr(404, '미리보기가 없습니다', code='not_found')
@@ -1968,6 +2059,8 @@ class H(BaseHTTPRequestHandler):
         if item.get('template') == 'pending':
             # D31: 운영자가 승인하지 않은 템플릿은 템플릿 모드로 열리지 않는다("준비 중"). 편집 칸(글자·그림)·레이어 없이 알리고,
             # 레이어를 주지 않으므로 하루 템플릿 수에도 세지 않는다(그 템플릿의 그림도 계속 404)
+            # D35 5번(A45): 다음에 승인할 상품을 고르는 자료로 상품·날짜별 조회 수만 센다(회원 번호는 남기지 않음)
+            pending_view(pid, s['sub'])
             return self.send(200, {'product_id': pid, 'template': 'pending', 'status': 'pending', 'message': '편집 준비 중인 상품입니다',
                                    'trim_mm': item.get('trim_mm'), 'category': item.get('category'),
                                    'editable': {'texts': [], 'images': []}, 'text_fields': {}, 'layers': []})
@@ -2029,7 +2122,9 @@ class H(BaseHTTPRequestHandler):
             self.rate('ip:' + self.client_ip(), CFG['rate_ip'])
             raise HTTPErr(401, '로그인이 필요합니다', code='login_required')
         self.rate('tpa:' + s['sub'], CFG['rate_template_asset'], '템플릿 그림 요청')
-        _, lid = self.template_entry(pid)
+        item, lid = self.template_entry(pid)
+        if item.get('template') == 'pending':         # D35: 승인을 취소한 상품은 전에 연 회원에게도 그림을 주지 않음
+            raise HTTPErr(404, '없습니다', code='not_found')
         if len(rest) == 2 and rest[0] == lid:
             rest = rest[1:]
         if len(rest) != 1 or not TPL_FILE_RE.match(rest[0]):
@@ -2156,6 +2251,7 @@ class H(BaseHTTPRequestHandler):
         wait = max(RATE.peek('dfip:' + ip, CFG['rate_download_fail_ip']),
                    RATE.peek('dfm:' + s['sub'], CFG['rate_download_fail']) if s else 0)
         if wait:
+            self._limit = 'dfail'
             raise HTTPErr(429, '잘못된 링크 요청이 너무 많습니다. %d초 뒤에 다시 시도하세요' % wait, headers=[('Retry-After', str(wait))],
                           code='rate_limited', retry_after=wait)
         if s:
@@ -2665,7 +2761,9 @@ class H(BaseHTTPRequestHandler):
                 'workers': con.execute('SELECT name,last_seen,first_seen,jobs FROM workers ORDER BY last_seen DESC LIMIT 50').fetchall(),
                 'outbox': con.execute('SELECT status, COUNT(*) n FROM outbox GROUP BY status ORDER BY status').fetchall(),
                 'dead': con.execute("SELECT id,kind,audience,job_id,attempts,last_error,created FROM outbox WHERE status='dead' ORDER BY id DESC LIMIT 20").fetchall(),
-                'alerts': con.execute('SELECT key,since FROM ops_state WHERE active=1 ORDER BY since').fetchall()}
+                'alerts': con.execute('SELECT key,since FROM ops_state WHERE active=1 ORDER BY since').fetchall(),
+                'pending': con.execute('SELECT pid, SUM(views) v, SUM(members) m, MAX(day) last FROM pending_views WHERE day>=? '
+                                       'GROUP BY pid ORDER BY v DESC, pid LIMIT 50', (now - 30 * 86400,)).fetchall()}
         d = q(load)
         csrf = esc(self.admin_csrf(self._admin))
         out = ['<h2>상태별 작업 수</h2><div class="wrap"><table><tr><th>상태</th><th>건수</th></tr>']
@@ -2705,6 +2803,14 @@ class H(BaseHTTPRequestHandler):
                                r['id'], esc(r['kind']), '회원' if r['audience'] == 'member' else '운영자', esc(r['job_id'] or ''),
                                r['attempts'], esc(r['last_error'] or ''), r['id'], csrf))
             out.append('</table></div>')
+        # A45(D35 5번): 다음에 승인할 상품을 고르는 자료. 회원 번호 없이 상품별 건수와 하루 단위로 센 서로 다른 회원 수의 합
+        out.append('<h2>"준비 중" 상품 조회 (최근 30일, 많은 순 50개)</h2><div class="wrap"><table><tr><th>상품</th><th>조회</th>'
+                   '<th>회원(하루마다 센 수의 합)</th><th>마지막 날</th></tr>')
+        out += ['<tr><td class="mono">%s</td><td>%d</td><td>%d</td><td>%s</td></tr>' % (
+            esc(r['pid']), r['v'] or 0, r['m'] or 0, esc(fmt_time(r['last'])[:10])) for r in d['pending']]
+        if not d['pending']:
+            out.append('<tr><td colspan="4">없음</td></tr>')
+        out.append('</table></div>')
         out.append('<h2>최근 작업 100건</h2><div class="wrap"><table><tr><th>발급번호</th><th>상품</th><th>상태</th><th>걸린 시간</th>'
                    '<th>경고</th><th>점유</th><th></th></tr>')
         for r in d['recent']:
@@ -2738,6 +2844,17 @@ class H(BaseHTTPRequestHandler):
                 ('점유 횟수', r['claims'] or 0), ('재처리 횟수', r['requeues'] or 0), ('내려받기', '%s / %s' % (r['downloads'], r['max_dl'])),
                 ('오류·보류 사유', r['error'] or ''), ('파일 해시', r['sha256'] or ''),
                 ('인쇄 옵션', json.dumps(spec.get('print', {}), ensure_ascii=False)), ('크기', json.dumps(spec.get('size', {}), ensure_ascii=False))]
+        if r['preview_id']:
+            try:
+                pr = json.loads(r['preview_record'] or 'null') or {}
+            except ValueError:
+                pr = {}
+            rows += [('미리보기', '%s (인쇄될 모습 확인 %s, 겹침 확인 %s)' % (r['preview_id'], '예' if r['ack_preview'] else '아니오',
+                                                                   '예' if r['ack_overlaps'] else '아니오')),
+                     ('미리보기 PNG 해시', pr.get('png_sha256') or ''), ('미리보기 렌더 판', pr.get('render_version') or ''),
+                     ('미리보기 경고', ', '.join('%s:%s%s' % (i.get('kind'), i.get('field'), ('/' + i['other']) if i.get('other') else '')
+                                            for i in pr.get('issues') or []) + (' 보류 %s' % ','.join(pr['blocking']) if pr.get('blocking') else '')
+                      + (' 안내 %d건' % pr['warnings'] if pr.get('warnings') else ''))]
         out = ['<dl class="info">%s</dl>' % ''.join('<dt>%s</dt><dd>%s</dd>' % (esc(k), esc(v)) for k, v in rows)]
         out.append('<h2>검사 결과</h2>')
         items = check_items(r['meta'])
@@ -3131,7 +3248,8 @@ SETTINGS = [
     ('DS_LIMIT_STANDARD_DAY', 'lim_standard_day', 0, int, 0, '스탠다드 하루 한도(DS_ISSUE_TIERS에 넣을 때만)'),
     ('DS_TIER_FRESH_SEC', 'tier_fresh', 3600.0, float, 1, '발급 직전 등급 정보 최대 나이 초(D16)'),
     ('DS_DEDUP_SEC', 'dedup', 600.0, float, 0, '같은 명세 재요청을 기존 작업으로 돌려주는 시간 초(0=끔)'),
-    ('DS_RATE_IP_PER_MIN', 'rate_ip', 60, int, 0, 'IP별 분당 요청 수(0=끔)'),
+    ('DS_RATE_IP_PER_MIN', 'rate_ip', 60, int, 0, 'IP별 분당 비로그인 요청 수(유효한 세션 없음: 로그인 넘겨받기, /api/config, 틀린·만료 쿠키 등, 0=끔). 로그인 회원은 DS_RATE_IP_MEMBER_PER_MIN(D43)'),
+    ('DS_RATE_IP_MEMBER_PER_MIN', 'rate_ip_member', 600, int, 0, 'IP별 분당 로그인 회원 일반 요청 수(한 사무실 상한, 0=끔). 비로그인은 DS_RATE_IP_PER_MIN(D43)'),
     ('DS_RATE_MEMBER_PER_MIN', 'rate_member', 60, int, 0, '회원별 분당 요청 수(0=끔)'),
     ('DS_RATE_ISSUE_PER_MIN', 'rate_issue', 5, int, 0, '회원별 분당 발급·재발급 요청 수(0=끔)'),
     ('DS_TRUST_PROXY', 'trust_proxy', 0, int, 0, '1이면 X-Forwarded-For 마지막 값을 IP로(앞단 프록시가 있을 때만)'),
@@ -3172,6 +3290,7 @@ SETTINGS = [
     ('DS_ADMIN_SUBS', 'admin_subs', '', str, None, '(선택) 관리자 회원 번호(쉼표). 있으면 관리자 키 + 이 회원으로 로그인한 세션 둘 다 필요'),
     ('DS_ADMIN_TTL', 'admin_ttl', 7200, int, 60, '관리자 세션 수명 초'),
     ('DS_ADMIN_LOGIN_PER_MIN', 'admin_login_rate', 5, int, 1, 'IP별 분당 관리자 로그인 시도 수'),
+    ('DS_RATE_ADMIN_IP_PER_MIN', 'rate_admin_ip', 120, int, 0, 'IP별 분당 관리자 화면 요청 수(유효한 관리자 세션만, 비로그인 통과 따로, 0=끔, D43)'),
     # A24 편집기 템플릿. DS_TEMPLATE_DIR(ds_batch 결과 폴더: layers/, assets/, preview/)와 DS_CATALOG_PUBLIC이 둘 다 있어야 켜짐
     ('DS_TEMPLATE_DIR', 'template_dir', '', str, None, '템플릿 폴더(ds_batch run의 출력, layers/·assets/·preview/)'),
     ('DS_RATE_TEMPLATE_PER_MIN', 'rate_template', 20, int, 0, '회원별 분당 템플릿 JSON 요청 수(0=끔)'),
@@ -3181,7 +3300,10 @@ SETTINGS = [
     # wave5: 권리 확인(D20), 약관 판, 내 작업 목록, 상태 조회 간격·한도, 남은 본문 읽어 버리기
     ('DS_REQUIRE_RIGHTS_ACK', 'require_rights_ack', 1, int, 0, '1이면 그림 업로드 전에 권리 확인(POST /api/rights)이 있어야 함(D20)'),
     ('DS_RIGHTS_TERMS_VERSION', 'rights_terms_version', '', str, None, '지금 쓰는 권리 확인 문구 판(비우면 어느 판이든 확인 1번이면 됨)'),
-    ('DS_TERMS_REQUIRED', 'terms_required', 0, int, 0, '1이면 발급 요청에 약관 판(terms_version)이 꼭 있어야 함(빈 값은 없는 것으로 봄)'),
+    ('DS_TERMS_REQUIRED', 'terms_required', 0, int, 0, '1이면 발급 요청에 약관 판(terms_version)이 꼭 있어야 함(빈 값은 없는 것으로 봄). '
+     '운영 모드 표시이기도 함: 1이고 DS_DEV_AUTH가 아니면 DS_TERMS_VERSION·DS_RIGHTS_TERMS_VERSION이 확정판이어야 시작(D40)'),
+    ('DS_TERMS_VERSION', 'terms_version', '', str, None, '받아들이는 약관 판(D40). 있으면 발급 요청의 terms_version이 이 값과 같아야 함(다르면 409 terms_changed). '
+     '운영 모드에서 비어 있거나 draft로 시작하면 시작 거부'),
     ('DS_JOBS_LIST_DEFAULT', 'jobs_list_default', 30, int, 1, 'GET /api/jobs 한 쪽 기본 건수'),
     ('DS_JOBS_LIST_MAX', 'jobs_list_max', 100, int, 1, 'GET /api/jobs 한 쪽 최대 건수'),
     ('DS_RATE_JOBS_LIST_PER_MIN', 'rate_jobs_list', 30, int, 0, '회원별 분당 작업 목록 요청 수(일반 한도와 함께, 0=끔)'),
@@ -3196,6 +3318,8 @@ SETTINGS = [
     # wave6: 인쇄 결과 미리보기 (A40, D30). 발급 한도(D23)와 따로 센다
     ('DS_PREVIEW_TIERS', 'preview_tiers', '', str, None, '미리보기를 쓸 수 있는 등급(쉼표). 비우면 발급 등급(DS_ISSUE_TIERS)과 같음, all이면 로그인 회원 전체(D17)'),
     ('DS_PREVIEW_DAY_MAX', 'preview_day_max', 50, int, 0, '회원이 하루에 만들 수 있는 미리보기 수(D30, 같은 명세 재사용은 세지 않음, 0=끔)'),
+    ('DS_PREVIEW_DAY_MAX_FREE', 'preview_day_max_free', 10, int, 0, '발급 등급(DS_ISSUE_TIERS)이 아닌 회원의 하루 미리보기 수(D32, DS_PREVIEW_TIERS를 넓혔을 때만 쓰임, '
+     '0=따로 두지 않음(DS_PREVIEW_DAY_MAX와 같음))'),
     ('DS_RATE_PREVIEW_PER_MIN', 'rate_preview', 10, int, 0, '회원별 분당 미리보기 요청 수(일반 한도와 함께, 0=끔)'),
     ('DS_RATE_PREVIEW_IP_PER_MIN', 'rate_preview_ip', 30, int, 0, 'IP별 분당 미리보기 요청 수(0=끔)'),
     ('DS_PREVIEW_MAX_ACTIVE', 'preview_max_active', 2, int, 1, '회원당 동시에 대기·처리 중인 미리보기 수(같은 상품의 앞선 요청은 새 요청이 대신함)'),
@@ -3212,6 +3336,8 @@ SETTINGS = [
     ('DS_RATE_DOWNLOAD_FAIL_PER_MIN', 'rate_download_fail', 5, int, 0, '회원별 분당 틀린 /d/ 링크(서명 틀림·남의 작업) 수. 넘으면 그 회원의 /d/ 요청을 잠시 429(0=끔)'),
     ('DS_RATE_DOWNLOAD_FAIL_IP_PER_MIN', 'rate_download_fail_ip', 10, int, 0, 'IP별 분당 틀린 /d/ 링크 수. 넘으면 그 IP의 /d/ 요청을 잠시 429(0=끔)'),
     ('DS_PREVIEW_REQUIRED', 'preview_required', 0, int, 0, '1이면 발급 요청에 preview_id와 ack_preview:true가 꼭 있어야 함(D30, 편집기 반영 뒤 켤 것)'),
+    # wave8: "준비 중"(승인 전) 상품 화면 조회 수(D35 5번, 회원 번호 없이 상품·날짜별)
+    ('DS_PENDING_VIEWS_KEEP_DAYS', 'pending_views_keep_days', 90.0, float, 1, '"준비 중" 상품 조회 수(상품·날짜별 건수만) 보관 일'),
 ]
 
 
@@ -3296,6 +3422,15 @@ def load_config(data):
         sys.exit('DS_DISK_FREE_ALERT 는 0~1 사이 비율(예: 0.1)')
     if st['rights_terms_version'] and not TERMS_RE.match(st['rights_terms_version']):
         sys.exit('DS_RIGHTS_TERMS_VERSION 형식 오류(영숫자 . _ - 20자 이하)')
+    if st['terms_version'] and not TERMS_RE.match(st['terms_version']):
+        sys.exit('DS_TERMS_VERSION 형식 오류(영숫자 . _ - 20자 이하)')
+    dev_auth = os.environ.get('DS_DEV_AUTH') == '1'
+    # D40: 운영 모드(약관 필수 DS_TERMS_REQUIRED=1, 개발 인증 아님)는 확정된 약관·권리 확인 판으로만 뜬다. 개발·시험(약관 필수 0 또는 DS_DEV_AUTH=1)은 허용
+    if st['terms_required'] and not dev_auth:
+        bad = [n for n, v in (('DS_TERMS_VERSION', st['terms_version']), ('DS_RIGHTS_TERMS_VERSION', st['rights_terms_version'])) if not terms_final(v)]
+        if bad:
+            sys.exit('운영 모드(DS_TERMS_REQUIRED=1)에서는 확정된 약관 판이 필요합니다: %s 값이 비어 있거나 draft로 시작합니다(D40). '
+                     '사용자 확정판의 판 번호(예: 2027-01-v1)를 넣으세요. 개발·시험은 DS_TERMS_REQUIRED=0' % ', '.join(bad))
     if st['jobs_list_default'] > st['jobs_list_max']:
         sys.exit('DS_JOBS_LIST_DEFAULT 는 DS_JOBS_LIST_MAX 이하여야 합니다')
     st['limits'] = {t: (st.get('lim_%s_month' % t, 0), st.get('lim_%s_day' % t, 0)) for t in tiers}
@@ -3316,7 +3451,7 @@ def load_config(data):
     CFG.update(st)
     CFG.update(data=data, worker_tokens=keys('DS_WORKER_TOKEN'), wizhome_keys=keys('DS_WIZHOME_KEY'),
                session_keys=keys('DS_SESSION_KEY'), link_keys=keys('DS_LINK_KEY'),
-               iss=os.environ.get('DS_TOKEN_ISS', 'wizhome'), dev_auth=os.environ.get('DS_DEV_AUTH') == '1',
+               iss=os.environ.get('DS_TOKEN_ISS', 'wizhome'), dev_auth=dev_auth,
                trust_proxy=bool(st['trust_proxy']), image_edits=bool(st['image_edits']),
                img_max_bytes=img_bytes, img_max_pixels=img_px, catalog=cat, admin_key=admin_key, render_cfg=render_cfg)
 
@@ -3374,6 +3509,8 @@ def main():
         print('경고: 개발용 인증 켜짐 (DS_DEV_AUTH=1) — X-User 헤더를 그대로 믿습니다. 실서비스에서 쓰지 마세요', flush=True)
     if CFG['admin_key']:
         print('관리자 화면 켜짐: /admin (DS_ADMIN_KEY%s)' % (', 관리자 회원 %d명' % len(CFG['admin_subs']) if CFG['admin_subs'] else ''), flush=True)
+    if (CFG['terms_required'] or CFG['terms_version']) and not terms_info()['ready']:
+        print('주의: 약관 판이 확정되지 않았습니다(빈 값 또는 draft) — 개발·시험 전용, 운영에 쓰지 마세요(D40)', flush=True)
     if CFG['image_edits']:
         print('주의: 그림 바꾸기 발급 접수 켜짐 (DS_IMAGE_EDITS=1) — 렌더 격리(A19)가 끝난 뒤에만 켜세요', flush=True)
     print('디스 대기열 서버 %s:%d (기간 %ds, 횟수 %d)' % (a.host, srv.server_address[1], CFG['ttl'], CFG['max_dl']), flush=True)
