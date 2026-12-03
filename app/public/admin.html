@@ -76,6 +76,7 @@ function codeCard(name, code, expiresAt) {
 
 async function members() {
   app.replaceChildren(el('h1', null, '회원과 수강권'));
+  const help = el('a', 'muted', '관리자 사용 안내'); help.href = '/admin-guide.html'; app.append(help);
   const reg = el('form', 'f panel'); reg.append(el('h2', null, '회원 등록'));
   const rn = Object.assign(el('input'), { id: 'rname', required: true, autocomplete: 'off' });
   const rp = Object.assign(el('input'), { id: 'rphone', type: 'tel', required: true, autocomplete: 'off', placeholder: '010-0000-0000' });

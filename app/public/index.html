@@ -40,6 +40,7 @@ async function renderLogin() {
   app.append(form);
   app.append(el('p', 'muted', cfg.signup ? (studio ? '' : '스튜디오에서 받은 링크로 들어와야 가입할 수 있어요.')
     : '스튜디오에서 받은 인증번호 6자리로 로그인하세요. 번호를 잃어버렸으면 스튜디오에 다시 요청하세요.'));
+  const g = el('a', null, '처음이세요? 사용 안내 보기'); g.href = '/guide.html'; app.append(g);
 }
 
 /* ---------- 수업 ---------- */
