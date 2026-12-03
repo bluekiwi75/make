@@ -150,6 +150,7 @@ function coupangItem(sheet,item,date) {
   });
 }
 
+function naverItemWith(detail,date,status){const item=naverItem({...detail,productOrder:{...detail.productOrder,claimType:undefined,claimStatus:undefined}},date);return item&&{...item,status};}
 function naverItem(detail,date) {
   const {order,productOrder:p,delivery}=detail;
   if(!p||!order||["PAYMENT_WAITING","CANCELED_BY_NOPAYMENT"].includes(p.productOrderStatus))return null;
@@ -158,6 +159,11 @@ function naverItem(detail,date) {
     PURCHASE_DECIDED:"발송완료",EXCHANGED:"발송완료",CANCELED:"취소",RETURNED:"반품"
   })[p.productOrderStatus];
   if(!status)return null;
+  // 구매자가 취소·반품을 요청한 상태(클레임 진행 중)도 반영한다. 거부(…_REJECT)·철회는 그대로 둔다.
+  const claim=p.claimType&&p.claimStatus?String(p.claimStatus):"";
+  const claimStatus=p.claimType==="CANCEL"&&["CANCEL_REQUEST","CANCELING"].includes(claim)&&["신규","포장중"].includes(status)?"취소"
+    :p.claimType==="RETURN"&&["RETURN_REQUEST","COLLECTING","COLLECT_DONE"].includes(claim)&&status==="발송완료"?"반품":"";
+  if(claimStatus)return naverItemWith(detail,date,claimStatus);
   const qty=(wonNumber(p.remainQuantity)||wonNumber(p.quantity)||wonNumber(p.initialQuantity));
   const gross=wonNumber(p.remainProductAmount)??wonNumber(p.totalProductAmount)??qty*wonNumber(p.unitPrice);
   const price=wonNumber(p.unitPrice)??Math.round(gross/qty);

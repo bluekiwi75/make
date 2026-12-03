@@ -23,21 +23,26 @@ await mkdir(bucketPath,{recursive:true,mode:0o700});
 const bucketFile=key=>join(bucketPath,createHash('sha256').update(key).digest('hex')+'.json');
 async function fileRead(key){try{const o=JSON.parse(await readFile(bucketFile(key),'utf8'));return {size:Buffer.from(o.data,'base64').length,httpMetadata:o.httpMetadata,customMetadata:o.customMetadata,body:Buffer.from(o.data,'base64')}}catch(e){if(e.code==='ENOENT')return null;throw e}}
 const BUCKET={head:fileRead,get:fileRead,async put(key,bytes,options){const p=bucketFile(key);try{await writeFile(p,JSON.stringify({data:Buffer.from(bytes).toString('base64'),httpMetadata:options.httpMetadata,customMetadata:options.customMetadata}),{flag:'wx',mode:0o600});return {key}}catch(e){if(e.code==='EEXIST')return null;throw e}}};
-const env={DB,BUCKET,MARKET_CONNECTION_KEY:process.env.MARKET_CONNECTION_KEY};
+const env={DB,BUCKET,MARKET_CONNECTION_KEY:process.env.MARKET_CONNECTION_KEY,DELETE_PIN:process.env.MARKETDESK_DELETE_PIN||''};
 const port=Number(process.env.MARKETDESK_PORT||8788);
 const authDir=process.env.MARKETDESK_DATA||dirname(dbPath);
 const auth=createAuth(authDir);
 const securityHeaders={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'};
 const sendJson=(res,status,body,extra={})=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8',...securityHeaders,...extra});res.end(JSON.stringify(body))};
 createServer(async(req,res)=>{try{
-  const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>60000000){res.writeHead(413).end();return}chunks.push(chunk)}
+  // 로그인 전 요청은 본문을 4KB까지만 받는다(로그인 요청 크기면 충분). 로그인 뒤에는 60MB까지.
+  const preAuth=!existsSync(join(authDir,'auth.off'))&&!auth.sessionFrom(req.headers.cookie);
+  const maxBody=preAuth?4096:60000000;
+  if(Number(req.headers['content-length']||0)>maxBody){res.writeHead(413).end();req.destroy();return}
+  const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>maxBody){res.writeHead(413).end();req.destroy();return}chunks.push(chunk)}
   const host=req.headers.host;if(!host||!/^[a-zA-Z0-9.\-\[\]:]+$/.test(host)){res.writeHead(400).end();return}
   const headers=new Headers();for(const [k,v] of Object.entries(req.headers))if(v!==undefined)headers.set(k,Array.isArray(v)?v.join(', '):String(v));
   headers.set('oai-authenticated-user-id','mydesk-owner');
   const protocol=req.headers['x-forwarded-proto']==='https'?'https':'http';
   const url=new URL(req.url,protocol+'://'+host);
   const secure=protocol==='https';
-  const ip=String(req.headers['x-forwarded-for']||req.socket.remoteAddress||'').split(',')[0].trim();
+  // 앞단 nginx 가 넣는 X-Real-IP(실제 접속 주소)만 믿는다. X-Forwarded-For 는 접속자가 꾸밀 수 있어 쓰지 않는다.
+  const ip=String(req.headers['x-real-ip']||req.socket.remoteAddress||'').trim();
   const sameOrigin=()=>!req.headers.origin||req.headers.origin===url.origin;
   // 시험 서버: 데이터 폴더에 auth.off 파일이 있으면 로그인 없이 열립니다(파일을 지우면 다시 로그인).
   const authOff=existsSync(join(authDir,'auth.off'));

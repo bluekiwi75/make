@@ -102,3 +102,11 @@ test("변경 확인(revOnly): 번호만 돌려주고, 저장하면 오르고, �
   assert.equal((await revOnly("2")).status, 403);
   assert.equal((await revOnly("1", {})).status, 401);
 });
+
+test("로그인 전 큰 요청은 413, X-Forwarded-For 를 바꿔도 접속 주소 잠금은 피할 수 없다", async () => {
+  const big = await fetch(base + "/api/state?business=1", { method: "PUT", headers: { "Content-Type": "application/json", Origin: base }, body: "x".repeat(10000) });
+  assert.equal(big.status, 413);
+  let last;
+  for (let i = 0; i < 21; i++) last = await post("/api/login", { id: "nobody" + i, password: "bad" }, { "X-Forwarded-For": "10.0.0." + i });
+  assert.equal(last.status, 429);
+});

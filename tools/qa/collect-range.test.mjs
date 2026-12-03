@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 
 const read = f => readFileSync(new URL("../../" + f, import.meta.url), "utf8");
 const src = 'const assets={};const scannerHash="";\n' + ["public/raw-stock.js","public/order-flow.js","worker.mjs","markets.mjs","additional-markets.mjs"].map(read).join("\n") +
-  "\nexport { mergeMarketOrders, storeMarketOrders };\n";
+  "\nexport { mergeMarketOrders, storeMarketOrders, naverItem };\n";
 const lib = await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
 const { recentDays } = createRequire(import.meta.url)("../../public/order-flow.js");
 
@@ -51,4 +51,21 @@ test("수집 저장: 1.75MB 를 넘는 자료도 저장된다", async () => {
   const r = await lib.storeMarketOrders({DB: db}, "u1", "2", "naver", "sealed", big);
   assert.equal(r.added, 6000);
   assert.ok(Buffer.byteLength(saved) > 1750000, String(Buffer.byteLength(saved)));
+});
+
+test("네이버 클레임: 취소요청·반품요청은 취소·반품으로, 거부는 그대로, 새 흐름에서는 취소요청·출고후취소", () => {
+  const detail = (status, claimType, claimStatus) => ({order: {orderId: "O1", orderDate: "2026-12-04T10:00:00+09:00"},
+    productOrder: {productOrderId: "P1", productOrderStatus: status, placeOrderStatus: "OK", quantity: 1, unitPrice: 1000, totalProductAmount: 1000, productName: "상품", claimType, claimStatus}, delivery: {}});
+  assert.equal(lib.naverItem(detail("PAYED"), "2026-12-04").status, "포장중");
+  assert.equal(lib.naverItem(detail("PAYED", "CANCEL", "CANCEL_REQUEST"), "2026-12-04").status, "취소");
+  assert.equal(lib.naverItem(detail("PAYED", "CANCEL", "CANCELING"), "2026-12-04").status, "취소");
+  assert.equal(lib.naverItem(detail("PAYED", "CANCEL", "CANCEL_REJECT"), "2026-12-04").status, "포장중");
+  assert.equal(lib.naverItem(detail("DELIVERED", "RETURN", "RETURN_REQUEST"), "2026-12-04").status, "반품");
+  assert.equal(lib.naverItem(detail("DELIVERED", "RETURN", "RETURN_REJECT"), "2026-12-04").status, "발송완료");
+  const requested = lib.naverItem(detail("PAYED", "CANCEL", "CANCEL_REQUEST"), "2026-12-04");
+  const start = {flowVersion: 2, orders: [{...requested, id: "a", status: "포장중", flow: "확인", marketStatus: "포장중"}], products: []};
+  assert.equal(lib.mergeMarketOrders(start, [requested], now).data.orders[0].flow, "취소요청");
+  const shipped = lib.naverItem(detail("DELIVERED", "RETURN", "RETURN_REQUEST"), "2026-12-04");
+  const s2 = {flowVersion: 2, orders: [{...shipped, id: "b", status: "발송완료", flow: "전송완료", marketStatus: "발송완료", tracking: "T"}], products: []};
+  assert.equal(lib.mergeMarketOrders(s2, [shipped], now).data.orders[0].flow, "출고후취소");
 });

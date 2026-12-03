@@ -161,3 +161,20 @@ test("마켓 수집 merge 는 원장·설정을 그대로 둔다", () => {
   assert.deepEqual(merged.stockLedger, data.stockLedger); assert.equal(merged.flowSettings.stockAt, at);
   assert.equal(lib.ledgerLevels(merged, "A").onHand, 9);
 });
+
+test("생산 → 완제품 입고: \"생산\" 행과 units 가 함께 늘면 통과, 행만·units 만은 422, 잘못된 stockIn 은 400", async () => {
+  const env = {DB: fakeDb()};
+  const recipes = [{type: "recipes", id: "rc1", name: "믹스넛", detail: "믹스넛", note: "시험", unit: "봉", materials: [{name: "땅콩", grams: 100}]}];
+  const purchases = [{id: "seed-1", date: "2026-11-01", supplier: "시드", name: "땅콩", memo: "", type: "bulk", unit: "박스", qty: 1, price: 50000, vat: 5000, totalWeightKg: 5, packsPerBox: 1}];
+  const enabled = lib.ledgerSync({orders: [], products: [product("A", 5)], officeRecords: recipes, purchases, flowVersion: 2, flowSettings: {stockAt: at}}, {at});
+  const e0 = await put(env, "2", 0, enabled); assert.equal(e0.status, 200, JSON.stringify(e0.body));
+  const record = {id: "r1", date: "2026-12-04", name: "믹스넛", method: "자동 포장", qty: 10, unit: "봉", memo: "", recipe: {id: "rc1", unit: "봉", materials: [{name: "땅콩", grams: 100}]}, stockIn: {sku: "A", qty: 10}};
+  const row = {id: "prod:r1", kind: "생산", sku: "A", qty: 10, date: "2026-12-04", at, note: "생산 믹스넛", ref: "r1"};
+  assert.equal((await put(env, "2", 1, {...enabled, production: [record], products: [product("A", 5)], stockLedger: [...enabled.stockLedger, row]})).status, 422);
+  assert.equal((await put(env, "2", 1, {...enabled, production: [record], products: [product("A", 15)]})).status, 422);
+  assert.equal((await put(env, "2", 1, {...enabled, production: [{...record, stockIn: {sku: "A", qty: 0}}], products: [product("A", 15)], stockLedger: [...enabled.stockLedger, row]})).status, 400);
+  const okr = await put(env, "2", 1, {...enabled, production: [record], products: [product("A", 15)], stockLedger: [...enabled.stockLedger, row]}); assert.equal(okr.status, 200, JSON.stringify(okr.body));
+  const levels = lib.ledgerLevels(saved(env), "A");
+  assert.equal(levels.onHand, 15);
+  assert.ok(lib.ledgerMoves(saved(env)).some(m => m.kind === "생산" && m.qty === 10));
+});

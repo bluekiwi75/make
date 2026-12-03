@@ -228,7 +228,7 @@ function flowResolve(order, kind, input, meta) {
 
 // ── 재고 원장(단계 4) ── 주문 이동(출고·반품)은 주문에서 계산하고, 기초·입고·조정만 stockLedger 에 저장한다.
 // 불변식: 상품 SKU 마다 Σ stockLedger.qty === Σ product.units(누적 입고). flowSettings.stockAt 이 있을 때만 켜진다.
-const ledgerKinds = ["기초","입고","조정"];
+const ledgerKinds = ["기초","입고","조정","생산"];
 const ledgerOutStates = ["출고","전송완료","출고후취소"];
 const ledgerReserveStates = ["수집","확인","송장","취소요청"];
 function ledgerOn(data) {

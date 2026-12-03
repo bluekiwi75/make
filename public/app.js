@@ -219,7 +219,7 @@ async function loadMarkets(){
     if(target===business&&!demo){marketError=error.message;marketLoaded=true;}
   }finally{
     marketLoading=false;
-    if(["setup","collect"].includes(page())&&ready&&!demo)render();
+    if(["setup","collect","dispatch","export"].includes(page())&&ready&&!demo)render();
   }
 }
 async function runMarket(market,action,button){
@@ -279,7 +279,7 @@ async function commit(next, deletion, login, sendNewInvoices = false) {
       demoStores[business]=next;
     }else{
       const response=await fetch("./api/state?business="+business,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({rev,data:next,deletion,login})});
-      if(response.status===409){await load();throw Error("다른 사람이 먼저 저장했습니다. 최신 내용을 불러왔으니 확인 후 저장을 한 번 더 눌러 주세요.");}
+      if(response.status===409){await load();throw Object.assign(Error("다른 사람이 먼저 저장했습니다. 최신 내용을 불러왔으니 확인 후 다시 저장해 주세요."),{stale:true});}
       if(!response.ok){const body=await response.json().catch(()=>({}));throw Error(body.error||"저장에 실패했습니다.");}
       rev=(await response.json()).rev;
       $("stale").hidden=true;
@@ -471,12 +471,25 @@ function invoiceSummary() {
   return '<section class="panel">'+panelHead("판매처별 송장 현황")+'<div class="table-wrap"><table><thead><tr>'+th(["판매처","!주문상품","!등록 송장","!API 전송 가능","작업"])+'</tr></thead><tbody>'+
     (rows.join("")||'<tr><td class="empty" colspan="5">등록된 송장이 없습니다.</td></tr>')+'</tbody></table></div></section>';
 }
+// 송장 출력·전송 전에 마켓 수집이 오래됐으면(30분) 취소 주문을 놓칠 수 있다고 알린다.
+const marketLabel=market=>({coupang:"쿠팡",naver:"네이버",eleven:"11번가",auction:"옥션",gmarket:"지마켓"})[market]||market;
+function staleSyncNote(){
+  if(demo)return "";
+  if(!marketLoaded){void loadMarkets();return "";}
+  const now=Date.now(),old=[];
+  for(const [market,connection] of Object.entries(marketConnections)){
+    const at=connection?.last_sync?Date.parse(connection.last_sync):NaN;
+    if(!Number.isFinite(at))old.push(marketLabel(market)+" 수집 기록 없음");
+    else if(now-at>30*60000)old.push(marketLabel(market)+" "+Math.round((now-at)/60000)+"분 전");
+  }
+  return old.length?'<div class="note">마지막 주문수집이 오래됐습니다('+esc(old.join(", "))+'). 그 사이 취소된 주문이 있을 수 있으니 <a href="#collect"><b>주문수집</b></a>을 먼저 다시 하세요.</div>':"";
+}
 function orders(shipping) {
   const exporting=page()==="export", dispatching=page()==="dispatch";
   return head(exporting||dispatching?tasks[page()][0]:shipping?"전체송장 목록":"통합 주문",exporting?"인쇄대기 주문을 선택해 CSV 또는 엑셀로 내려받습니다.":dispatching?"네이버 API 주문은 송장 등록 시 자동 전송됩니다. 다른 판매처는 송장 파일을 내려받아 판매자센터에서 처리하세요.":shipping?"택배사·송장번호를 등록하고 출고 상태를 관리합니다.":"여러 판매처의 주문을 등록하고 처리 상태를 관리합니다.",
   exporting?officeLink("printFolder","폴더 설정")+formatButtons("상품집계표","export-pick-list")+formatButtons("선택 인쇄파일","export-orders"):shipping?formatButtons("송장 내보내기","tracking"):'<a class="button" href="#collect">API 주문 가져오기</a>'+formatButtons("주문 양식","template")+btn(bfile+" CSV·엑셀 가져오기","import")+btn(bplus+" 주문 등록","order",true)+btn("주문 삭제","delete-orders"))+
   (exporting?'<div id="print-folder" class="panel" aria-live="polite"></div>'+flowWaitNote():"")+
-  (dispatching?invoiceSummary():"")+
+  (dispatching||exporting?staleSyncNote():"")+(dispatching?invoiceSummary():"")+
   '<section class="panel">'+panelHead(exporting?"인쇄 대상":dispatching?"송장 목록":shipping?"배송 목록":"주문 목록",exporting?selectionActions():"")+
   '<div class="filters"><input id="query" type="search" placeholder="주문번호, 상품명, SKU, 송장번호 검색" aria-label="주문 검색" value="'+esc(filter.q)+'"><select id="channel" aria-label="판매처">'+options([["","전체 판매처"],...new Set([...businessChannels(),...store.orders.map(o=>o.channel)])],filter.channel)+'</select><select id="status" aria-label="상태">'+options([["","전체 상태"],...states],filter.status)+'</select></div><div id="result">'+orderTable(filtered(),shipping)+'</div></section>';
 }
@@ -1704,7 +1717,7 @@ function production(){
   const rows=sorted((store.production||[]).filter(row=>(!start||row.date>=start)&&(!end||row.date<=end)));
   const body=rows.map(row=>'<tr><td>'+esc(row.date)+'</td><td><b>'+esc(row.name)+'</b></td><td>'+esc(row.method)+'</td><td class="money">'+fmt.format(row.qty)+' '+esc(row.unit)+'</td>'+
     '<td>'+(row.recipe?miniTable(["원재료","사용량"],row.recipe.materials.map(item=>[esc(item.name),rawKg(rawStockUse(item,row.qty))])):'—')+'</td>'+
-    '<td>'+esc(row.memo)+'</td><td><button class="short" data-action="production-entry" data-id="'+esc(row.id)+'">수정</button></td></tr>').join("");
+    '<td>'+esc(row.memo)+(row.stockIn?'<span class="sub">완제품 입고 '+esc(row.stockIn.sku)+' '+fmt.format(row.stockIn.qty)+'개</span>':'')+'</td><td><button class="short" data-action="production-entry" data-id="'+esc(row.id)+'">수정</button></td></tr>').join("");
   const balances=[...rawStockBalances(store.purchases,store.production).values()].sort((a,b)=>a.name.localeCompare(b.name,"ko"));
   return head("생산관리","생산량에 맞춰 레시피의 원재료 사용량을 재고에 반영합니다.",
     btn(bplus+" 생산 등록","production-entry",true))+
@@ -1733,8 +1746,10 @@ function openProduction(id){
     select("포장 방식","method",["자동 포장","수동 포장"],row.method)+
     '<label>생산량<input type="number" name="qty" min="0.001" max="1000000000" step="0.001" value="'+esc(row.qty)+'" required></label>'+
     select("단위","unit",productionUnits,row.unit)+field("메모","memo",row.memo)+
+    (!existing&&ledgerActive()?select("완제품 입고 상품","stockSku",[["","입고 안 함"],...store.products.map(p=>[p.sku,p.name+" ("+p.sku+")"])],"")+
+      '<label>입고 수량(개)<input type="number" name="stockQty" min="1" max="1000000000" step="1" value=""></label><p class="wide muted">고르면 생산과 함께 그 상품 재고에 "생산"으로 더합니다(나중에 바꾸려면 재고내역의 재고 조정).</p>':"")+
     '<p class="wide muted" id="raw-production-preview" aria-live="polite"></p>',async values=>{
-      const {recipeId,name,unit,...fields}=values;
+      const {recipeId,name,unit,stockSku="",stockQty="",...fields}=values;
       const chosen=recipes.find(item=>item.id===recipeId);
       if(!existing&&!chosen)throw Error("제품 레시피를 선택해 주세요.");
       const recipe=row.recipe||(chosen?{id:chosen.id,unit:chosen.unit,materials:chosen.materials}:undefined);
@@ -1746,6 +1761,17 @@ function openProduction(id){
       const production=[record,...otherRows];
       const shortage=rawStockShortage(store.purchases,production);
       if(shortage)throw Error(shortage.name+" 재고가 "+rawKg(shortage.used-shortage.received)+" 부족합니다.");
+      if(stockSku){
+        const qty=Number(stockQty);
+        if(!Number.isInteger(qty)||qty<1||qty>1e9)throw Error("완제품 입고 수량을 1 이상의 정수로 입력해 주세요.");
+        if(!store.products.some(p=>p.sku===stockSku))throw Error("입고할 상품을 다시 골라 주세요.");
+        record.stockIn={sku:stockSku,qty};
+        const at=new Date().toISOString();
+        const products=store.products.map(p=>p.sku===stockSku?{...p,units:p.units+qty}:p);
+        const stockLedger=[...(store.stockLedger||[]),{id:"prod:"+record.id,kind:"생산",sku:stockSku,qty,date:record.date,at,note:("생산 "+record.name).slice(0,120),ref:record.id}];
+        await commit({...store,production,products,stockLedger});
+        return "생산을 등록하고 "+stockSku+" 재고에 "+fmt.format(qty)+"개를 더했습니다.";
+      }
       await commit({...store,production});
     });
   if(row.recipe)form.elements.name.readOnly=true;
@@ -1846,7 +1872,11 @@ function formDialog(title,fields,save,submitLabel="저장",success="저장했습
       const result=await save(Object.fromEntries(new FormData(form)));
       $("dialog").close();
       notify(typeof result==="string"?result:success);
-    } catch(error){form.querySelector(".form-error").textContent=error.message;}
+    } catch(error){
+      // 창을 연 뒤 다른 사람이 저장했으면, 창에 남은 예전 내용으로 다시 저장하면 그 사람의 변경을 덮어쓸 수 있다. 창을 닫고 다시 열게 한다.
+      if(error?.stale){$("dialog").close();notify("다른 사람이 먼저 저장했습니다. 최신 내용을 불러왔으니 창을 다시 열어 입력해 주세요.");return;}
+      form.querySelector(".form-error").textContent=error.message;
+    }
     finally{submit.disabled=false;}
   });
   $("dialog").showModal();

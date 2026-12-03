@@ -188,7 +188,8 @@ async function state(request, env, url) {
     Number.isFinite(Date.parse(row.date))&&new Date(row.date).toISOString().slice(0,10)===row.date&&
     ["자동 포장","수동 포장"].includes(row.method)&&["봉","kg","개","박스"].includes(row.unit)&&
     Number.isFinite(row.qty)&&row.qty>=0.001&&row.qty<=1e9&&
-    (row.unit==="kg"?Math.round(row.qty*1000)/1000===row.qty:Number.isInteger(row.qty))
+    (row.unit==="kg"?Math.round(row.qty*1000)/1000===row.qty:Number.isInteger(row.qty))&&
+    (row.stockIn===undefined||(row.stockIn&&string(row.stockIn.sku,true)&&Number.isInteger(row.stockIn.qty)&&row.stockIn.qty>=1&&row.stockIn.qty<=1e9))
   )||!unique(production,row=>row.id))return json({error:"생산일, 제품명과 생산량을 확인해 주세요."},400);
   if(input.data.scheduleTypes===undefined)input.data.scheduleTypes=previous.scheduleTypes;
   const scheduleTypes=input.data.scheduleTypes;
@@ -221,7 +222,7 @@ async function state(request, env, url) {
   const archived=input.data.deletedChannels??[];
   if(!Array.isArray(archived)||!unique(archived,n=>n)||archived.some(n=>![...channels,...custom].includes(n)))return json({error:"판매처를 확인해 주세요."},400);
   const removed=archived.filter(n=>!previous.deletedChannels?.includes(n));
-  if(removed.length && (removed.length!==1 || input.deletion?.name!==removed[0] || input.deletion?.pin!=="0000"))return json({error:"삭제 비밀번호가 일치하지 않습니다."},403);
+  if(removed.length && (removed.length!==1 || input.deletion?.name!==removed[0] || input.deletion?.pin!==(env.DELETE_PIN||"0000")))return json({error:"삭제 비밀번호가 일치하지 않습니다."},403);
   if (!input || !amount(input.rev, 0, Number.MAX_SAFE_INTEGER - 1) || !validData(input.data)) return json({error: "주문·상품의 필수 항목, 중복과 저장 용량을 확인해 주세요."}, 400);
   if(input.data.flowVersion===2){
     const bad=flowCheckOrders(previous.orders||[],input.data.orders,previous.flowVersion===2,previous.stockLedger);
