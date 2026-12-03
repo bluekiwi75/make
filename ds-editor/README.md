@@ -30,7 +30,7 @@ Fabric.js 기반 편집기입니다. 서버 없이도 동작하고(자유 모드
 ## 설정 (`config.js`, 비밀값 넣지 말 것)
 `apiBase`(대기열 주소, 기본 같은 주소), `useServer`, `loginUrl`, `fontCss`(웹 글꼴 CSS 주소, 기본은 `fonts.json`으로 만든 구글 글꼴 주소),
 자동 저장 지연·최대 대기·재시도, 그림 한도(20MB, 긴 변 10,000px, 5천만 화소), 실행 취소 기록 상한,
-발급 화면의 `termsVersion`(자리 표시 `draft-0`, 빈 값이면 요청에서 뺌), `rightsVersion`(권리 확인 문구 판), `termsText`, `termsUrl`, `contactUrl`, `pollMs`(5초, 서버 힌트 우선), `minUploadPpi`(150),
+발급 화면의 `termsVersion`(자리 표시 `draft-0`, 빈 값이면 요청에서 뺌. 서버가 `terms.version`을 주면 서버 값, `terms.ready=false`면 "약관 준비 중" — D40), `rightsVersion`(권리 확인 문구 판), `termsText`, `termsUrl`, `contactUrl`, `pollMs`(5초, 서버 힌트 우선), `minUploadPpi`(150),
 크기·도련 범위와 `designMaxBytes`·`designMaxAssets`(서버 값 우선), `freeUpload`(자유 모드 그림 올리기).
 
 ## 글꼴

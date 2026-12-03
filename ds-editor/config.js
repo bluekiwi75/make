@@ -9,7 +9,10 @@
    발급 화면(A28):
    termsVersion : 발급 요청에 싣는 약관 판 번호(영문·숫자·._- 20자 이하). 'draft-0'은 자리 표시 — 약관 확정(B05) 때 바꾸세요.
                   ''(빈 값)이면 요청에서 terms_version을 뺍니다(서버가 DS_TERMS_REQUIRED=1이면 만들기가 막힘).
-   rightsVersion: 그림 권리 확인 문구 판(POST /api/rights). 서버가 DS_RIGHTS_TERMS_VERSION으로 판을 정하면 서버 값을 씁니다.
+                  서버(/api/me·/api/config의 terms.version, D40)가 판을 알려 주면 이 값 대신 서버 값을 씁니다. 이 값은 옛 서버용 기본값.
+                  서버가 terms.ready=false(판이 비었거나 draft로 시작)를 알리면 발급 단추 대신 "약관 준비 중"이 보입니다.
+   rightsVersion: 그림 권리 확인 문구 판(POST /api/rights). 서버가 DS_RIGHTS_TERMS_VERSION(me.rights.terms_version 또는 terms.rights_version)으로
+                  판을 정하면 서버 값을 씁니다.
    termsText    : 발급 화면에 보일 약관 본문(글자 그대로 표시). null이면 "자리 표시" 문구가 보입니다. 사용자·법률 검토 전 문구를 넣지 마세요.
    termsUrl     : 약관 전문 주소(https 또는 같은 사이트 경로). contactUrl: 문의 주소(같은 조건). 없으면 링크를 만들지 않습니다.
    pollMs       : 작업 상태 조회 간격(PLAN A28: 5초). 서버가 poll_after_sec(또는 Retry-After)를 주면 그 값을 따릅니다.
