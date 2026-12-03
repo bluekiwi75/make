@@ -2,6 +2,8 @@
    - 자유 모드: 지금까지의 편집기 그대로(브라우저 안에서만, PNG 저장, 인쇄 발급 불가)
    - 템플릿 모드(D13 1단계, PLAN A25): 지정된 글자 칸의 "내용"만 폼으로 바꾸고, 편집 명세 v1(PLAN 2.1)을 만든다
    - 서버(PLAN A24, A26): 로그인 회원(ds_csrf 쿠키가 있을 때)만 템플릿을 받아 오고 디자인을 자동 저장한다.
+   - 그림 칸(PLAN A27): 로그인 회원이 고른 그림은 /api/assets로 올리고 asset_id로만 명세·저장에 넣는다(data: 주소 없음).
+   - 발급(PLAN A28): 확인 창 -> POST /api/jobs -> 5초 간격 상태 조회 -> 다운로드 확인 화면(/d/…) 링크.
      비로그인이면 서버를 부르지 않는다(?product= 가 있을 때 공개 미리보기 한 장만 예외).
    화면에 넣는 모든 글자는 textContent로만 넣는다(innerHTML 금지). */
 (function () {
@@ -12,7 +14,10 @@
     apiBase: '', useServer: true, loginUrl: null, fontCss: null,
     autosaveDelayMs: 5000, autosaveMaxMs: 30000, retryMs: 15000,
     imageMaxBytes: 20000000, imageMaxPixels: 50000000, imageMaxSide: 10000,
-    textMaxLen: 200, historyMax: 60, historyMaxChars: 30000000
+    textMaxLen: 200, historyMax: 60, historyMaxChars: 30000000,
+    termsVersion: 'draft-0', termsText: null, termsUrl: null, contactUrl: null, pollMs: 5000, uploadTimeoutMs: 180000,
+    minUploadPpi: 150, bleedChoices: [0, 1, 2, 3], bleedMaxMm: 3, sizeMinPct: 10, sizeMaxPct: 2000, sizeMaxLongMm: 10000,
+    pageMaxMm: 5000, marksSlugMm: 5
   }, window.DS_CONFIG || {});
   var API = String(CFG.apiBase || '').replace(/\/+$/, '');
   var API_ORIGIN = location.origin;
@@ -867,7 +872,7 @@
     var strs = function (a) { return (Array.isArray(a) ? a : []).filter(function (x) { return typeof x === 'string' && x.length <= 100; }); };
     return { source: 'server', product_id: pid, w: size(d.w, 1000), h: size(d.h, 1000), layers: d.layers.slice(0, 2000),
       editable: { texts: strs(ed.texts), images: strs(ed.images) }, font_substituted: d.font_substituted === true,
-      trim_mm: d.trim_mm, sizes_mm: d.sizes_mm };
+      trim_mm: d.trim_mm, sizes_mm: d.sizes_mm, bleed_default_mm: d.bleed_default_mm };
   }
   function tplSrc(t) {
     if (t.source === 'sample') return function (s) { return safeImgSrc(s) ? s : null; };
@@ -911,6 +916,7 @@
   /* 템플릿 데이터 t로 캔버스를 다시 만든다 */
   function openTemplate(t) {
     lock = true;
+    issueW = null;
     var srcOf = tplSrc(t);
     return Promise.all(fontsOf(t.layers).map(loadFont)).then(function () {
       return Promise.all(t.layers.map(function (l) { return l && typeof l === 'object' ? buildLayerAsync(l, srcOf) : null; }));
@@ -928,7 +934,7 @@
       });
       list.forEach(function (o) { var k = (isText(o) ? 't:' : o.type + ':') + o.dsName; seen[k] = (seen[k] || 0) + 1; });
       tpl = { source: t.source, sample_id: t.sample_id || null, product_id: t.product_id, data: t,
-        texts: [], images: [], objs: {}, orig: {}, origImg: {}, base: {}, notes: {}, over: {} };
+        texts: [], images: [], objs: {}, orig: {}, origImg: {}, base: {}, notes: {}, over: {}, uploading: {}, lowPpi: {} };
       list.forEach(function (o) {
         canvas.add(o);
         var n = o.dsName;
@@ -1066,15 +1072,20 @@
       var cnt = document.createElement('span'); cnt.className = 'cnt';
       fh.appendChild(b); fh.appendChild(nm); fh.appendChild(cnt);
       var row = document.createElement('div'); row.className = 'row';
-      var btn = document.createElement('button'); btn.type = 'button'; btn.textContent = '그림 바꾸기';
-      btn.addEventListener('click', function () { selectSlot(n); pendingSlot = n; $('tpl-img').click(); });
+      var btn = document.createElement('button'); btn.type = 'button'; btn.textContent = '그림 바꾸기'; btn.className = 'pick';
+      btn.addEventListener('click', function () { pickSlotImage(n); });
       btn.addEventListener('focus', function () { selectSlot(n); });
       var rb = document.createElement('button'); rb.type = 'button'; rb.textContent = '원래대로';
-      rb.addEventListener('click', function () { setSlotImage(n, null, null).then(function () { snap(); }); });
+      rb.addEventListener('click', function () {
+        if (tpl.uploading[n]) return;
+        setSlotImage(n, null, null).then(function () { snap(); slotMsg(n, '', SLOT_HELP); updateSlotPpi(n); });
+      });
       row.appendChild(btn); row.appendChild(rb);
+      var prog = document.createElement('progress'); prog.className = 'up'; prog.max = 100; prog.value = 0; prog.hidden = true;
       var msg = document.createElement('p'); msg.className = 'msg';
-      msg.textContent = 'JPG·PNG, 20MB 이하. 칸을 채우도록 맞춥니다.';
-      li.appendChild(fh); li.appendChild(row); li.appendChild(msg);
+      msg.textContent = SLOT_HELP;
+      var ppi = document.createElement('p'); ppi.className = 'msg ppi'; ppi.hidden = true;
+      li.appendChild(fh); li.appendChild(row); li.appendChild(prog); li.appendChild(msg); li.appendChild(ppi);
       ol.appendChild(li);
     });
     if (!no) {
@@ -1087,16 +1098,14 @@
   $('tpl-img').addEventListener('change', function (e) {
     var f = e.target.files[0], n = pendingSlot;
     e.target.value = ''; pendingSlot = null;
-    if (!f || !n || mode !== 'template') return;
+    if (!f || !n || mode !== 'template' || !tpl || !tpl.objs[n]) return;
+    if (srv.on) { uploadSlot(n, f); return; }
+    /* 비로그인·서버 없음: 화면 미리보기만 (서버에 올리지 않으므로 명세·저장에 들어가지 않음) */
     readImage(f, IMG_TPL).then(function (data) { return setSlotImage(n, data, null); }).then(function () {
       snap();
-      var li = fieldLi(n);
-      if (li) {
-        var m = li.querySelector('.msg'); m.className = 'msg warn';
-        m.textContent = '화면 미리보기용입니다. 그림 업로드 연결(A27) 전이라 이 그림은 저장·인쇄 명세에 들어가지 않습니다.';
-      }
+      slotMsg(n, 'warn', '화면 미리보기만 합니다. 로그인하지 않아 그림을 서버에 올리지 않았으므로 이 그림은 저장·인쇄 명세에 들어가지 않습니다.');
       toast('그림을 바꿨습니다 (칸 채우기)');
-    }).catch(imgFail);
+    }).catch(function (err) { slotMsg(n, 'err', (err && err.message) || '그림을 읽지 못했습니다'); imgFail(err); });
   });
   /* 그림 칸에 그림 넣기 (src 없으면 원래 그림). 칸을 채우도록(cover) 맞추고 칸 밖은 잘라 낸다 */
   function setSlotImage(n, src, assetId) {
@@ -1135,7 +1144,7 @@
       var src = v.r ? (poolGet(v.r) || v.r) : assetPreview(v.a);
       return src ? setSlotImage(n, src, v.a) : null;
     });
-    return Promise.all(jobs).then(function () { lock = false; drawBoxes(); }, function () { lock = false; });
+    return Promise.all(jobs).then(function () { lock = false; drawBoxes(); updateAllSlots(); }, function () { lock = false; });
   }
   function assetPreview(id) {
     return SERVER && srv.on && ASSET_ID_RE.test(id || '') ? API + '/api/assets/' + encodeURIComponent(id) + '/preview' : null;
@@ -1207,7 +1216,9 @@
     tpl.texts.forEach(function (n) { if (tpl.over[n]) out.push({ name: n, code: 'overflow', msg: '글자가 칸을 넘칩니다' }); });
     tpl.images.forEach(function (n) {
       var o = tpl.objs[n];
-      if (o !== tpl.origImg[n] && !o.dsAssetId) out.push({ name: n, code: 'not_uploaded', msg: '업로드되지 않은 그림은 명세에 넣지 않습니다' });
+      if (tpl.uploading[n]) out.push({ name: n, code: 'uploading', msg: '그림을 올리는 중입니다' });
+      else if (o !== tpl.origImg[n] && !o.dsAssetId) out.push({ name: n, code: 'not_uploaded', msg: '업로드되지 않은 그림은 명세에 넣지 않습니다' });
+      else if (tpl.lowPpi[n]) out.push({ name: n, code: 'low_ppi', msg: '그림 해상도가 낮습니다 (약 ' + tpl.lowPpi[n] + 'ppi)' });
     });
     return out;
   }
@@ -1340,9 +1351,10 @@
       if (!im || tpl.images.indexOf(im.name) < 0 || !ASSET_ID_RE.test(im.asset_id || '')) { miss++; return null; }
       var src = assetPreview(im.asset_id);
       if (!src) { miss++; return null; }
-      return setSlotImage(im.name, src, im.asset_id).catch(function () { miss++; });
+      return setSlotImage(im.name, src, im.asset_id).then(function () { return fetchAssetInfo(im.asset_id); }).catch(function () { miss++; });
     });
     return Promise.all(jobs).then(function () {
+      updateAllSlots();
       if (miss) notice('miss', '저장된 편집 중 ' + miss + '개를 지금 템플릿에 적용하지 못했습니다.');
     });
   }
@@ -1406,7 +1418,7 @@
       return r.text().then(function (t) {
         var j = null;
         try { j = t ? JSON.parse(t) : null; } catch (e) { j = null; }
-        return { status: r.status, ok: r.ok, data: j };
+        return { status: r.status, ok: r.ok, data: j, retryAfter: r.headers.get('Retry-After') };
       });
     });
   }
@@ -1431,6 +1443,7 @@
       if (r.status === 200 && r.data && typeof r.data.sub === 'string') {
         srv.on = true; srv.me = r.data; srv.csrf = typeof r.data.csrf === 'string' ? r.data.csrf : cookie('ds_csrf');
         $('my-designs').hidden = false;
+        $('my-jobs').hidden = false;
         setStatus('idle');
       } else {
         if (r.status === 401) notice('login', '로그인이 만료되었습니다. 다시 로그인하면 서버에 저장됩니다. 지금은 브라우저에만 보관합니다.');
@@ -1446,6 +1459,7 @@
     srv.on = false; srv.dirty = false;
     clearTimeout(srv.timer); clearTimeout(srv.retry);
     $('my-designs').hidden = true;
+    $('my-jobs').hidden = true;
     notice('login', '로그인이 만료되었습니다. 다시 로그인하면 서버에 저장됩니다. 지금은 브라우저에만 보관합니다.');
     setStatus('local');
   }
@@ -1807,6 +1821,631 @@
   }
   $('guest-close').addEventListener('click', function () { $('guest').hidden = true; });
 
+  /* ---------- 그림 칸 업로드 (PLAN A27, D20) ---------- */
+  var SLOT_HELP = 'JPG·PNG, 20MB 이하. 칸을 채우도록 맞춥니다.';
+  var assetInfo = {};              // asset_id -> {w, h} (서버가 다시 인코딩한 인쇄용 사본의 화소 크기)
+  var imageEditsClosed = false;    // 서버가 그림 바꾸기 발급을 거부(400 image_edits_closed)한 적이 있음
+  function slotLi(n) { return fieldLi(n); }
+  function slotMsg(n, kind, text) {
+    var li = slotLi(n);
+    if (!li) return;
+    var m = li.querySelector('.msg:not(.ppi)');
+    m.className = 'msg' + (kind ? ' ' + kind : '');
+    m.textContent = text || '';
+  }
+  function slotProgress(n, p) {
+    var li = slotLi(n);
+    if (!li) return;
+    var pr = li.querySelector('progress.up');
+    if (p == null) { pr.hidden = true; return; }
+    pr.hidden = false; pr.value = Math.round(Math.max(0, Math.min(1, p)) * 100);
+  }
+  function imagesClosedNow() { return imageEditsClosed || !!(srv.me && srv.me.image_edits === false); }
+  function trimMm() {
+    var t = tpl && tpl.data && tpl.data.trim_mm;
+    return Array.isArray(t) && t.length === 2 && t.every(function (x) { return typeof x === 'number' && isFinite(x) && x > 0; }) ? t : null;
+  }
+  /* 출력 가로(mm): 발급 창에서 고른 값, 없으면 원본 재단 크기 */
+  var issueW = null;
+  function outWmm() { var t = trimMm(); return issueW || (t ? t[0] : null); }
+  /* 넣은 칸 기준 유효 해상도(ppi). 칸을 채우도록(cover) 맞추므로 짧은 쪽 배율이 기준 */
+  function slotPpi(n) {
+    var o = tpl.objs[n], orig = tpl.origImg[n];
+    if (o === orig || !o.dsAssetId) return null;
+    var a = assetInfo[o.dsAssetId], w = outWmm();
+    if (!a || !w) return null;
+    var k = Math.max(orig.getScaledWidth() / a.w, orig.getScaledHeight() / a.h);   // 템플릿 px / 그림 px
+    return 25.4 / (k * (w / W));
+  }
+  function updateSlotPpi(n) {
+    var li = slotLi(n);
+    if (!li || !tpl) return;
+    var el = li.querySelector('.ppi'), o = tpl.objs[n];
+    delete tpl.lowPpi[n];
+    el.className = 'msg ppi';
+    if (o === tpl.origImg[n] || !o.dsAssetId) { el.hidden = true; el.textContent = ''; return; }
+    el.hidden = false;
+    var v = slotPpi(n), w = outWmm();
+    if (v == null) {
+      el.textContent = w ? '그림 크기 정보를 받지 못해 해상도를 계산하지 못했습니다.' : '출력 크기를 알 수 없어 해상도를 계산하지 못했습니다.';
+      return;
+    }
+    var r = Math.round(v), base = ' (출력 가로 ' + fmtMm(w) + 'mm 기준)';
+    if (v < CFG.minUploadPpi) {
+      tpl.lowPpi[n] = r;
+      el.classList.add('warn');
+      el.textContent = '해상도가 낮습니다: 이 칸에서 약 ' + r + 'ppi' + base + '. ' + CFG.minUploadPpi +
+        'ppi보다 낮으면 인쇄물이 흐리거나 계단처럼 보일 수 있습니다. 더 큰 그림을 쓰거나 출력 크기를 줄여 보세요.';
+    } else {
+      el.textContent = '이 칸에서 유효 해상도 약 ' + r + 'ppi' + base + '.';
+    }
+  }
+  function updateAllSlots() {
+    if (mode !== 'template' || !tpl) return;
+    tpl.images.forEach(function (n) {
+      updateSlotPpi(n);
+      var o = tpl.objs[n];
+      if (o !== tpl.origImg[n] && o.dsAssetId && !tpl.uploading[n]) slotMsg(n, '', uploadedText(n));
+    });
+  }
+  function uploadedText(n) {
+    var a = assetInfo[tpl.objs[n].dsAssetId];
+    return '올린 그림' + (a ? ' ' + a.w + '×' + a.h + 'px' : '') + ' · 저장과 인쇄 명세에 들어갑니다.' +
+      (imagesClosedNow() ? ' 다만 지금은 서버 설정상 그림을 바꾼 인쇄 파일은 만들 수 없습니다(글자만 바꾼 발급은 가능).' : '');
+  }
+  function fmtMm(v) { return String(Math.round(v * 10) / 10); }
+  function fetchAssetInfo(id) {
+    if (assetInfo[id] || !srv.on) return Promise.resolve();
+    return api('GET', '/api/assets/' + encodeURIComponent(id)).then(function (r) {
+      if (r.status === 200 && r.data && r.data.w > 0 && r.data.h > 0) assetInfo[id] = { w: Number(r.data.w), h: Number(r.data.h) };
+    }, function () { /* 해상도 표시만 못 함 */ });
+  }
+  /* 처음 올릴 때 권리 확인 (D20). 이 브라우저에서 회원별로 한 번 */
+  function rightsKey() { return 'ds-rights-v1:' + (srv.me && srv.me.sub ? srv.me.sub : ''); }
+  var rightsMem = false;
+  function rightsOk() {
+    if (rightsMem) return true;
+    try { return !!localStorage.getItem(rightsKey()); } catch (e) { return false; }
+  }
+  var askRights = (function () {
+    var dlg = $('dlg-rights'), resolver = null;
+    function done(v) {
+      if (dlg.open) dlg.close();
+      if (v) { rightsMem = true; try { localStorage.setItem(rightsKey(), String(Date.now())); } catch (e) { /* 이번 창에서만 기억 */ } }
+      var r = resolver; resolver = null; if (r) r(v);
+    }
+    $('rights-check').addEventListener('change', function () { $('rights-yes').disabled = !$('rights-check').checked; });
+    $('rights-yes').addEventListener('click', function () { if ($('rights-check').checked) done(true); });
+    $('rights-no').addEventListener('click', function () { done(false); });
+    dlg.addEventListener('cancel', function (e) { e.preventDefault(); done(false); });
+    return function () {
+      return new Promise(function (res) {
+        resolver = res;
+        $('rights-check').checked = false; $('rights-yes').disabled = true;
+        dlg.showModal();
+      });
+    };
+  })();
+  function pickSlotImage(n) {
+    if (!tpl || !tpl.objs[n] || tpl.uploading[n]) return;
+    selectSlot(n);
+    var go = function () { pendingSlot = n; $('tpl-img').click(); };
+    if (srv.on && !rightsOk()) { askRights().then(function (ok) { if (ok) go(); }); return; }
+    go();
+  }
+  function uploadAsset(file, onProgress) {
+    return new Promise(function (res, rej) {
+      var x = new XMLHttpRequest();
+      x.open('POST', API + '/api/assets');
+      x.withCredentials = CROSS;
+      x.timeout = CFG.uploadTimeoutMs;
+      x.setRequestHeader('Accept', 'application/json');
+      x.setRequestHeader('Content-Type', /^image\/(png|jpeg)$/.test(file.type) ? file.type : 'application/octet-stream');
+      x.setRequestHeader('X-CSRF-Token', srv.csrf || cookie('ds_csrf'));
+      x.upload.onprogress = function (e) { if (e.lengthComputable && e.total) onProgress(e.loaded / e.total); };
+      x.onload = function () {
+        var j = null;
+        try { j = x.responseText ? JSON.parse(x.responseText) : null; } catch (e) { j = null; }
+        res({ status: x.status, data: j });
+      };
+      x.onerror = function () { rej(userErr('네트워크 오류로 그림을 올리지 못했습니다. 연결을 확인하고 다시 시도하세요.')); };
+      x.ontimeout = function () { rej(userErr('그림을 올리는 시간이 너무 오래 걸려 멈췄습니다. 다시 시도하세요.')); };
+      x.send(file);
+    });
+  }
+  function uploadSlot(n, f) {
+    if (!rightsOk()) { askRights().then(function (ok) { if (ok) uploadSlot(n, f); }); return; }
+    tpl.uploading[n] = true;
+    slotMsg(n, '', '그림 확인 중…');
+    var t = tpl;
+    checkImageFile(f, IMG_TPL).then(function () {
+      slotProgress(n, 0);
+      slotMsg(n, '', '올리는 중… 0%');
+      return uploadAsset(f, function (p) {
+        slotProgress(n, p);
+        slotMsg(n, '', p >= 1 ? '서버에서 그림을 확인하는 중…' : '올리는 중… ' + Math.round(p * 100) + '%');
+      });
+    }, function (e) { throw userErr(e.message || '그림을 읽지 못했습니다'); }).then(function (r) {
+      if ((r.status === 201 || r.status === 200) && r.data && typeof r.data.asset_id === 'string' && ASSET_ID_RE.test(r.data.asset_id)) {
+        var id = r.data.asset_id;
+        if (r.data.w > 0 && r.data.h > 0) assetInfo[id] = { w: Number(r.data.w), h: Number(r.data.h) };
+        if (t !== tpl) return;   // 그 사이 다른 템플릿을 열었음
+        return setSlotImage(n, assetPreview(id), id).then(function () {
+          tpl.uploading[n] = false;
+          snap();
+          slotMsg(n, '', uploadedText(n));
+          updateSlotPpi(n);
+          toast('그림을 올리고 칸에 넣었습니다');
+        }, function () { throw userErr('그림은 올렸지만 미리보기를 불러오지 못했습니다. 다시 시도하세요.'); });
+      }
+      if (r.status === 401) { loggedOut(); throw userErr('로그인이 만료되어 그림을 올리지 못했습니다. 다시 로그인해 주세요.'); }
+      if (r.status === 403) throw userErr('보안 확인에 실패해 그림을 올리지 못했습니다. 페이지를 새로 고친 뒤 다시 시도하세요. (403)');
+      throw userErr('서버가 그림을 받지 않았습니다: ' + serverMsg(r, '알 수 없는 이유'));
+    }).catch(function (e) {
+      if (t !== tpl) return;
+      slotMsg(n, 'err', (e && e.userMsg) || '그림을 올리지 못했습니다');
+      toast((e && e.userMsg) || '그림을 올리지 못했습니다');
+    }).then(function () {
+      if (t !== tpl) return;
+      tpl.uploading[n] = false;
+      slotProgress(n, null);
+    });
+  }
+
+  /* ---------- 발급 화면 (PLAN A28) ---------- */
+  var JOB_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+  var DL_RE = /^\/d\/[A-Za-z0-9_.-]{8,600}$/;
+  var TERMINAL = { ready: 1, downloaded: 1, expired: 1, failed: 1, hold: 1 };
+  var STATE_KO = { queued: '대기 중', rendering: '만드는 중', reissue_queued: '재발급 준비 중', ready: '완료', downloaded: '완료 (받은 적 있음)',
+    expired: '기간 지남', failed: '만들지 못함', hold: '보류됨' };
+  var iss = { job: null, timer: null, spec: null, busy: false };
+  function safeLink(u) {
+    if (typeof u !== 'string') return null;
+    if (/^https:\/\/[^\s"'<>\\]+$/i.test(u)) return u;
+    if (/^\/(?!\/)[^\s"'<>\\]*$/.test(u)) return u;
+    return null;
+  }
+  function pane(name) {
+    ['iss-form', 'iss-job', 'iss-stop'].forEach(function (id) { $(id).hidden = id !== name; });
+  }
+  function linkBtn(label, href, primary) {
+    var a = document.createElement('a');
+    a.className = 'btn' + (primary ? '' : ' sub'); a.textContent = label; a.href = href;
+    a.target = '_blank'; a.rel = 'noopener noreferrer';
+    return a;
+  }
+  function contactAction() {
+    var u = safeLink(CFG.contactUrl);
+    return u ? linkBtn('문의하기', u, false) : null;
+  }
+  function mkLi(text, cls) { var e = document.createElement('li'); e.textContent = text; if (cls) e.className = cls; return e; }
+  function stopScreen(title, text, actions) {
+    stopPolling();
+    $('stop-title').textContent = title;
+    $('stop-text').textContent = text || '';
+    var box = $('stop-actions'); box.textContent = '';
+    (actions || []).forEach(function (a) { if (a) box.appendChild(a); });
+    box.appendChild(btn('닫기', closeIssue));
+    pane('iss-stop');
+    var d = $('dlg-issue'); if (!d.open) d.showModal();
+  }
+  function closeIssue() { stopPolling(); var d = $('dlg-issue'); if (d.open) d.close(); }
+  $('iss-close').addEventListener('click', closeIssue);
+  $('iss-cancel').addEventListener('click', closeIssue);
+  $('dlg-issue').addEventListener('close', stopPolling);
+
+  /* 규격 목록: 카탈로그 sizes_mm + 직접 입력 (세로는 원본 비율, D12) */
+  function sizeOptions() {
+    var t = trimMm(), out = [], seen = {};
+    if (!t) return out;
+    var add = function (w, label) { var k = fmtMm(w); if (seen[k]) return; seen[k] = 1; out.push({ w: w, label: label }); };
+    add(t[0], '원본 크기 ' + fmtMm(t[0]) + ' × ' + fmtMm(t[1]) + ' mm');
+    (Array.isArray(tpl.data.sizes_mm) ? tpl.data.sizes_mm : []).slice(0, 30).forEach(function (s) {
+      if (Array.isArray(s) && typeof s[0] === 'number' && s[0] > 0) add(s[0], fmtMm(s[0]) + ' × ' + fmtMm(s[0] * t[1] / t[0]) + ' mm');
+    });
+    return out;
+  }
+  function bleedDefault() {
+    var b = tpl.data.bleed_default_mm;
+    return typeof b === 'number' && b >= 0 && b <= CFG.bleedMaxMm ? b : 0;
+  }
+  function sizeCheck() {
+    var t = trimMm();
+    if (!t) return { ok: true, w: null };
+    var custom = $('iss-size').value === 'custom';
+    var w = custom ? parseFloat($('iss-w').value) : parseFloat($('iss-size').value);
+    var h = w * t[1] / t[0];
+    $('iss-hout').textContent = w > 0 ? fmtMm(h) : '-';
+    var lo = t[0] * CFG.sizeMinPct / 100, hi = t[0] * CFG.sizeMaxPct / 100;
+    var extra = 2 * Number($('iss-bleed').value || 0) + ($('iss-marks').checked ? 2 * CFG.marksSlugMm : 0);
+    var longSide = Math.max(w, h), maxLong = Math.min(CFG.sizeMaxLongMm, CFG.pageMaxMm - extra);
+    if (!(w > 0) || !isFinite(w)) return { ok: false, msg: '가로 크기(mm)를 입력하세요.' };
+    if (w < lo - 1e-6 || w > hi + 1e-6) return { ok: false, msg: '가로는 ' + fmtMm(lo) + '~' + fmtMm(hi) + 'mm 사이로 고를 수 있습니다.' };
+    if (longSide > maxLong + 1e-6) return { ok: false, msg: '긴 변이 ' + fmtMm(maxLong) + 'mm를 넘어 한 장의 PDF로 만들 수 없습니다' + (extra ? ' (도련·재단선 여백 포함)' : '') + '.' };
+    return { ok: true, w: Math.round(w * 1000) / 1000, h: h };
+  }
+  function issueSpec() {
+    if (mode !== 'template' || !tpl) return null;
+    var s = getSpec(), sc = sizeCheck();
+    if (sc.w) s.size = { w_mm: sc.w };
+    s.print = { bleed_mm: Number($('iss-bleed').value || 0), marks: !!$('iss-marks').checked };
+    s.terms_version = String(CFG.termsVersion || '');
+    return s;
+  }
+  function renderSummary() {
+    var ul = $('iss-summary'); ul.textContent = '';
+    var ed = getEdits();
+    $('iss-pid').textContent = '· 상품 ' + tpl.product_id;
+    ed.texts.forEach(function (t) {
+      var v = t.text.replace(/\s+/g, ' ');
+      ul.appendChild(mkLi('글자 "' + t.name + '" → "' + (cpLen(v) > 60 ? Array.from(v).slice(0, 60).join('') + '…' : v) + '"'));
+    });
+    ed.images.forEach(function (im) {
+      var a = assetInfo[im.asset_id], low = tpl.lowPpi[im.name];
+      ul.appendChild(mkLi('그림 "' + im.name + '" → 올린 그림' + (a ? ' ' + a.w + '×' + a.h + 'px' : '') +
+        (low ? ' · 해상도 약 ' + low + 'ppi (' + CFG.minUploadPpi + 'ppi 미만, 흐리게 인쇄될 수 있음)' : ''), low ? 'warn' : ''));
+    });
+    getEditIssues().forEach(function (i) {
+      if (i.code === 'not_uploaded') ul.appendChild(mkLi('그림 "' + i.name + '": 서버에 올리지 않은 그림이라 원본 그림으로 만듭니다.', 'warn'));
+      if (i.code === 'overflow') ul.appendChild(mkLi('글자 "' + i.name + '": 칸을 넘칩니다. 글자를 줄여야 만들 수 있습니다.', 'err'));
+      if (i.code === 'uploading') ul.appendChild(mkLi('그림 "' + i.name + '": 아직 올리는 중입니다.', 'err'));
+    });
+    if (!ed.texts.length && !ed.images.length) ul.appendChild(mkLi('바꾼 칸이 없습니다. 원본 그대로 만듭니다.'));
+  }
+  function renderNotes() {
+    var ul = $('iss-notes'); ul.textContent = '';
+    ul.appendChild(mkLi('화면의 색은 모니터에 따라 실제 인쇄물과 다르게 보일 수 있습니다.'));
+    ul.appendChild(mkLi('자동 검사는 참고용이며 인쇄소의 파일 확인을 대신하지 않습니다. 인쇄 전에 인쇄소에서 파일을 확인받으세요.'));
+    ul.appendChild(mkLi('완료되면 다운로드 확인 화면에서 받습니다. 받을 수 있는 기간과 횟수는 완료 화면에 표시됩니다.'));
+    if (tpl.data.font_substituted) ul.appendChild(mkLi('이 상품의 원본 글꼴 일부가 대체 글꼴로 인쇄됩니다.', 'warn'));
+    if (fontsFailed) ul.appendChild(mkLi('웹 글꼴을 불러오지 못해 편집기 화면의 글자 모양이 인쇄 결과와 다를 수 있습니다.', 'warn'));
+    if (!trimMm()) ul.appendChild(mkLi('이 상품은 크기 정보가 없어 원본 크기로만 만들 수 있습니다.'));
+  }
+  function renderQuota() {
+    var me = srv.me || {}, qd = me.quota, el = $('iss-quota'), tier = $('iss-tier');
+    tier.className = 'msg'; tier.textContent = '';
+    if (me.can_issue === false) {
+      el.textContent = '';
+      tier.classList.add('err');
+      tier.textContent = '지금 회원 등급' + (typeof me.tier === 'string' ? '(' + me.tier.slice(0, 20) + ')' : '') +
+        '으로는 인쇄 파일을 만들 수 없습니다. 편집과 저장은 계속할 수 있습니다.';
+      return { block: true, hideSubmit: true };
+    }
+    if (qd && typeof qd === 'object') {
+      el.textContent = '이번 달 남은 발급 ' + qd.month_left + '건 (한도 ' + qd.month_limit + '건) · 오늘 남은 발급 ' + qd.day_left + '건 (한도 ' + qd.day_limit + '건)';
+      if (qd.month_left <= 0 || qd.day_left <= 0) {
+        tier.classList.add('err');
+        tier.textContent = qd.month_left <= 0 ? '이번 달 발급 한도를 모두 썼습니다.' : '오늘 발급 한도를 모두 썼습니다. 내일 다시 만들 수 있습니다.';
+        return { block: true };
+      }
+    } else el.textContent = '남은 발급 건수를 확인하지 못했습니다. 요청하면 서버가 한도를 확인합니다.';
+    if (me.tier_fresh === false) tier.textContent = '만들기를 누르면 회원 등급을 다시 확인해야 할 수 있습니다.';
+    return { block: false };
+  }
+  var formState = { block: false };
+  function refreshSubmit() {
+    if (!tpl) return;
+    var sc = sizeCheck(), msg = $('iss-size-msg');
+    msg.className = 'msg' + (sc.ok ? '' : ' err'); msg.textContent = sc.ok ? '' : sc.msg;
+    if (sc.ok && sc.w && sc.w !== issueW) { issueW = sc.w; updateAllSlots(); renderSummary(); }
+    var issues = getEditIssues().filter(function (i) { return i.code === 'overflow' || i.code === 'uploading'; });
+    var b = $('iss-submit');
+    b.hidden = !!formState.hideSubmit;
+    b.disabled = iss.busy || formState.block || !sc.ok || issues.length > 0 || !$('iss-agree').checked;
+  }
+  ['iss-size', 'iss-w', 'iss-bleed', 'iss-marks', 'iss-agree'].forEach(function (id) {
+    $(id).addEventListener(id === 'iss-w' ? 'input' : 'change', function () {
+      if (id === 'iss-size') {
+        var c = $('iss-size').value === 'custom';
+        $('iss-custom').hidden = !c;
+        if (c && !$('iss-w').value) $('iss-w').value = fmtMm(outWmm() || 0);
+      }
+      refreshSubmit();
+    });
+  });
+  function buildForm() {
+    var sel = $('iss-size'); sel.textContent = '';
+    var opts = sizeOptions(), cur = outWmm();
+    opts.forEach(function (o) { var e = document.createElement('option'); e.value = String(o.w); e.textContent = o.label; sel.appendChild(e); });
+    if (opts.length) {
+      var c = document.createElement('option'); c.value = 'custom'; c.textContent = '직접 입력 (가로 mm)'; sel.appendChild(c);
+      var hit = opts.filter(function (o) { return cur && Math.abs(o.w - cur) < 1e-6; })[0];
+      sel.value = hit ? String(hit.w) : 'custom';
+      $('iss-w').value = cur ? fmtMm(cur) : '';
+      $('iss-custom').hidden = !!hit;
+    } else {
+      var e = document.createElement('option'); e.value = ''; e.textContent = '원본 크기'; sel.appendChild(e);
+      $('iss-custom').hidden = true;
+    }
+    sel.disabled = !opts.length;
+    var bs = $('iss-bleed'), prev = bs.value; bs.textContent = '';
+    var choices = (Array.isArray(CFG.bleedChoices) ? CFG.bleedChoices : [0]).filter(function (v) { return typeof v === 'number' && v >= 0 && v <= CFG.bleedMaxMm; });
+    var def = bleedDefault();
+    if (choices.indexOf(def) < 0) choices.push(def);
+    choices.sort(function (a, b) { return a - b; }).forEach(function (v) {
+      var o = document.createElement('option'); o.value = String(v); o.textContent = v + 'mm' + (v === def ? ' (상품 기본값)' : ''); bs.appendChild(o);
+    });
+    bs.value = iss.keepOpts && prev !== '' ? prev : String(def);
+    if (!iss.keepOpts) $('iss-marks').checked = false;
+    var tt = $('iss-terms'); tt.textContent = '';
+    tt.appendChild(document.createTextNode(typeof CFG.termsText === 'string' && CFG.termsText ? CFG.termsText :
+      '[약관 본문 자리 표시 — 사용 범위(등급·라이선스별 범위, 재배포·재판매 금지, 구독 종료 후 처리), 결제·환불, 회원이 올린 그림의 책임 등 ' +
+      '실제 문구는 사용자와 법률 검토로 확정해야 합니다(B05, D18). 확정 전에는 이 자리 표시를 실제 서비스에 게시하지 마세요.]'));
+    var tu = safeLink(CFG.termsUrl);
+    if (tu) { tt.appendChild(document.createElement('br')); tt.appendChild(linkBtn('약관 전문 보기', tu, false)); }
+    $('iss-terms-ver').textContent = String(CFG.termsVersion || '');
+    $('iss-agree').checked = false;
+    renderSummary(); renderNotes();
+    formState = renderQuota();
+    refreshSubmit();
+  }
+  function openIssue() {
+    if (mode !== 'template' || !tpl) return;
+    var d = $('dlg-issue');
+    if (!srv.on) {
+      var lu = safeLink(CFG.loginUrl);
+      stopScreen('로그인한 회원만 인쇄 파일을 만들 수 있습니다', '로그인한 뒤 이 템플릿을 다시 열어 주세요. 지금 편집한 내용은 이 브라우저에 보관됩니다.',
+        [lu ? linkBtn('로그인', lu, true) : null]);
+      return;
+    }
+    iss.keepOpts = false;
+    pane('iss-form');
+    $('iss-msg').className = 'iss-msg'; $('iss-msg').textContent = '확인 중…';
+    $('iss-submit').disabled = true;
+    if (!d.open) d.showModal();
+    /* 발급 전에 저장되지 않은 변경을 먼저 저장 (PLAN A28) */
+    var pre = srv.dirty ? flushSave() : Promise.resolve();
+    pre.then(function () {
+      return api('GET', '/api/me').then(function (r) {
+        if (r.status === 200 && r.data && typeof r.data.sub === 'string') { srv.me = r.data; if (typeof r.data.csrf === 'string') srv.csrf = r.data.csrf; return true; }
+        if (r.status === 401) { loggedOut(); stopScreen('로그인이 만료되었습니다', '다시 로그인한 뒤 인쇄 파일을 만들 수 있습니다. 편집 내용은 이 브라우저에 보관됩니다.'); return false; }
+        return true;   // 회원 정보를 못 받아도 요청은 서버가 다시 판단
+      }, function () { return true; });
+    }).then(function (go) {
+      if (!go || !d.open) return;
+      buildForm();
+      var m = $('iss-msg');
+      if (srv.dirty || srv.conflict) {
+        m.className = 'iss-msg warn';
+        m.textContent = '디자인을 서버에 저장하지 못했습니다(' + (STATUS[$('save-status').dataset.state] || '') + '). 인쇄 파일은 지금 화면의 내용으로 만들어집니다.';
+      } else { m.className = 'iss-msg'; m.textContent = srv.designId ? '디자인이 저장되었습니다. 아래 내용을 확인하고 만들기를 누르세요.' : ''; }
+    });
+  }
+  $('issue').addEventListener('click', openIssue);
+  $('iss-submit').addEventListener('click', function () {
+    if ($('iss-submit').disabled) return;
+    submitJob(issueSpec());
+  });
+  function retryAt(r) {
+    var s = parseInt(r.retryAfter || (r.data && r.data.retry_after) || '', 10);
+    if (!(s > 0)) return '';
+    if (s < 120) return ' ' + s + '초 뒤에 다시 시도할 수 있습니다.';
+    return ' 다시 만들 수 있는 때: ' + fmtTime(Date.now() + s * 1000) + ' 무렵.';
+  }
+  function submitJob(spec) {
+    if (!spec || iss.busy) return;
+    iss.busy = true; iss.spec = spec;
+    refreshSubmit();
+    $('iss-msg').className = 'iss-msg'; $('iss-msg').textContent = '요청을 보내는 중…';
+    api('POST', '/api/jobs', spec).then(function (r) {
+      var d = r.data || {}, code = d.code, msg = serverMsg(r, '');
+      if ((r.status === 201 || r.status === 200) && typeof d.id === 'string' && JOB_RE.test(d.id)) {
+        rememberJob(d.id, spec.product_id);
+        showJob(d.id, d.duplicate === true ?
+          '같은 내용으로 10분 안에 이미 요청한 작업이 있어 새로 접수하지 않고 그 작업을 보여 드립니다. 발급 건수는 줄지 않았습니다.' :
+          '접수되었습니다.' + (typeof d.month_left === 'number' ? ' 이번 달 남은 발급 ' + d.month_left + '건.' : ''));
+        return;
+      }
+      if (r.status === 401 && code === 'tier_recheck') {
+        var ru = safeLink(d.recheck_url || (srv.me && srv.me.recheck_url));
+        stopScreen('회원 등급을 다시 확인해야 합니다', msg + ' 확인을 마치고 돌아오면 저장된 디자인에서 다시 만들 수 있습니다.',
+          [ru ? linkBtn('등급 다시 확인하기', ru, true) : null]);
+        return;
+      }
+      if (r.status === 401) { loggedOut(); stopScreen('로그인이 필요합니다', '로그인이 만료되었습니다. 다시 로그인한 뒤 만들어 주세요.'); return; }
+      if (r.status === 403 && code === 'tier_forbidden') {
+        stopScreen('이 회원 등급으로는 인쇄 파일을 만들 수 없습니다', msg + ' 편집과 저장은 계속할 수 있습니다.'); return;
+      }
+      if (r.status === 403) { stopScreen('보안 확인에 실패했습니다', '페이지를 새로 고친 뒤 다시 시도해 주세요. ' + msg); return; }
+      if (r.status === 429 && (code === 'month_limit' || code === 'day_limit')) {
+        stopScreen(code === 'month_limit' ? '이번 달 발급 한도를 모두 썼습니다' : '오늘 발급 한도를 모두 썼습니다', msg + '.' + retryAt(r)); return;
+      }
+      if (r.status === 429 && code === 'active_limit') {
+        stopScreen('처리 중인 작업이 많습니다', msg + '. 앞의 작업이 끝난 뒤 다시 시도해 주세요.', [btn('내 작업함 보기', function () { closeIssue(); openJobs(); })]); return;
+      }
+      if (r.status === 429) {
+        stopScreen('요청이 너무 잦습니다', msg + '.' + retryAt(r), [btn('다시 시도', function () { openIssue(); })]); return;
+      }
+      if (r.status === 400 && code === 'image_edits_closed') {
+        imageEditsClosed = true; updateAllSlots();
+        stopScreen('그림을 바꾼 인쇄 파일은 아직 만들 수 없습니다',
+          '지금 서버 설정에서는 회원이 올린 그림을 넣은 인쇄 파일을 받지 않습니다. 그림 칸을 원래대로 돌리면 글자만 바꾼 인쇄 파일을 만들 수 있습니다. 올린 그림은 디자인에 그대로 남습니다.',
+          [btn('그림 칸을 원래대로 돌리고 다시 보기', function () { resetImageSlots().then(openIssue); }, 'primary')]);
+        return;
+      }
+      if (r.status === 404 && code === 'asset_not_found') {
+        stopScreen('올린 그림을 서버에서 찾을 수 없습니다', '그림 칸의 그림을 다시 올린 뒤 만들어 주세요. ' + msg); return;
+      }
+      if (r.status >= 400 && r.status < 500) { stopScreen('요청을 받지 않았습니다', msg || ('(' + r.status + ')')); return; }
+      stopScreen('접수하지 못했습니다', '서버에 문제가 있어 접수하지 못했습니다. ' + msg, [btn('다시 시도', function () { iss.busy = false; submitJob(spec); }, 'primary')]);
+    }, function () {
+      stopScreen('접수하지 못했습니다', '서버에 연결하지 못했습니다. 연결을 확인하고 다시 시도하세요. 같은 내용을 다시 보내도 10분 안이면 한 건으로 처리됩니다.',
+        [btn('다시 시도', function () { iss.busy = false; submitJob(spec); }, 'primary')]);
+    }).then(function () { iss.busy = false; });
+  }
+  function resetImageSlots() {
+    if (!tpl) return Promise.resolve();
+    return Promise.all(tpl.images.map(function (n) { return setSlotImage(n, null, null); })).then(function () {
+      snap(); tpl.images.forEach(function (n) { slotMsg(n, '', SLOT_HELP); updateSlotPpi(n); });
+    });
+  }
+
+  /* 작업 상태: 5초 간격 조회 (창을 닫으면 멈추고, 내 작업함에서 다시 열면 이어서) */
+  function stopPolling() { clearTimeout(iss.timer); iss.timer = null; }
+  function showJob(id, note) {
+    stopPolling();
+    iss.job = id;
+    $('job-id').textContent = id;
+    $('job-pid').textContent = '';
+    $('job-state').textContent = '상태 확인 중…'; $('job-detail').textContent = ''; $('job-note').textContent = note || '';
+    $('job-actions').textContent = '';
+    $('job-steps').removeAttribute('data-at');
+    pane('iss-job');
+    var d = $('dlg-issue'); if (!d.open) d.showModal();
+    pollJob(id);
+  }
+  function pollJob(id) {
+    if (iss.job !== id || !$('dlg-issue').open) return;
+    api('GET', '/api/jobs/' + encodeURIComponent(id)).then(function (r) {
+      if (iss.job !== id) return;
+      if (r.status === 200 && r.data && typeof r.data.status === 'string') { renderJob(r.data); return; }
+      if (r.status === 401) { loggedOut(); jobScreen('로그인이 만료되었습니다', '다시 로그인하면 "내 작업함"에서 이어 볼 수 있습니다.', []); return; }
+      if (r.status === 404) { forgetJob(id); jobScreen('작업을 찾을 수 없습니다', '지워졌거나 다른 회원의 작업입니다.', []); return; }
+      jobScreen(null, '상태를 확인하지 못했습니다. 잠시 뒤 다시 확인합니다. ' + serverMsg(r, ''), null);
+      schedulePoll(id);
+    }, function () {
+      if (iss.job !== id) return;
+      jobScreen(null, '연결이 끊겨 상태를 확인하지 못했습니다. 잠시 뒤 다시 확인합니다.', null);
+      schedulePoll(id);
+    });
+  }
+  function schedulePoll(id) {
+    clearTimeout(iss.timer);
+    iss.timer = setTimeout(function () { pollJob(id); }, Math.max(200, Number(CFG.pollMs) || 5000));
+  }
+  function jobScreen(state, detail, actions) {
+    if (state != null) $('job-state').textContent = state;
+    $('job-detail').textContent = detail || '';
+    if (actions) { var box = $('job-actions'); box.textContent = ''; actions.forEach(function (a) { if (a) box.appendChild(a); }); }
+  }
+  function renderJob(d) {
+    var st = d.status, id = iss.job;
+    if (typeof d.issue_id === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(d.issue_id)) $('job-id').textContent = d.issue_id;
+    var steps = $('job-steps');
+    steps.setAttribute('data-at', st === 'queued' || st === 'reissue_queued' ? 'queued' : st === 'rendering' ? 'rendering' : 'done');
+    steps.setAttribute('data-status', STATE_KO[st] ? st : 'unknown');
+    var err = typeof d.error === 'string' && d.error ? d.error.slice(0, 300) : '';
+    var ca = contactAction();
+    var help = '문의할 때 발급번호 ' + $('job-id').textContent + '를 알려 주세요.';
+    if (st === 'queued') {
+      jobScreen('대기 중' + (typeof d.ahead === 'number' && d.ahead >= 0 ? ' (앞에 ' + d.ahead + '건)' : ''),
+        '차례가 되면 자동으로 만들기 시작합니다. 이 창을 닫아도 "내 작업함"에서 이어 볼 수 있습니다.', []);
+    } else if (st === 'rendering') {
+      jobScreen('만드는 중', '인쇄 파일을 만들고 자동 검사를 하는 중입니다. 이 창을 닫아도 "내 작업함"에서 이어 볼 수 있습니다.', []);
+    } else if (st === 'reissue_queued') {
+      jobScreen('재발급 준비 중', '받을 수 있는 새 링크를 준비하고 있습니다.', []);
+    } else if (st === 'ready' || st === 'downloaded') {
+      var used = typeof d.downloads === 'number' && typeof d.max_downloads === 'number';
+      var spent = used && d.downloads >= d.max_downloads;
+      var url = typeof d.download_url === 'string' && DL_RE.test(d.download_url) ? API + d.download_url : null;
+      var detail = (typeof d.expires === 'string' ? '받을 수 있는 기한: ' + d.expires.slice(0, 40) + ' · ' : '') +
+        (used ? '받은 횟수 ' + d.downloads + '/' + d.max_downloads + '회' : '');
+      if (spent) {
+        var ra = reissueActions(d);
+        jobScreen('받기 횟수를 모두 썼습니다', detail + '. ' + ra.text, ra.actions);
+      } else {
+        jobScreen('완료', detail + (url ? '. 아래 단추로 다운로드 확인 화면을 열고, 그 화면의 단추를 눌러야 파일을 받습니다(그때 받은 횟수가 늘어납니다).' : ''),
+          [url ? linkBtn('다운로드 화면 열기', url, true) : null]);
+        if (!url) $('job-detail').textContent = detail + ' 다운로드 주소를 받지 못했습니다. 잠시 뒤 다시 열어 보세요.';
+      }
+    } else if (st === 'expired') {
+      var rb = reissueActions(d);
+      jobScreen('받을 수 있는 기간이 지났습니다', '발급한 파일의 받기 기간이 끝났습니다. ' + rb.text, rb.actions);
+    } else if (st === 'failed') {
+      jobScreen('만들지 못했습니다', (err ? '사유: ' + err + '. ' : '사유가 기록되지 않았습니다. ') + '실패한 요청은 발급 건수에 세지 않습니다. ' + help,
+        [btn('다시 만들기', function () { openIssue(); }, 'primary'), ca]);
+    } else if (st === 'hold') {
+      jobScreen('보류되었습니다', (err ? '사유: ' + err + '. ' : '') + '자동 검사에서 확인이 필요한 항목이 있어 멈췄습니다. 내용을 고쳐 다시 만들거나 문의해 주세요. ' + help,
+        [btn('편집으로 돌아가기', closeIssue), ca]);
+    } else {
+      jobScreen('알 수 없는 상태', '', []);
+    }
+    if (!TERMINAL[st]) schedulePoll(id); else stopPolling();
+  }
+  function reissueActions(d) {
+    var left = typeof d.reissue_left === 'number' ? d.reissue_left : 0;
+    if (left > 0) {
+      return { text: '무료 재발급이 ' + left + '회 남았습니다(같은 파일로 새 받기 기간을 받습니다).',
+        actions: [btn('재발급 요청', function () { requestReissue(iss.job); }, 'primary')] };
+    }
+    return { text: '무료 재발급 기간이나 횟수가 지났습니다. 새로 만들면 발급 1건으로 셉니다.',
+      actions: [btn('새로 만들기', function () { openIssue(); }, 'primary')] };
+  }
+  function requestReissue(id) {
+    api('POST', '/api/jobs/' + encodeURIComponent(id) + '/reissue', {}).then(function (r) {
+      if (iss.job !== id) return;
+      if (r.status === 202 || r.status === 200) { $('job-note').textContent = '재발급을 요청했습니다.'; renderJob({ status: 'reissue_queued', issue_id: r.data && r.data.issue_id }); return; }
+      if (r.status === 401) { loggedOut(); jobScreen(null, '로그인이 만료되었습니다. 다시 로그인한 뒤 시도하세요.', []); return; }
+      var code = r.data && r.data.code;
+      jobScreen(null, serverMsg(r, '재발급하지 못했습니다') + (r.status === 429 ? '.' + retryAt(r) : ''),
+        code === 'new_issue' ? [btn('새로 만들기', function () { openIssue(); }, 'primary')] : [btn('상태 다시 보기', function () { pollJob(id); })]);
+    }, function () { jobScreen(null, '서버에 연결하지 못했습니다. 다시 시도하세요.', null); });
+  }
+
+  /* 내 작업함: 이 브라우저에서 요청한 작업(회원별) + 사이트 알림에 나온 작업 */
+  var JOBS_KEY = 'ds-jobs-v1';
+  function localJobs() {
+    var all = {};
+    try { all = JSON.parse(localStorage.getItem(JOBS_KEY) || '{}') || {}; } catch (e) { all = {}; }
+    var me = srv.me && srv.me.sub, list = me && Array.isArray(all[me]) ? all[me] : [];
+    return list.filter(function (j) { return j && JOB_RE.test(j.id || ''); });
+  }
+  function saveJobs(list) {
+    var me = srv.me && srv.me.sub;
+    if (!me) return;
+    try {
+      var all = JSON.parse(localStorage.getItem(JOBS_KEY) || '{}') || {};
+      all[me] = list.slice(0, 30);
+      localStorage.setItem(JOBS_KEY, JSON.stringify(all));
+    } catch (e) { /* 저장 못 하면 이번 창에서만 */ }
+  }
+  function rememberJob(id, pid) {
+    var list = localJobs().filter(function (j) { return j.id !== id; });
+    list.unshift({ id: id, product_id: validPid(pid) ? pid : null, t: Date.now() });
+    saveJobs(list);
+  }
+  function forgetJob(id) { saveJobs(localJobs().filter(function (j) { return j.id !== id; })); }
+  function openJobs() {
+    if (!srv.on) return;
+    var dlg = $('dlg-jobs'), ul = $('jobs-list'), msg = $('jobs-msg');
+    ul.textContent = ''; msg.textContent = '불러오는 중…';
+    if (!dlg.open) dlg.showModal();
+    var list = localJobs();
+    api('GET', '/api/notifications').then(function (r) {
+      if (r.status === 200 && r.data && Array.isArray(r.data.items)) {
+        r.data.items.forEach(function (it) {
+          if (it && typeof it.job_id === 'string' && JOB_RE.test(it.job_id) && !list.some(function (j) { return j.id === it.job_id; }))
+            list.push({ id: it.job_id, product_id: null, t: typeof it.created === 'number' ? it.created * 1000 : 0 });
+        });
+      }
+    }, function () {}).then(function () {
+      list = list.slice(0, 20);
+      msg.textContent = list.length ? '이 브라우저에서 요청한 작업과 알림에 나온 작업입니다 (최근 ' + list.length + '건).' : '요청한 인쇄 파일 작업이 없습니다.';
+      list.forEach(function (j) {
+        var row = document.createElement('li'); row.setAttribute('data-id', j.id);
+        var info = document.createElement('div'); info.className = 'info';
+        var b = document.createElement('b'); b.textContent = j.id;
+        var sp = document.createElement('span'); sp.textContent = (j.product_id ? '상품 ' + j.product_id + ' · ' : '') + (j.t ? fmtTime(j.t) + ' · ' : '') + '상태 확인 중…';
+        info.appendChild(b); info.appendChild(sp);
+        var acts = document.createElement('div'); acts.className = 'acts';
+        acts.appendChild(btn('보기', function () { dlg.close(); showJob(j.id, ''); }));
+        row.appendChild(info); row.appendChild(acts);
+        ul.appendChild(row);
+        api('GET', '/api/jobs/' + encodeURIComponent(j.id)).then(function (r) {
+          var head = (j.product_id ? '상품 ' + j.product_id + ' · ' : '') + (j.t ? fmtTime(j.t) + ' · ' : '');
+          if (r.status === 200 && r.data) {
+            if (typeof r.data.issue_id === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(r.data.issue_id)) b.textContent = r.data.issue_id;
+            sp.textContent = head + (STATE_KO[r.data.status] || '알 수 없는 상태') + (r.data.status === 'queued' && typeof r.data.ahead === 'number' ? ' (앞에 ' + r.data.ahead + '건)' : '');
+            row.setAttribute('data-status', String(r.data.status).slice(0, 20));
+          } else if (r.status === 404) { sp.textContent = head + '찾을 수 없음'; forgetJob(j.id); }
+          else sp.textContent = head + '상태를 확인하지 못함';
+        }, function () { sp.textContent = '상태를 확인하지 못함'; });
+      });
+    });
+  }
+  $('my-jobs').addEventListener('click', openJobs);
+  $('jobs-close').addEventListener('click', function () { $('dlg-jobs').close(); });
+
   /* ---------- 단축키 ---------- */
   document.addEventListener('keydown', function (e) {
     var tag = (e.target && e.target.tagName) || '';
@@ -1922,6 +2561,9 @@
     setTemplateText: function (n, v) { if (mode === 'template' && tpl && tpl.objs[n]) { var r = setTplText(n, v); snap(); return r.value; } return null; },
     flushSave: function () { return flushSave(); },
     histInfo: function () { return { n: hist.length, chars: histChars, pool: poolById.size, hi: hi }; },
-    server: function () { return { on: srv.on, designId: srv.designId, rev: srv.rev, dirty: srv.dirty, conflict: !!srv.conflict }; }
+    server: function () { return { on: srv.on, designId: srv.designId, rev: srv.rev, dirty: srv.dirty, conflict: !!srv.conflict }; },
+    issueSpec: function () { return issueSpec(); },
+    slotPpi: function (n) { return tpl && tpl.objs[n] ? slotPpi(n) : null; },
+    localJobs: function () { return localJobs(); }
   };
 })();

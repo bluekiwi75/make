@@ -27,10 +27,10 @@ DEFAULTS = {
     'pdf_compat': ('1.3', 'Ghostscript 출력 PDF 버전. pdfx=x1a이면 1.3 또는 1.4만(1.3이면 투명도를 평탄화)'),
     'gs_timeout': (300, 'Ghostscript 한 번 실행 제한 시간(초)'),
     # ---- 색·규격 (A05, A06; D01, D02, D07)
-    'pdfx': ('x1a', 'PDF/X 조건 자체 검사 수준: x1a(투명도·RGB 금지, D01) | x4 | none'),
+    'pdfx': ('x1a', 'PDF/X 조건 자체 검사 수준: x1a(투명도·RGB 금지, D01) / x4 / none'),
     'allow_no_icc': (False, 'ICC 없이 렌더 허용(시험 편의용, 기본 꺼짐). 켜면 Ghostscript 기본 변환 + OutputIntent 없음'),
     'icc_name': (None, 'OutputIntent에 적을 프로파일 이름. 없으면 ICC 파일 안의 설명(desc)'),
-    'icc_intent': ('relative', 'RGB->CMYK 렌더링 의도: perceptual | relative | saturation | absolute'),
+    'icc_intent': ('relative', 'RGB->CMYK 렌더링 의도: perceptual / relative / saturation / absolute'),
     'icc_bpc': (True, 'RGB->CMYK 변환에 검정점 보정(BPC) 사용'),
     'flatten_ppi': (600, 'x1a에서 투명도가 있을 때 페이지 평탄화 해상도 ppi'),
     'flatten_max_px': (20000, '평탄화 그림의 긴 변 최대 화소(넘으면 해상도를 낮춤)'),
@@ -51,7 +51,7 @@ DEFAULTS = {
     'render_timeout': (1800, '렌더 1건 전체 제한 시간(초). 넘으면 fail(재시도 대상)'),
     'render_max_mem_mb': (16384, '렌더 과정(자식 포함) 데이터 메모리 상한 MB(RLIMIT_DATA). 0이면 걸지 않음'),
     'max_output_mb': (500.0, '결과 PDF 최대 크기 MB(넘으면 fail; 대기열 업로드 한도 500MB에 맞춤)'),
-    'chromium_sandbox': ('auto', 'Chromium 샌드박스: auto(root가 아니면 켬) | on | off'),
+    'chromium_sandbox': ('auto', 'Chromium 샌드박스: auto(root가 아니면 켬) / on / off'),
     'work_stale_hours': (24, '--work 폴더에 남은 오래된 ds_* 임시 폴더를 지우는 기준 시간'),
     # ---- 회원이 고를 수 있는 인쇄 옵션의 범위
     'bleed_max_mm': (3.0, '도련 최대 mm(D03, 0~이 값)'),

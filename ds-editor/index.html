@@ -22,12 +22,14 @@
   <span class="sp"></span>
   <span id="save-status" class="savestatus" data-state="local" role="status" aria-live="polite"></span>
   <button id="my-designs" type="button" hidden>내 디자인</button>
+  <button id="my-jobs" type="button" hidden title="이 브라우저에서 요청한 인쇄 파일 작업">내 작업함</button>
   <select id="load-sample" class="samplesel" title="샘플 템플릿을 편집기로 가져옵니다" aria-label="샘플 가져오기"><option value="">샘플 가져오기 ▾</option></select>
   <button id="undo" type="button" title="실행 취소 (Ctrl+Z)">↶ 취소</button>
   <button id="redo" type="button" title="다시 실행 (Ctrl+Y)">↷ 다시</button>
   <button id="save-json" type="button" title="디스 작업용 편집 JSON">편집 JSON</button>
   <button id="load-json" type="button">불러오기</button>
   <button id="save-spec" type="button" class="tpl-only" title="인쇄 발급용 편집 명세(v1)">편집 명세</button>
+  <button id="issue" type="button" class="tpl-only primary" title="편집 내용을 확인하고 인쇄용 PDF를 요청합니다">인쇄 파일 만들기</button>
   <button id="to-free" type="button" class="tpl-only" title="자유 모드로 바꾸면 인쇄 발급은 할 수 없습니다">자유 모드로</button>
   <button id="export" type="button" class="primary">PNG 저장</button>
   <input id="json-file" type="file" accept=".json,application/json" hidden>
@@ -62,7 +64,7 @@
   <aside class="side" aria-label="속성">
     <section id="p-tpl" class="panel tpl-only">
       <h3>편집할 수 있는 칸</h3>
-      <p class="mute small">표시된 칸의 글자만 바꿀 수 있습니다. 위치·크기·글꼴·색은 원본 그대로 인쇄됩니다.</p>
+      <p class="mute small">표시된 칸의 글자와 그림만 바꿀 수 있습니다. 위치·크기·글꼴·색은 원본 그대로 인쇄됩니다.</p>
       <ol id="tpl-fields" class="fields"></ol>
       <input id="tpl-img" type="file" accept="image/png,image/jpeg" hidden>
     </section>
@@ -160,6 +162,88 @@
     <h4 id="versions-h">버전</h4>
     <ul id="versions-list"></ul>
   </div>
+</dialog>
+
+<dialog id="dlg-rights" class="dlg" aria-labelledby="dlg-rights-h">
+  <h3 id="dlg-rights-h">그림을 올리기 전에</h3>
+  <p>고른 그림은 서버에 올라가 이 디자인과 인쇄 파일에 쓰입니다. JPG·PNG, 20MB 이하만 올릴 수 있습니다.</p>
+  <label class="chk"><input id="rights-check" type="checkbox"> 이 그림을 쓸 권리가 있습니다.</label>
+  <p class="mute small"><span class="tag">문구 사용자 확정 필요</span> 확인 문구와 책임 범위는 약관(B05) 확정 때 정해집니다.</p>
+  <div class="dlg-btns">
+    <button id="rights-no" type="button">취소</button>
+    <button id="rights-yes" type="button" class="primary" disabled>확인하고 그림 고르기</button>
+  </div>
+</dialog>
+
+<dialog id="dlg-issue" class="dlg wide" aria-labelledby="iss-h">
+  <div class="dlg-head">
+    <h3 id="iss-h">인쇄 파일 만들기</h3>
+    <span class="sp"></span>
+    <button id="iss-close" type="button">닫기</button>
+  </div>
+  <div id="iss-form" class="iss-pane">
+    <p id="iss-msg" class="iss-msg" role="status" aria-live="polite"></p>
+    <section class="iss-sec">
+      <h4>바꾼 내용 <span id="iss-pid" class="mute"></span></h4>
+      <ul id="iss-summary" class="iss-list"></ul>
+    </section>
+    <section class="iss-sec">
+      <h4>출력 크기</h4>
+      <div class="iss-row">
+        <label>규격 <select id="iss-size"></select></label>
+        <span id="iss-custom" class="iss-custom" hidden>
+          <label>가로 <input id="iss-w" type="number" step="0.1" min="1" inputmode="decimal"> mm</label>
+          <span>× 세로 <output id="iss-hout"></output> mm (비율 고정)</span>
+        </span>
+      </div>
+      <p id="iss-size-msg" class="msg"></p>
+      <div class="iss-row">
+        <label>도련 <select id="iss-bleed"></select></label>
+        <label class="chk"><input id="iss-marks" type="checkbox"> 재단선 포함</label>
+      </div>
+    </section>
+    <section class="iss-sec">
+      <h4>발급 건수</h4>
+      <p id="iss-quota"></p>
+      <p id="iss-tier" class="msg"></p>
+    </section>
+    <section class="iss-sec">
+      <h4>만들기 전에 확인해 주세요</h4>
+      <ul id="iss-notes" class="iss-notes"></ul>
+    </section>
+    <section class="iss-sec">
+      <h4>약관 <span class="tag">사용자 확정 필요</span></h4>
+      <div id="iss-terms" class="terms"></div>
+      <label class="chk"><input id="iss-agree" type="checkbox"> 위 약관에 동의합니다 <span class="mute">(약관 판 <span id="iss-terms-ver"></span>)</span></label>
+    </section>
+    <div class="dlg-btns">
+      <button id="iss-cancel" type="button">취소</button>
+      <button id="iss-submit" type="button" class="primary" disabled>인쇄 파일 만들기</button>
+    </div>
+  </div>
+  <div id="iss-job" class="iss-pane" hidden>
+    <p class="mute">발급번호 <b id="job-id"></b> <span id="job-pid"></span></p>
+    <ol id="job-steps" class="steps" aria-hidden="true"><li data-step="queued">대기</li><li data-step="rendering">만드는 중</li><li data-step="done">완료</li></ol>
+    <p id="job-state" class="job-state" role="status" aria-live="polite"></p>
+    <p id="job-detail" class="job-detail"></p>
+    <p id="job-note" class="mute small"></p>
+    <div id="job-actions" class="dlg-btns"></div>
+  </div>
+  <div id="iss-stop" class="iss-pane" hidden>
+    <p id="stop-title" class="job-state" role="alert"></p>
+    <p id="stop-text" class="job-detail"></p>
+    <div id="stop-actions" class="dlg-btns"></div>
+  </div>
+</dialog>
+
+<dialog id="dlg-jobs" class="dlg wide" aria-labelledby="dlg-jobs-h">
+  <div class="dlg-head">
+    <h3 id="dlg-jobs-h">내 작업함</h3>
+    <span class="sp"></span>
+    <button id="jobs-close" type="button">닫기</button>
+  </div>
+  <p id="jobs-msg" class="mute small"></p>
+  <ul id="jobs-list" class="designs"></ul>
 </dialog>
 
 <div id="toast" role="status" aria-live="polite"></div>

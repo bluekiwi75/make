@@ -476,6 +476,7 @@ class ColorPrep:
     def ops(self, ops, resources):
         from pypdf.generic import FloatObject, NameObject
         fl = lambda vs: [FloatObject(v) for v in vs]
+        if hasattr(resources, 'get_object'): resources = resources.get_object()
         out = []
         cur = {'f': False, 'S': False}; stack = []
         for operands, op in ops:
