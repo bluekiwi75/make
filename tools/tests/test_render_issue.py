@@ -88,7 +88,9 @@ def test_ai_issue_info_and_no_private_data(fx, tmp_path):
     info = dict(r.metadata)
     assert info['/Title'] == ISSUE and info['/Creator'] == 'DS' and info['/Producer'].startswith('DS')
     assert info['/CreationDate'].startswith('D:20')
-    assert set(info) == {'/Title', '/Creator', '/Producer', '/CreationDate', '/ModDate'}
+    # /Trapped=/False는 PDF/X 조건(A06)으로 추가됨 — 개인정보가 아니다
+    assert set(info) == {'/Title', '/Creator', '/Producer', '/CreationDate', '/ModDate', '/Trapped'}
+    assert info['/Trapped'] == '/False'
     assert '/Metadata' not in r.trailer['/Root']                       # 원본 XMP 없음
     assert not any(k in r.pages[0] for k in ('/PieceInfo', '/Metadata', '/Thumb', '/LastModified'))
     assert_clean(pdf, make_fixtures.SECRET_STRINGS + MEMBER + [src, os.path.basename(src), str(tmp_path)])

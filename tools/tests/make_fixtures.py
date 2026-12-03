@@ -66,10 +66,18 @@ def _stream(data, extra='', compress=True):
     return b'<< /Length %d %s >>\nstream\n' % (len(data), extra.encode('latin1')) + data + b'\nendstream'
 
 
-def make_ai(path, margin_mm=0.0):
+def _color_op(c):
+    """색 값(1=회색, 3=RGB, 4=CMYK) -> 채우기 연산자"""
+    return {1: '%g g', 3: '%g %g %g rg', 4: '%g %g %g %g k'}[len(c)] % tuple(c)
+
+
+def make_ai(path, margin_mm=0.0, lines=None, font_name='NanumGothic', transparent=False):
     """PDF 호환 AI 대용 파일. margin_mm>0이면 페이지를 작업 영역보다 크게 만들고 배경을 페이지 끝까지 그린다
-    (아트보드 밖 그림이 있는 원본 흉내; 첫 사각형=작업 영역은 그대로)."""
+    (아트보드 밖 그림이 있는 원본 흉내; 첫 사각형=작업 영역은 그대로).
+    lines: AI_LINES 형식(색은 회색 1값·RGB 3값·CMYK 4값 가능). font_name: PDF 안 글꼴 이름(표에 없는 글꼴 시험용).
+    transparent: 불투명도 50% 사각형(ExtGState /ca 0.5)을 하나 그린다(투명도 평탄화 시험용)."""
     from reportlab.pdfbase.ttfonts import TTFontFile
+    lines = AI_LINES if lines is None else lines
     fp = find_font()
     tt = TTFontFile(fp)
     pt = 72.0 / 25.4
@@ -87,14 +95,16 @@ def make_ai(path, margin_mm=0.0):
         cs.append('%g %g %g %g k' % AI_BG_CMYK)
         for r in ((0, 0, W, m), (0, H - m, W, m), (0, m, m, ah), (W - m, m, m, ah)):
             cs.append('%.3f %.3f %.3f %.3f re f' % r)
-    for text, size, x, y, cmyk in AI_LINES:
+    if transparent:
+        cs.append('q /GS0 gs 0 0 0 1 k %.3f %.3f %.3f %.3f re f Q' % (m + aw * 0.6, m + ah * 0.2, aw * 0.3, ah * 0.6))
+    for text, size, x, y, cmyk in lines:
         hexs = ''
         for ch in text:
             g = tt.charToGlyph.get(ord(ch))
             if g is None: raise SystemExit('글꼴에 없는 글자: %r' % ch)
             used[g] = (ch, tt.charWidths.get(ord(ch), tt.defaultWidth))
             hexs += '%04X' % g
-        cs += ['BT', '%g %g %g %g k' % cmyk, '/C0_0 1 Tf',
+        cs += ['BT', _color_op(cmyk), '/C0_0 1 Tf',
                '%g 0 0 %g %.3f %.3f Tm' % (size, size, x + m, y + m), '<%s>Tj' % hexs, 'ET']
     content = ('\n'.join(cs) + '\n').encode('latin1')
 
@@ -119,15 +129,15 @@ def make_ai(path, margin_mm=0.0):
         b'<< /Type /Catalog /Pages 2 0 R /Metadata 9 0 R >>',
         b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
         ('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.3f %.3f] /ArtBox %s /TrimBox %s '
-         '/Resources << /Font << /C0_0 5 0 R >> >> /Contents 4 0 R '
+         '/Resources << /Font << /C0_0 5 0 R >> /ExtGState << /GS0 << /Type /ExtGState /ca 0.5 /CA 0.5 >> >> >> /Contents 4 0 R '
          '/PieceInfo << /Illustrator << /LastModified (D:20160125150609) /Private << /AIMetaData %s /RoundTripVersion 16 >> >> >> >>'
          % (W, H, box, box, _pdf_str_utf16(SECRET_PATH))).encode('latin1'),
         _stream(content),
-        b'<< /Type /Font /Subtype /Type0 /BaseFont /NanumGothic /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>',
-        ('<< /Type /Font /Subtype /CIDFontType2 /BaseFont /NanumGothic /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> '
-         '/FontDescriptor 7 0 R /DW 1000 /W [%s] /CIDToGIDMap /Identity >>' % wid).encode('latin1'),
-        ('<< /Type /FontDescriptor /FontName /NanumGothic /Flags 4 /FontBBox [%s] /ItalicAngle 0 /Ascent %d /Descent %d '
-         '/CapHeight %d /StemV %d /FontFile2 10 0 R >>' % (bbox, tt.ascent, tt.descent, tt.capHeight, tt.stemV)).encode('latin1'),
+        ('<< /Type /Font /Subtype /Type0 /BaseFont /%s /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>' % font_name).encode('latin1'),
+        ('<< /Type /Font /Subtype /CIDFontType2 /BaseFont /%s /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> '
+         '/FontDescriptor 7 0 R /DW 1000 /W [%s] /CIDToGIDMap /Identity >>' % (font_name, wid)).encode('latin1'),
+        ('<< /Type /FontDescriptor /FontName /%s /Flags 4 /FontBBox [%s] /ItalicAngle 0 /Ascent %d /Descent %d '
+         '/CapHeight %d /StemV %d /FontFile2 10 0 R >>' % (font_name, bbox, tt.ascent, tt.descent, tt.capHeight, tt.stemV)).encode('latin1'),
         _stream('\n'.join(cmap).encode('latin1')),
         _stream(xmp, '/Type /Metadata /Subtype /XML', compress=False),
         _stream(font_data, '/Length1 %d' % len(font_data)),
@@ -195,6 +205,21 @@ def make_type3_pdf(path):
     return path
 
 
+def make_rgb_form_pdf(path):
+    """페이지 맨 바깥은 CMYK뿐이고, 안쪽 묶음(Form XObject) 안에만 RGB 색(rg)이 있는 PDF (REVIEW R9 시험용)"""
+    pt = 72.0 / 25.4
+    W, H = 60 * pt, 30 * pt
+    objs = [
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        ('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.3f %.3f] /Resources << /XObject << /Fm0 5 0 R >> >> /Contents 4 0 R >>' % (W, H)).encode(),
+        _stream(b'0 0 0 1 k 0 0 20 20 re f q /Fm0 Do Q\n'),
+        _stream(b'1 0 0 rg 30 10 40 20 re f\n', '/Type /XObject /Subtype /Form /BBox [0 0 200 100]'),
+    ]
+    _write_pdf(path, objs)
+    return path
+
+
 def make_asset_png(path, size=(400, 300)):
     from PIL import Image, ImageDraw
     im = Image.new('RGB', size, (200, 30, 60))
@@ -208,7 +233,8 @@ def make_all(out):
     r = {'ai': make_ai(os.path.join(out, 'fixture.ai')),
          'psd': os.path.join(out, 'fixture.psd'),
          'type3': make_type3_pdf(os.path.join(out, 'type3.pdf')),
-         'asset': make_asset_png(os.path.join(out, 'asset.png'))}
+         'asset': make_asset_png(os.path.join(out, 'asset.png')),
+         'rgb_form': make_rgb_form_pdf(os.path.join(out, 'rgb_form.pdf'))}
     r['psd_has_text'] = make_psd(r['psd'])
     return r
 

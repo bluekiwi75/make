@@ -1,40 +1,57 @@
 #!/usr/bin/env python3
-"""디스(DS) 작업 대기열 + 만료 다운로드 서버 (웹서버 쪽, 파이썬 표준 라이브러리만 사용)
+"""디스(DS) 작업 대기열 + 만료 다운로드 + 회원 그림·디자인 저장 서버 (웹서버 쪽)
 
-역할: 회원의 인쇄 작업 접수 -> 로컬 작업기가 가져감(pull) -> 결과 PDF 임시 보관 -> 만료 링크로 다운로드 -> 기간/횟수 지나면 삭제.
+역할: 회원의 인쇄 작업 접수 -> 로컬 작업기가 가져감(pull) -> 결과 PDF 임시 보관 -> 확인 화면에서 내려받기 -> 기간/횟수 지나면 삭제.
+      회원 그림 업로드(다시 인코딩해 보관, A20)와 편집기 디자인 저장(rev 충돌 검사·버전, A22)도 맡습니다.
+파이썬 표준 라이브러리만 씁니다. 단 그림 업로드 검증에만 Pillow가 필요합니다(없으면 업로드만 503).
 앞단에 HTTPS 프록시(Caddy/nginx)를 두고 이 서버는 127.0.0.1에만 붙입니다(D22).
 
 실행:
   export DS_WORKER_TOKEN=... DS_WIZHOME_KEY=... DS_SESSION_KEY=... DS_LINK_KEY=...   (각 32자 이상, 서로 달라야 함)
   python3 -I tools/ds_queue.py --port 8800 --data ./queue_data
   python3 -I tools/ds_queue.py devtoken --sub 1001 --tier premium     (시험용 회원 토큰 발급, DS_WIZHOME_KEY 사용)
+  python3 -I tools/ds_queue.py settings                               (설정 표 출력: 환경변수, 기본값, 설명)
 
-환경변수 (자세한 것은 docs/WIZHOME_TOKEN.md)
-  비밀값  DS_WORKER_TOKEN 작업기 Bearer / DS_WIZHOME_KEY 위즈홈 토큰(HS256) / DS_SESSION_KEY 세션 쿠키 / DS_LINK_KEY 다운로드 링크
-          교체 중에는 각각 *_OLD 에 이전 값을 두면 둘 다 받습니다. 모든 값은 서로 달라야 하며 같으면 시작을 거부합니다.
-  인증    DS_TOKEN_ISS(기본 wizhome) DS_TOKEN_MAX_LIFE(기본 600초) DS_SESSION_TTL(기본 43200초)
-          DS_DEV_AUTH=1 이면 X-User 헤더 인증을 켭니다(개발·시험 전용, 기본 꺼짐)
-  작업    DS_TTL_SEC(다운로드 기간, 기본 7일) DS_MAX_DL(횟수, 기본 5) DS_LEASE_SEC(점유 제한, 기본 600) DS_MAX_ACTIVE(회원당 진행 중, 기본 5)
-          DS_MAX_PDF(업로드 한도, 기본 500MB) DS_MAX_JSON(JSON 본문 한도, 기본 64KB) DS_CATALOG_PUBLIC(공개용 카탈로그 JSON, 있으면 상품번호·편집 이름 확인)
-  연결    DS_IO_TIMEOUT(소켓 시간 제한, 기본 30초) DS_MIN_RATE(최소 전송 속도 B/s, 기본 16384) DS_MAX_CONN(동시 연결, 기본 128) DS_SWEEP_SEC(만료 정리 주기, 기본 60)
+환경변수: 비밀값 4개는 docs/WIZHOME_TOKEN.md, 나머지는 아래 SETTINGS 표(`settings` 부명령으로 출력).
 
-API
+API (회원 쓰기 요청은 쿠키 + X-CSRF-Token 헤더. /d/ 화면의 폼은 csrf 필드)
   GET|POST /auth/handoff          위즈홈 토큰(token, next) -> 세션 쿠키(ds_session, ds_csrf) + 302 이동
   POST /auth/logout               세션 쿠키 삭제
-  GET  /api/me                    회원: {"sub","tier","tier_exp","csrf"}
-  POST /api/jobs                  회원: 편집 명세 -> {"id","status"}           (쿠키 + X-CSRF-Token 헤더)
-  GET  /api/jobs/<id>             회원: 상태, 만료일, 다운로드 링크(준비되면)
-  GET|HEAD /d/<링크토큰>           회원: PDF 다운로드 (쿠키로 본인 확인, 기간·횟수 확인. HEAD는 횟수 불변)
-  POST /api/worker/claim          작업기: 대기 작업 1건 점유 (Authorization: Bearer 토큰)
+  GET  /api/me                    회원: 등급, 발급 가능 여부, 이번 달·오늘 남은 건수, csrf
+  POST /api/jobs                  회원(프리미엄·골드): 편집 명세 -> 201 {"id","status"} / 같은 명세 10분 안 재요청은 200 {"duplicate":true}
+  GET  /api/jobs/<id>             회원: 상태, 만료일, 다운로드 확인 화면 주소(준비되면), 재발급 차수
+  POST /api/jobs/<id>/reissue     회원: 재발급 요청 (D09) -> 202 reissue_queued / 409 code=new_issue|still_valid|not_issued
+  GET  /d/<링크>                  회원: 다운로드 확인 화면(HTML). 횟수 불변. 로그인 안내 401 / 남의 것 403 / 만료 410(재발급 단추) / 횟수 끝 429
+  POST /d/<링크>                  회원: PDF 전송(끝까지 보냈을 때만 횟수 +1)
+  POST /d/<링크>/reissue          회원: 화면의 재발급 단추
+  POST /api/assets                회원: 그림(JPEG/PNG) 본문 그대로 -> 201 {"asset_id","w","h","format","preview_url"}
+  GET  /api/assets/<id>           회원: 그림 정보
+  GET  /api/assets/<id>/preview   회원: 긴 변 2000px 축소본
+  GET|POST /api/designs           회원: 디자인 목록 / 새로 저장 {"name","doc"}
+  GET|PUT|DELETE /api/designs/<id>        PUT {"rev","doc","name","force"} -> rev 다르면 409 {"rev","updated"}
+  GET|POST /api/designs/<id>/versions     자동 저장 사본·이름 붙인 버전 목록 / 이름 붙여 남기기 {"name"}
+  GET|DELETE /api/designs/<id>/versions/<v>,  POST /api/designs/<id>/versions/<v>/restore
+  POST /api/worker/claim          작업기: 대기 작업 1건 점유 (Authorization: Bearer 토큰). 재발급이면 "kind":"reissue"
   POST /api/worker/<id>/meta      작업기: 결과 메타(JSON). 업로드 앞뒤 어느 쪽이든 가능
   PUT  /api/worker/<id>/result    작업기: 결과 PDF 업로드 (Content-Length 필수, X-Content-SHA256 권장, 옛 X-Meta도 받음)
   POST /api/worker/<id>/fail      작업기: 실패 보고 {"error","hold"}
+  GET  /api/worker/assets/<id>    작업기: 처리 중인 작업이 쓰는 회원 그림(인쇄용 사본). X-Content-SHA256 헤더
 상태: queued -> rendering -> ready -> (downloaded) -> expired / failed / hold
+      ready·downloaded·expired -> reissue_queued -> rendering -> ready (차수 +1, 기간·횟수 새로)
 """
-import argparse, base64, hashlib, hmac, json, os, re, secrets, socket, sqlite3, sys, tempfile, threading, time
+import argparse, base64, calendar, hashlib, hmac, html, ipaddress, json, math, os, re, secrets, socket, sqlite3, sys, tempfile, threading, time, zlib
 import urllib.parse
 from http.cookies import SimpleCookie, CookieError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WEB_DIR = os.path.join(HERE, 'ds_web')
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+try:                       # 공통 설정(A03). 없거나 깨져 있으면 이 파일의 기본값으로
+    import ds_config as _ds_config
+except Exception:          # pragma: no cover
+    _ds_config = None
 
 CFG = {}
 DBLOCK = threading.Lock()   # DB 접근 구간에서만 잡는다 (본문 수신·파일 전송 중에는 잡지 않음)
@@ -42,23 +59,32 @@ INFLIGHT = {}               # 작업번호 -> 진행 중인 다운로드 수 (DB
 CHUNK = 1 << 20             # 업로드·다운로드 단위 1MB
 MAX_TEXT = 200
 MAX_EDITS = 50
+MAX_IMAGES = 20
 MAX_NAME = 100
 TIERS = ('none', 'standard', 'premium', 'gold')
+TIER_KO = {'none': '일반', 'standard': '스탠다드', 'premium': '프리미엄', 'gold': '골드'}
 ID_RE = re.compile(r'^(?:DS-\d{8}-[0-9A-F]{12}|J\d{8}-[0-9A-F]{8})$', re.A)   # 새 형식 + 옛 형식
 SUB_RE = re.compile(r'^[A-Za-z0-9_.-]{1,64}$', re.A)
 PRODUCT_RE = re.compile(r'^[A-Za-z0-9_-]{1,40}$', re.A)
-DESIGN_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$', re.A)
+DESIGN_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$', re.A)       # 접수 명세의 design_id (참고용 값)
+ASSET_RE = re.compile(r'^A[0-9A-F]{24}$', re.A)              # 서버가 만든 그림 번호 (ds_spec.ASSET_ID_RE 안에 듦)
+ASSET_SCAN_RE = re.compile(r'(?<![0-9A-Za-z])A[0-9A-F]{24}(?![0-9A-Za-z])', re.A)
+DESIGN_ID_RE = re.compile(r'^D[0-9A-F]{24}$', re.A)          # 서버가 만든 디자인 번호 (ds_spec.DESIGN_ID_RE 안에 듦)
 JTI_RE = re.compile(r'^[\x21-\x7e]{1,128}$', re.A)
 B64URL_RE = re.compile(r'^[A-Za-z0-9_-]*$', re.A)
 SHA_RE = re.compile(r'^[0-9a-f]{64}$', re.A)
 DIGITS_RE = re.compile(r'^[0-9]{1,15}$', re.A)
+# 디자인 본문에 그림을 직접 넣는 data: 주소 (D19: 그림은 asset_id로만). "metadata:" 같은 낱말 속이나 "data: 2024" 같은 글은 걸리지 않음
+DATA_URI_RE = re.compile(r'(?<![A-Za-z0-9+.-])data\s*:\s*[A-Za-z0-9.+-]*(?:/[A-Za-z0-9.+-]+)?\s*[;,]', re.I)
 SECRET_ENVS = ('DS_WORKER_TOKEN', 'DS_WIZHOME_KEY', 'DS_SESSION_KEY', 'DS_LINK_KEY')
+PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
+JPEG_MAGIC = b'\xff\xd8\xff'
 
 
 class HTTPErr(Exception):
-    def __init__(self, status, msg, **extra):
+    def __init__(self, status, msg, headers=(), html_action='', **extra):
         super().__init__(msg)
-        self.code, self.msg, self.extra = status, msg, extra
+        self.code, self.msg, self.extra, self.headers, self.html_action = status, msg, extra, list(headers), html_action
 
 
 class ClientGone(Exception):
@@ -82,7 +108,14 @@ def hs256(key, msg):
 
 
 def is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def strict_json(raw):
+    """NaN/Infinity를 받지 않는 JSON 읽기."""
+    def bad(c):
+        raise ValueError(c)
+    return json.loads(raw, parse_constant=bad)
 
 
 # ---------------------------------------------------------------- 인증 (나중에 ds_auth.py로 옮길 수 있게 한곳에 모음)
@@ -148,6 +181,7 @@ def verify_member_token(tok, keys, now=None, iss='wizhome', aud='ds', max_life=6
 
 
 def session_make(claims, now):
+    """tchk = 등급을 위즈홈에서 마지막으로 확인한 시각(토큰을 받은 시각). 발급 직전 신선도 검사에 쓴다(D16)."""
     s = {'sub': claims['sub'], 'tier': claims['tier'], 'tier_exp': claims.get('tier_exp'),
          'tchk': int(now), 'iat': int(now), 'exp': int(now + CFG['session_ttl']), 'n': secrets.token_urlsafe(16)}
     body = b64u_enc(json.dumps(s, separators=(',', ':')).encode())
@@ -176,11 +210,12 @@ def csrf_for(s, key=None):
 
 
 def csrf_ok(s, given):
-    return bool(given) and any(hmac.compare_digest(csrf_for(s, k), given) for k in CFG['session_keys'])
+    return isinstance(given, str) and bool(given) and any(hmac.compare_digest(csrf_for(s, k), given) for k in CFG['session_keys'])
 
 
-def make_link(job_id, exp):
-    body = '%s.%d' % (job_id, int(exp))
+def make_link(job_id, exp, reissue=0):
+    """다운로드 링크 = 작업번호 + 만료 시각(+ 재발급 차수)에 대한 서명. 재발급하면 옛 링크는 '지난 링크'가 된다."""
+    body = '%s.%d' % (job_id, int(exp)) + ('.r%d' % reissue if reissue else '')
     return b64u_enc(body.encode()) + '.' + hmac.new(CFG['link_keys'][0].encode(), body.encode(), hashlib.sha256).hexdigest()[:32]
 
 
@@ -190,10 +225,17 @@ def parse_link(tok):
         body = b64u_dec(b).decode()
         if not any(hmac.compare_digest(sig, hmac.new(k.encode(), body.encode(), hashlib.sha256).hexdigest()[:32]) for k in CFG['link_keys']):
             return None
-        jid, exp = body.rsplit('.', 1)
+        parts = body.split('.')
+        n = 0
+        if len(parts) == 3 and re.match(r'^r[1-9][0-9]{0,3}$', parts[2]):
+            n = int(parts[2][1:])
+            parts = parts[:2]
+        if len(parts) != 2:
+            return None
+        jid, exp = parts
         if not ID_RE.match(jid) or not DIGITS_RE.match(exp):
             return None
-        return jid, int(exp)
+        return jid, int(exp), n
     except Exception:
         return None
 
@@ -208,6 +250,82 @@ def safe_next(n):
     if u.scheme or u.netloc:
         return '/'
     return urllib.parse.quote(n, safe=''.join(chr(c) for c in range(0x21, 0x7f)))   # 한글 등은 %로 (헤더는 ASCII만)
+
+
+# ---------------------------------------------------------------- 등급·한도·요청 속도 (A15, D17, D23)
+
+def period_starts(now):
+    """(오늘 0시, 이번 달 1일 0시, 내일 0시, 다음 달 1일 0시) — DS_TZ_HOURS(기본 9 = 한국 시간) 기준."""
+    off = CFG['tz_hours'] * 3600
+    t = time.gmtime(now + off)
+    day0 = calendar.timegm((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0)) - off
+    month0 = calendar.timegm((t.tm_year, t.tm_mon, 1, 0, 0, 0)) - off
+    ny, nm = (t.tm_year + 1, 1) if t.tm_mon == 12 else (t.tm_year, t.tm_mon + 1)
+    return day0, month0, day0 + 86400, calendar.timegm((ny, nm, 1, 0, 0, 0)) - off
+
+
+def fmt_time(ts):
+    off = CFG['tz_hours'] * 3600
+    return time.strftime('%Y-%m-%d %H:%M', time.gmtime(ts + off)) + (' (UTC%+g)' % CFG['tz_hours'])
+
+
+def tier_limits(tier):
+    """(한 달, 하루) 발급 한도. 발급 불가 등급이면 None."""
+    if tier not in CFG['issue_tiers']:
+        return None
+    return CFG['limits'][tier]
+
+
+def count_usage(con, sub, now):
+    """이번 달·오늘 발급 건수. 실패(failed)는 세지 않는다(A15). 재발급은 같은 행이라 새로 세지 않는다."""
+    day0, month0, _, _ = period_starts(now)
+    m = con.execute("SELECT COUNT(*) FROM jobs WHERE user=? AND created>=? AND status!='failed'", (sub, month0)).fetchone()[0]
+    d = con.execute("SELECT COUNT(*) FROM jobs WHERE user=? AND created>=? AND status!='failed'", (sub, day0)).fetchone()[0]
+    return m, d
+
+
+def quota_info(sub, tier, now=None):
+    now = time.time() if now is None else now
+    lim = tier_limits(tier)
+    if not lim:
+        return None
+    m, d = q(lambda con: count_usage(con, sub, now))
+    return {'month_limit': lim[0], 'month_used': m, 'month_left': max(0, lim[0] - m),
+            'day_limit': lim[1], 'day_used': d, 'day_left': max(0, lim[1] - d)}
+
+
+class RateLimiter:
+    """토큰 통 방식. 분당 N회 = 통 크기 N, 초당 N/60개 채움. 프로세스 메모리에만 둔다(서버 1개 전제)."""
+
+    def __init__(self):
+        self.d = {}
+        self.lock = threading.Lock()
+
+    def hit(self, key, per_min, now=None):
+        """허용이면 0, 아니면 기다릴 초(정수, 1 이상)."""
+        if per_min <= 0:
+            return 0
+        now = time.monotonic() if now is None else now
+        rate = per_min / 60.0
+        with self.lock:
+            tok, last = self.d.get(key, (float(per_min), now))
+            tok = min(float(per_min), tok + (now - last) * rate)
+            if tok >= 1.0:
+                self.d[key] = (tok - 1.0, now)
+                return 0
+            self.d[key] = (tok, now)
+            return max(1, int(math.ceil((1.0 - tok) / rate)))
+
+    def prune(self, now=None):
+        """60초 넘게 쓰지 않은 통은 이미 가득 찼으므로 지운다(메모리 정리)."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            for k in [k for k, (_, last) in self.d.items() if now - last > 60]:
+                del self.d[k]
+            return len(self.d)
+
+
+RATE = RateLimiter()
 
 
 # ---------------------------------------------------------------- DB
@@ -230,15 +348,41 @@ def q(fn):
             con.close()
 
 
+JOB_NEW_COLS = [('spec_hash', 'TEXT'), ('tier', 'TEXT'), ('issued', 'REAL'), ('reissue', 'INTEGER DEFAULT 0'),
+                ('reissue_pending', 'INTEGER DEFAULT 0'), ('compacted', 'INTEGER DEFAULT 0')]
+
+
 def init_db():
+    os.makedirs(CFG['data'], exist_ok=True)
     con = connect()
     con.execute('PRAGMA journal_mode=WAL')
     con.execute("""CREATE TABLE IF NOT EXISTS jobs(
         id TEXT PRIMARY KEY, user TEXT, product_id TEXT, spec TEXT, status TEXT, created REAL, claimed REAL,
         finished REAL, expires REAL, downloads INTEGER DEFAULT 0, max_dl INTEGER, file TEXT, sha256 TEXT, meta TEXT, error TEXT)""")
+    have = {r[1] for r in con.execute('PRAGMA table_info(jobs)')}
+    for name, typ in JOB_NEW_COLS:       # 옛 DB에 열 추가 (A15·A16)
+        if name not in have:
+            con.execute('ALTER TABLE jobs ADD COLUMN %s %s' % (name, typ))
     con.execute('CREATE TABLE IF NOT EXISTS used_jti(jti TEXT PRIMARY KEY, exp REAL)')
     con.execute('CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, created)')
     con.execute('CREATE INDEX IF NOT EXISTS jobs_user ON jobs(user, status)')
+    con.execute('CREATE INDEX IF NOT EXISTS jobs_user_created ON jobs(user, created)')
+    con.execute('CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created)')
+    con.execute("""CREATE TABLE IF NOT EXISTS assets(
+        id TEXT PRIMARY KEY, user TEXT, format TEXT, w INTEGER, h INTEGER, mode TEXT, bytes INTEGER, preview_bytes INTEGER,
+        sha256 TEXT, print_path TEXT, preview_path TEXT, preview_type TEXT, created REAL, delete_after REAL)""")
+    con.execute('CREATE INDEX IF NOT EXISTS assets_user ON assets(user)')
+    con.execute('CREATE TABLE IF NOT EXISTS job_assets(job_id TEXT, asset_id TEXT, created REAL, PRIMARY KEY(job_id, asset_id))')
+    con.execute('CREATE INDEX IF NOT EXISTS job_assets_asset ON job_assets(asset_id)')
+    con.execute("""CREATE TABLE IF NOT EXISTS designs(
+        id TEXT PRIMARY KEY, user TEXT, name TEXT, rev INTEGER, created REAL, updated REAL, body BLOB, size INTEGER,
+        product_id TEXT, mode TEXT)""")
+    con.execute('CREATE INDEX IF NOT EXISTS designs_user ON designs(user, updated)')
+    con.execute("""CREATE TABLE IF NOT EXISTS design_versions(
+        v INTEGER PRIMARY KEY AUTOINCREMENT, design_id TEXT, kind TEXT, name TEXT, rev INTEGER, created REAL, body BLOB, size INTEGER)""")
+    con.execute('CREATE INDEX IF NOT EXISTS design_versions_d ON design_versions(design_id, kind, v)')
+    con.execute('CREATE TABLE IF NOT EXISTS asset_refs(design_id TEXT, asset_id TEXT, PRIMARY KEY(design_id, asset_id))')
+    con.execute('CREATE INDEX IF NOT EXISTS asset_refs_asset ON asset_refs(asset_id)')
     con.commit(); con.close()
 
 
@@ -246,30 +390,85 @@ def files_dir():
     return os.path.join(CFG['data'], 'files')
 
 
-def remove_file(fp):
-    """files 폴더 안의 파일만 지운다."""
+def assets_root():
+    return os.path.join(CFG['data'], 'assets')
+
+
+def member_dir(sub):
+    """회원별 그림 폴더. 회원 번호를 경로에 그대로 쓰지 않는다(SUB_RE는 '..'도 허용하므로) — 해시 이름."""
+    return os.path.join(assets_root(), hashlib.sha256(('ds-member:' + sub).encode()).hexdigest()[:32])
+
+
+def remove_under(root, fp):
+    """root 폴더 안의 일반 파일만 지운다 (DB 값이 망가져도 밖을 지우지 않게)."""
     if not fp:
         return
-    base = os.path.realpath(files_dir()) + os.sep
+    base = os.path.realpath(root) + os.sep
     rp = os.path.realpath(fp)
     if rp.startswith(base) and os.path.isfile(rp):
         try: os.remove(rp)
         except OSError: pass
 
 
+def remove_file(fp):
+    """files 폴더 안의 파일만 지운다."""
+    remove_under(files_dir(), fp)
+
+
+def compact_spec(spec_json):
+    """편집 내용(글자·그림 번호)을 지운 축약본 (D10: 편집 내용 90일, 발급 기록은 유지)."""
+    try:
+        s = json.loads(spec_json) if spec_json else {}
+    except Exception:
+        s = {}
+    ed = s.get('edits') if isinstance(s.get('edits'), dict) else {}
+    out = {k: s[k] for k in ('spec_version', 'design_id', 'size', 'print', 'terms_version') if k in s}
+    out['edits_removed'] = {'texts': len(ed.get('texts') or []), 'images': len(ed.get('images') or [])}
+    return json.dumps(out, ensure_ascii=False)
+
+
 def expire_sweep(now=None):
-    """만료 파일 삭제, 점유 시간 지난 작업 되돌리기, 오래된 jti 정리. 배경 스레드가 DS_SWEEP_SEC마다 실행."""
+    """배경 스레드가 DS_SWEEP_SEC마다 실행.
+    만료 파일 삭제, 점유 시간 지난 작업 되돌리기, 오래된 jti 정리, DB 정리(Q5·D10), 쓰지 않는 그림 삭제(D20), 속도 제한 표 정리."""
     now = time.time() if now is None else now
 
     def run(con):
         rows = con.execute("SELECT id,file FROM jobs WHERE status IN ('ready','downloaded') AND expires<?", (now,)).fetchall()
         for r in rows:
             con.execute("UPDATE jobs SET status='expired', file=NULL WHERE id=?", (r['id'],))
-        con.execute("UPDATE jobs SET status='queued', claimed=NULL WHERE status='rendering' AND claimed<?", (now - CFG['lease'],))
+        files = [r['file'] for r in rows]
+        con.execute("UPDATE jobs SET status=CASE WHEN reissue_pending=1 THEN 'reissue_queued' ELSE 'queued' END, claimed=NULL "
+                    "WHERE status='rendering' AND claimed<?", (now - CFG['lease'],))
         con.execute('DELETE FROM used_jti WHERE exp<?', (now - 3600,))
-        return [r['file'] for r in rows]
-    for fp in q(run):   # 파일 삭제는 잠금 밖에서
+        # 편집 내용 축약 (기본 90일). 한 번에 500건씩
+        cut = now - CFG['spec_keep_days'] * 86400
+        for r in con.execute("SELECT id,spec FROM jobs WHERE compacted=0 AND created<? AND status NOT IN ('queued','rendering','reissue_queued') LIMIT 500",
+                             (cut,)).fetchall():
+            con.execute('UPDATE jobs SET spec=?, compacted=1 WHERE id=?', (compact_spec(r['spec']), r['id']))
+        con.execute('DELETE FROM job_assets WHERE created<?', (cut,))
+        # 실패한 작업 행, 보관 기간(기본 5년)이 지난 발급 기록
+        for sql, days in (("SELECT id,file FROM jobs WHERE status='failed' AND created<? LIMIT 500", CFG['failed_keep_days']),
+                          ("SELECT id,file FROM jobs WHERE created<? AND status NOT IN ('queued','rendering','reissue_queued') LIMIT 500", CFG['record_keep_days'])):
+            for r in con.execute(sql, (now - days * 86400,)).fetchall():
+                con.execute('DELETE FROM jobs WHERE id=?', (r['id'],))
+                con.execute('DELETE FROM job_assets WHERE job_id=?', (r['id'],))
+                files.append(r['file'])
+        # 그림: 어느 디자인·최근 작업에도 쓰이지 않게 된 것은 삭제 예약, 예약 시각이 지난 것은 삭제
+        con.execute('UPDATE assets SET delete_after=? WHERE delete_after IS NULL '
+                    'AND NOT EXISTS(SELECT 1 FROM asset_refs r WHERE r.asset_id=assets.id) '
+                    'AND NOT EXISTS(SELECT 1 FROM job_assets j WHERE j.asset_id=assets.id)', (now,))
+        gone = con.execute('SELECT id,print_path,preview_path FROM assets WHERE delete_after IS NOT NULL AND delete_after<? '
+                           'AND NOT EXISTS(SELECT 1 FROM asset_refs r WHERE r.asset_id=assets.id) '
+                           'AND NOT EXISTS(SELECT 1 FROM job_assets j WHERE j.asset_id=assets.id) LIMIT 500', (now,)).fetchall()
+        for a in gone:
+            con.execute('DELETE FROM assets WHERE id=?', (a['id'],))
+        return files, [p for a in gone for p in (a['print_path'], a['preview_path'])]
+    files, asset_files = q(run)
+    for fp in files:   # 파일 삭제는 잠금 밖에서
         remove_file(fp)
+    for fp in asset_files:
+        remove_under(assets_root(), fp)
+    RATE.prune()
 
 
 def sweeper():
@@ -298,7 +497,7 @@ def valid_spec(d):
     extra = set(d) - TOP_KEYS
     if extra:
         return '알 수 없는 항목이 있습니다'
-    if d.get('spec_version', 1) != 1:
+    if d.get('spec_version', 1) != 1 or isinstance(d.get('spec_version'), bool):
         return '지원하지 않는 명세 버전'
     pid = d.get('product_id')
     if not isinstance(pid, str) or not PRODUCT_RE.match(pid):
@@ -322,10 +521,15 @@ def valid_spec(d):
                 or not 1 <= len(t['name']) <= MAX_NAME or len(t['text']) > MAX_TEXT or bad_chars(t['name'], False) or bad_chars(t['text'], True)):
             return '글자 편집 형식 오류 (이름 %d자, 글자 %d자 이하, 제어 문자는 줄바꿈만)' % (MAX_NAME, MAX_TEXT)
     imgs = ed.get('images', [])
-    if not isinstance(imgs, list):
-        return '편집 내용 형식 오류'
-    if imgs:
-        return '그림 업로드는 아직 지원하지 않습니다'
+    if not isinstance(imgs, list) or len(imgs) > MAX_IMAGES:
+        return '그림 편집 형식 오류 (%d개 이하)' % MAX_IMAGES
+    names = set()
+    for im in imgs:   # 경로는 받지 않는다. 그림은 서버가 만든 번호(asset_id)로만 (PLAN 1절 2번)
+        if (not isinstance(im, dict) or set(im) != {'name', 'asset_id'} or not isinstance(im['name'], str)
+                or not 1 <= len(im['name']) <= MAX_NAME or bad_chars(im['name'], False)
+                or not isinstance(im['asset_id'], str) or not ASSET_RE.match(im['asset_id']) or im['name'] in names):
+            return '그림 편집 형식 오류 (name, asset_id만. 그림 번호는 업로드 때 받은 값)'
+        names.add(im['name'])
     pr = d.get('print', {})
     if not isinstance(pr, dict) or set(pr) - {'bleed_mm', 'marks'}:
         return '인쇄 옵션 형식 오류'
@@ -338,16 +542,292 @@ def valid_spec(d):
         item = cat.get(pid)
         if not isinstance(item, dict):
             return '없는 상품입니다'
-        allowed = (item.get('editable') or {}).get('texts')
+        editable = item.get('editable') or {}
+        allowed = editable.get('texts')
         if isinstance(allowed, list) and any(t['name'] not in allowed for t in texts):
             return '편집할 수 없는 글자 레이어가 있습니다'
+        allowed_i = editable.get('images') if isinstance(editable.get('images'), list) else []
+        if any(im['name'] not in allowed_i for im in imgs):
+            return '편집할 수 없는 그림 칸이 있습니다'
     return None
+
+
+# ---------------------------------------------------------------- 회원 그림 (A20, D20)
+
+def reencode_image(src, out_dir, aid):
+    """회원 그림을 검사하고 서버가 다시 인코딩한 인쇄용 사본·축소본만 만든다. 원본 바이트는 보관하지 않는다.
+    머리 바이트로 형식 판별 -> 머리 정보의 화소 수 검사(디코딩 전) -> 화소 한도를 건 채 끝까지 디코딩 -> 다시 인코딩.
+    위치 정보 등 메타데이터는 버리고 색 프로파일(ICC)만 남긴다. 회원 파일 이름은 어디에도 쓰지 않는다."""
+    try:
+        from PIL import Image, ImageFile, ImageOps
+    except ImportError:
+        raise HTTPErr(503, '그림 처리 모듈(Pillow)이 설치되어 있지 않습니다', code='no_pillow')
+    maxpx, maxside = CFG['img_max_pixels'], CFG['img_max_side']
+    Image.MAX_IMAGE_PIXELS = maxpx           # 넘으면 Pillow 경고, 두 배 넘으면 열 때 바로 오류
+    ImageFile.LOAD_TRUNCATED_IMAGES = False
+    with open(src, 'rb') as fh:
+        head = fh.read(8)
+    want = 'PNG' if head.startswith(PNG_MAGIC) else 'JPEG' if head.startswith(JPEG_MAGIC) else None
+    if not want:
+        raise HTTPErr(415, 'JPEG, PNG 그림만 올릴 수 있습니다', code='format')
+    too_big = HTTPErr(400, '그림이 너무 큽니다 (긴 변 %d화소, 전체 %d만 화소 이하)' % (maxside, maxpx // 10000), code='too_many_pixels')
+    broken = HTTPErr(400, '그림 파일이 손상되었거나 읽을 수 없습니다', code='broken')
+
+    def opened():
+        im = Image.open(src, formats=[want])            # 다른 형식 해석기는 쓰지 않는다
+        fmt = 'JPEG' if im.format == 'MPO' else im.format
+        if fmt != want:
+            im.close()
+            raise HTTPErr(415, 'JPEG, PNG 그림만 올릴 수 있습니다', code='format')
+        w, h = im.size
+        if w < 1 or h < 1 or max(w, h) > maxside or w * h > maxpx:   # 머리 정보만 읽은 상태(디코딩 전)
+            im.close()
+            raise too_big
+        return im
+    try:
+        im = opened()
+        try:
+            if want == 'PNG' and getattr(im, 'is_animated', False):
+                raise HTTPErr(400, '움직이는 그림(APNG)은 받지 않습니다', code='animated')
+            im.verify()                                  # PNG: 조각별 CRC, 끝(IEND)까지
+        finally:
+            im.close()
+        im = opened()
+        if want == 'JPEG' and getattr(im, 'n_frames', 1) > 1:
+            im.seek(0)                                   # MPO(여러 장 JPEG)는 첫 장만
+        im.load()
+    except HTTPErr:
+        raise
+    except Image.DecompressionBombError:
+        raise too_big
+    except Exception:
+        raise broken
+    try:
+        icc = im.info.get('icc_profile')
+        if not isinstance(icc, bytes) or not 0 < len(icc) <= 4_000_000:
+            icc = None
+        try:
+            orient = im.getexif().get(0x0112, 1)
+        except Exception:
+            orient = 1
+        out = ImageOps.exif_transpose(im) if orient not in (1, None) else im   # 화면에서 보던 방향 그대로 (EXIF는 버리므로)
+        if want == 'JPEG':
+            if out.mode not in ('L', 'RGB', 'CMYK'):
+                out = out.convert('RGB')                 # CMYK는 값을 그대로 유지(D20)
+        else:
+            if out.mode == 'P':
+                out = out.convert('RGBA' if 'transparency' in out.info else 'RGB')
+            elif out.mode == '1':
+                out = out.convert('L')
+            elif out.mode not in ('L', 'LA', 'RGB', 'RGBA'):
+                out = out.convert('RGBA' if 'A' in out.mode else 'RGB')
+        out.info = {}                                    # EXIF·XMP·글 조각 등 메타데이터 버림
+        extra = {'icc_profile': icc} if icc else {}
+        ext = 'png' if want == 'PNG' else 'jpg'
+        pp = os.path.join(out_dir, '%s.print.%s' % (aid, ext))
+        if want == 'PNG':
+            out.save(pp, 'PNG', compress_level=6, **extra)
+        else:
+            out.save(pp, 'JPEG', quality=95, subsampling=0, **extra)
+        # 편집기용 축소본 (긴 변 DS_PREVIEW_SIDE). CMYK는 화면용으로 RGB 변환(프로파일 없이 근사)
+        w, h = out.size
+        side = CFG['preview_side']
+        sc = min(1.0, side / float(max(w, h)))
+        pv = out.resize((max(1, round(w * sc)), max(1, round(h * sc))), Image.LANCZOS, reducing_gap=3.0) if sc < 1.0 else out.copy()
+        pv_icc = extra
+        if pv.mode == 'CMYK':
+            pv, pv_icc = pv.convert('RGB'), {}
+        pv.info = {}
+        if pv.mode in ('RGBA', 'LA'):
+            pvp, pvt = os.path.join(out_dir, '%s.preview.png' % aid), 'image/png'
+            pv.save(pvp, 'PNG', **pv_icc)
+        else:
+            pvp, pvt = os.path.join(out_dir, '%s.preview.jpg' % aid), 'image/jpeg'
+            pv.save(pvp, 'JPEG', quality=85, **pv_icc)
+        h_ = hashlib.sha256()
+        with open(pp, 'rb') as fh:
+            for b in iter(lambda: fh.read(CHUNK), b''):
+                h_.update(b)
+        return {'format': want.lower(), 'w': w, 'h': h, 'mode': out.mode, 'print_path': pp, 'preview_path': pvp,
+                'preview_type': pvt, 'print_bytes': os.path.getsize(pp), 'preview_bytes': os.path.getsize(pvp), 'sha256': h_.hexdigest()}
+    except HTTPErr:
+        raise
+    except Exception:
+        for ext in ('png', 'jpg'):
+            for kind in ('print', 'preview'):
+                remove_under(assets_root(), os.path.join(out_dir, '%s.%s.%s' % (aid, kind, ext)))
+        raise broken
+    finally:
+        im.close()
+
+
+def asset_usage(con, sub):
+    return con.execute('SELECT COALESCE(SUM(bytes+preview_bytes),0) FROM assets WHERE user=?', (sub,)).fetchone()[0]
+
+
+# ---------------------------------------------------------------- 디자인 (A22, D19)
+
+DOC_KEYS = {'app', 'version', 'mode', 'product_id', 'width', 'height', 'canvas', 'edits'}
+
+
+def valid_doc(doc):
+    """{"app":"ds-editor","version":2,"mode":"template|free","product_id","width","height","canvas","edits"}.
+    canvas 안은 해석하지 않는다. 크기·금지 문자열(data: 주소)만 본다."""
+    if not isinstance(doc, dict):
+        return '디자인 형식 오류'
+    if set(doc) - DOC_KEYS:
+        return '디자인에 알 수 없는 항목이 있습니다'
+    if doc.get('app') != 'ds-editor' or doc.get('version') != 2 or isinstance(doc.get('version'), bool):
+        return '디자인 형식 오류 (app, version)'
+    if doc.get('mode') not in ('template', 'free'):
+        return '디자인 형식 오류 (mode)'
+    pid = doc.get('product_id')
+    if pid is not None and not (isinstance(pid, str) and PRODUCT_RE.match(pid)):
+        return '상품 번호 형식 오류'
+    if doc['mode'] == 'template' and pid is None:
+        return '템플릿 디자인에는 상품 번호가 필요합니다'
+    for k in ('width', 'height'):
+        if k in doc and not (is_num(doc[k]) and 0 < doc[k] <= 100000):
+            return '디자인 크기 형식 오류'
+    if not isinstance(doc.get('canvas'), (dict, list)):
+        return '디자인 형식 오류 (canvas)'
+    if 'edits' in doc and not isinstance(doc['edits'], dict):
+        return '디자인 형식 오류 (edits)'
+    stack = [(doc, 0)]
+    while stack:                     # 재귀 없이 모든 문자열(키 포함)을 본다
+        x, dep = stack.pop()
+        if dep > 200:
+            return '디자인 구조가 너무 깊습니다'
+        if isinstance(x, str):
+            if DATA_URI_RE.search(x):
+                return '디자인에 그림 데이터(data: 주소)를 넣을 수 없습니다. 그림은 업로드한 번호로만 넣으세요'
+        elif isinstance(x, dict):
+            for k, v in x.items():
+                if DATA_URI_RE.search(k):
+                    return '디자인에 그림 데이터(data: 주소)를 넣을 수 없습니다. 그림은 업로드한 번호로만 넣으세요'
+                stack.append((v, dep + 1))
+        elif isinstance(x, list):
+            stack.extend((v, dep + 1) for v in x)
+    return None
+
+
+def valid_name(n, default):
+    if n is None:
+        return default
+    if not isinstance(n, str) or not 1 <= len(n) <= MAX_NAME or bad_chars(n, False):
+        raise HTTPErr(400, '이름은 %d자 이하, 제어 문자 없이' % MAX_NAME, code='name')
+    return n
+
+
+def add_auto_version(con, did, rev, now, body, size):
+    """자동 저장 사본: DS_DESIGN_AUTO_BUCKET(10분) 구간마다 마지막 1개만, 디자인당 DS_DESIGN_AUTO_KEEP(20)개까지."""
+    cur = con.execute("INSERT INTO design_versions(design_id,kind,name,rev,created,body,size) VALUES(?,?,?,?,?,?,?)",
+                      (did, 'auto', None, rev, now, body, size))
+    v = cur.lastrowid
+    b0 = math.floor(now / CFG['design_auto_bucket']) * CFG['design_auto_bucket']
+    con.execute("DELETE FROM design_versions WHERE design_id=? AND kind='auto' AND v<>? AND created>=?", (did, v, b0))
+    con.execute("DELETE FROM design_versions WHERE design_id=? AND kind='auto' AND v NOT IN "
+                "(SELECT v FROM design_versions WHERE design_id=? AND kind='auto' ORDER BY v DESC LIMIT ?)",
+                (did, did, CFG['design_auto_keep']))
+
+
+def add_asset_refs(con, sub, did, text):
+    """디자인 본문에 나온 본인 그림 번호를 기록(삭제 예약 해제). canvas를 해석하지 않고 번호 모양 문자열만 찾는다."""
+    ids = sorted(set(ASSET_SCAN_RE.findall(text)))[:500]
+    if not ids:
+        return 0
+    own = [r[0] for r in con.execute('SELECT id FROM assets WHERE user=? AND id IN (%s)' % ','.join('?' * len(ids)), [sub] + ids)]
+    for a in own:
+        con.execute('INSERT OR IGNORE INTO asset_refs(design_id,asset_id) VALUES(?,?)', (did, a))
+        con.execute('UPDATE assets SET delete_after=NULL WHERE id=?', (a,))
+    return len(own)
+
+
+# ---------------------------------------------------------------- 화면 (A16, tools/ds_web/)
+
+TPL = {}
+CHECK_LABELS = {'잉크 총량(TAC)': '잉크 총량', '이미지 해상도': '해상도', '이미지 색상': '그림 색', '벡터 색상': '도형 색',
+                '글꼴 없음(윤곽선)': '글꼴', '글꼴 임베드': '글꼴', '페이지 크기': '크기', '재단/도련 박스': '재단·도련 정보',
+                '검정 글자/선': '검정 글자·선', '투명도 없음': '투명도'}
+
+
+def load_templates():
+    for n in ('layout', 'download', 'message'):
+        with open(os.path.join(WEB_DIR, n + '.html'), encoding='utf8') as f:
+            TPL[n] = f.read()
+
+
+def render(name, **kw):
+    """{{키}}는 HTML 이스케이프, {{{키}}}는 서버가 이미 이스케이프해 만든 조각만."""
+    if not TPL:
+        load_templates()
+
+    def sub(m):
+        if m.group(1):
+            return str(kw.get(m.group(1), ''))
+        return html.escape(str(kw.get(m.group(2), '')), quote=True)
+    return re.sub(r'\{\{\{(\w+)\}\}\}|\{\{(\w+)\}\}', sub, TPL[name])
+
+
+def esc(s):
+    return html.escape(str(s), quote=True)
+
+
+def checks_html(meta_json):
+    """검사 경고(잉크 총량·해상도·도련 자동 확장·글꼴 대체 등)를 한국어 목록으로. 모든 값은 이스케이프."""
+    try:
+        meta = json.loads(meta_json) if meta_json else {}
+        if not isinstance(meta, dict): meta = {}
+    except Exception:
+        meta = {}
+    items = []
+    pf = meta.get('preflight') if isinstance(meta.get('preflight'), list) else []
+    for it in pf[:40]:
+        if isinstance(it, dict) and it.get('result') in ('warn', 'fail'):
+            name = str(it.get('item', ''))[:60]
+            items.append((CHECK_LABELS.get(name, name), str(it.get('detail', ''))[:200]))
+    if meta.get('bleed_fill') == 'mirror':
+        items.append(('도련 자동 확장', '원본에 도련 여유가 없어 가장자리 그림을 뒤집어 채웠습니다'))
+    if meta.get('font_substituted') is True:
+        items.append(('글꼴 대체', '원본 글꼴이 없어 대체 글꼴로 바꾼 글자가 있습니다'))
+    ws = meta.get('warnings') if isinstance(meta.get('warnings'), list) else []
+    for w in ws[:20]:
+        items.append(('안내', str(w)[:200]))
+    note = '<p class="small">자동 검사는 참고용이며 인쇄소의 파일 확인을 대신하지 않습니다.</p>'
+    if not items:
+        return '<section class="checks"><h2>자동 검사</h2><p>경고 없음</p>%s</section>' % note
+    lis = ''.join('<li><b>%s</b> %s</li>' % (esc(a), esc(b)) for a, b in items)
+    return '<section class="checks"><h2>자동 검사에서 확인할 점</h2><ul>%s</ul>%s</section>' % (lis, note)
+
+
+def display_id(r):
+    n = r['reissue'] or 0
+    return r['id'] + ('-R%d' % n if n else '')
+
+
+def link_state(r, t, now):
+    st = r['status']
+    if st == 'reissue_queued' or (st == 'rendering' and r['reissue_pending']):
+        return 'reissuing'
+    if st in ('queued', 'rendering'):
+        return 'pending'
+    if st == 'expired' or (st in ('ready', 'downloaded') and r['expires'] and now > r['expires']):
+        return 'expired'
+    if st not in ('ready', 'downloaded'):
+        return 'unavailable'
+    if int(r['expires'] or 0) != t[1] or (r['reissue'] or 0) != t[2]:
+        return 'stale'                 # 재발급 전에 받은 지난 링크
+    if r['downloads'] >= r['max_dl']:
+        return 'used_up'
+    if not r['file']:
+        return 'unavailable'
+    return 'ok'
 
 
 # ---------------------------------------------------------------- HTTP
 
 class H(BaseHTTPRequestHandler):
-    server_version = 'DSQueue/0.2'
+    server_version = 'DSQueue/0.3'
     sys_version = ''
     protocol_version = 'HTTP/1.0'   # 응답 뒤 연결을 닫는다 (읽지 않은 본문이 다음 요청으로 섞이지 않게)
     timeout = 30                    # main()에서 DS_IO_TIMEOUT으로 덮어씀. 소켓 읽기·쓰기 시간 제한
@@ -378,6 +858,21 @@ class H(BaseHTTPRequestHandler):
         self._sent = True
         if self.command != 'HEAD' and body:
             self.wfile.write(body)
+
+    def send_page(self, code, title, body_html, headers=()):
+        body = render('layout', title=title, body=body_html).encode()
+        self.send_response(code)
+        for k, v in [('Content-Type', 'text/html; charset=utf-8'), ('Content-Length', str(len(body))), ('Cache-Control', 'no-store'),
+                     ('X-Content-Type-Options', 'nosniff'), ('X-Frame-Options', 'DENY'), ('Referrer-Policy', 'no-referrer'),
+                     ('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")] + list(headers):
+            self.send_header(k, v)
+        self.end_headers()
+        self._sent = True
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def message_page(self, code, title, message, action_html='', headers=()):
+        return self.send_page(code, title, render('message', message=message, action=action_html), headers)
 
     # ---- 본문 읽기 (Q3, Q4)
     def content_length(self, required=False):
@@ -416,12 +911,23 @@ class H(BaseHTTPRequestHandler):
     def json_body(self, limit=None):
         raw = self.body(limit or CFG['max_json'])
         try:
-            d = json.loads(raw or b'{}')
+            d = strict_json(raw or b'{}')
         except Exception:
             raise HTTPErr(400, 'JSON 형식 오류')
         if not isinstance(d, dict):
             raise HTTPErr(400, 'JSON 형식 오류')
         return d
+
+    def form_body(self, limit=4096):
+        if self.content_length() == 0:
+            return {}
+        ct = (self.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+        if ct != 'application/x-www-form-urlencoded':
+            raise HTTPErr(415, 'form 형식으로 보내세요')
+        try:
+            return {k: v[0] for k, v in urllib.parse.parse_qs(self.body(limit).decode('ascii'), max_num_fields=10).items()}
+        except (UnicodeDecodeError, ValueError):
+            raise HTTPErr(400, '형식 오류')
 
     # ---- 인증
     def cookies(self):
@@ -433,18 +939,21 @@ class H(BaseHTTPRequestHandler):
         return {k: v.value for k, v in c.items()}
 
     def member(self):
+        if self._member is not False:
+            return self._member
+        s = None
         v = self.cookies().get('ds_session')
         if v:
             s = session_read(v)
             if s:
                 s['via'] = 'cookie'
-                return s
-        if CFG['dev_auth']:
+        if not s and CFG['dev_auth']:
             u = (self.headers.get('X-User') or '').strip()
             if SUB_RE.match(u):
                 tier = self.headers.get('X-Tier', 'premium')
-                return {'sub': u, 'tier': tier if tier in TIERS else 'premium', 'tier_exp': None, 'via': 'dev'}
-        return None
+                s = {'sub': u, 'tier': tier if tier in TIERS else 'premium', 'tier_exp': None, 'tchk': time.time(), 'via': 'dev'}
+        self._member = s
+        return s
 
     def need_member(self):
         s = self.member()
@@ -458,6 +967,33 @@ class H(BaseHTTPRequestHandler):
         h = self.headers.get('Authorization', '')
         return h.startswith('Bearer ') and any(hmac.compare_digest(h[7:].encode(), t.encode()) for t in CFG['worker_tokens'])
 
+    def client_ip(self):
+        ip = self.client_address[0] if self.client_address else '-'
+        if CFG['trust_proxy']:     # 앞단 프록시가 붙인 X-Forwarded-For의 마지막 값(프록시가 본 상대 주소)
+            xff = self.headers.get('X-Forwarded-For', '')
+            if xff:
+                try: ip = str(ipaddress.ip_address(xff.split(',')[-1].strip()))
+                except ValueError: pass
+        return ip
+
+    def rate(self, key, per_min, what='요청'):
+        wait = RATE.hit(key, per_min)
+        if wait:
+            raise HTTPErr(429, '%s이 너무 잦습니다. %d초 뒤에 다시 시도하세요' % (what, wait), headers=[('Retry-After', str(wait))],
+                          code='rate_limited', retry_after=wait)
+
+    def recheck_extra(self):
+        return {'recheck_url': CFG['recheck_url']} if CFG['recheck_url'] else {}
+
+    def check_issue_tier(self, s, now):
+        """D17: 발급은 프리미엄·골드만. D16: 발급 직전 등급 정보가 1시간보다 오래됐거나 등급 기간이 지났으면 다시 확인."""
+        if s['tier'] not in CFG['issue_tiers']:
+            raise HTTPErr(403, '인쇄용 PDF 발급은 %s 회원 전용입니다' % '·'.join(TIER_KO.get(t, t) for t in CFG['issue_tiers']),
+                          code='tier_forbidden', **self.recheck_extra())
+        te = s.get('tier_exp')
+        if (is_num(te) and te <= now) or not is_num(s.get('tchk')) or now - s['tchk'] > CFG['tier_fresh']:
+            raise HTTPErr(401, '회원 등급을 다시 확인해야 합니다. 위즈홈을 거쳐 다시 들어와 주세요', code='tier_recheck', **self.recheck_extra())
+
     # ---- 진입
     def do_GET(self): self.route()
     def do_HEAD(self): self.route()
@@ -466,12 +1002,17 @@ class H(BaseHTTPRequestHandler):
     def do_DELETE(self): self.route()
 
     def route(self):
-        self._sent = False
+        self._sent, self._html, self._member = False, False, False
         try:
             self.dispatch()
         except HTTPErr as e:
             if not self._sent:
-                self.send(e.code, dict({'error': e.msg}, **e.extra))
+                if self._html:
+                    self.message_page(e.code, {401: '로그인이 필요합니다', 403: '받을 수 없습니다', 404: '찾을 수 없습니다', 410: '기간이 지났습니다',
+                                               429: '잠시 뒤 다시 시도하세요'}.get(e.code, '요청을 처리하지 못했습니다'),
+                                      e.msg, e.html_action, e.headers)
+                else:
+                    self.send(e.code, dict({'error': e.msg}, **e.extra), e.headers)
             self.close_connection = True
         except (ClientGone, ConnectionError, socket.timeout, BrokenPipeError):
             self.close_connection = True
@@ -486,20 +1027,34 @@ class H(BaseHTTPRequestHandler):
         m = 'GET' if self.command == 'HEAD' else self.command
         url = urllib.parse.urlsplit(self.path)
         p = [x for x in url.path.split('/') if x]
+        if p[:1] == ['d']:
+            self._html = True
+        if p[:2] == ['api', 'worker']:
+            if not self.worker_ok():
+                self.rate('ip:' + self.client_ip(), CFG['rate_ip'])
+                raise HTTPErr(401, '작업기 인증 실패')
+            return self.worker_routes(m, p)
+        # 요청 속도 제한 (A15): IP별, 로그인 회원별
+        self.rate('ip:' + self.client_ip(), CFG['rate_ip'])
+        s = self.member()
+        if s:
+            self.rate('m:' + s['sub'], CFG['rate_member'])
         if p[:1] == ['auth']:
             return self.auth_routes(m, p, url)
-        if p[:2] == ['api', 'worker']:
-            return self.worker_routes(m, p)
+        if p[:1] == ['d']:
+            return self.d_routes(m, p)
         if m == 'GET' and p == ['api', 'me']:
-            s = self.need_member()
-            return self.send(200, {'sub': s['sub'], 'tier': s['tier'], 'tier_exp': s.get('tier_exp'),
-                                   'csrf': csrf_for(s) if s['via'] == 'cookie' else None})
-        if m == 'POST' and p == ['api', 'jobs']:
+            return self.api_me()
+        if p == ['api', 'jobs'] and m == 'POST':
             return self.create_job()
-        if m == 'GET' and len(p) == 3 and p[:2] == ['api', 'jobs']:
+        if len(p) == 3 and p[:2] == ['api', 'jobs'] and m == 'GET':
             return self.job_status(p[2])
-        if m == 'GET' and len(p) == 2 and p[0] == 'd':
-            return self.download(p[1])
+        if len(p) == 4 and p[:2] == ['api', 'jobs'] and p[3] == 'reissue' and m == 'POST':
+            return self.api_reissue(p[2])
+        if p[:2] == ['api', 'assets']:
+            return self.asset_routes(m, p)
+        if p[:2] == ['api', 'designs']:
+            return self.design_routes(m, p)
         raise HTTPErr(404, '없는 주소')
 
     # ---- 로그인 넘겨받기
@@ -545,31 +1100,80 @@ class H(BaseHTTPRequestHandler):
         raise HTTPErr(404, '없는 주소')
 
     # ---- 회원
+    def api_me(self):
+        s = self.need_member()
+        now = time.time()
+        fresh = is_num(s.get('tchk')) and now - s['tchk'] <= CFG['tier_fresh'] and not (is_num(s.get('tier_exp')) and s['tier_exp'] <= now)
+        out = {'sub': s['sub'], 'tier': s['tier'], 'tier_exp': s.get('tier_exp'), 'csrf': csrf_for(s) if s['via'] == 'cookie' else None,
+               'can_issue': s['tier'] in CFG['issue_tiers'], 'tier_fresh': bool(fresh), 'quota': quota_info(s['sub'], s['tier'], now)}
+        out.update(self.recheck_extra())
+        return self.send(200, out)
+
     def create_job(self):
         s = self.need_member()
+        self.rate('i:' + s['sub'], CFG['rate_issue'], '발급 요청')
+        now = time.time()
+        self.check_issue_tier(s, now)
         d = self.json_body()
         err = valid_spec(d)
         if err:
             raise HTTPErr(400, err)
-        spec = json.dumps({k: d[k] for k in ('spec_version', 'design_id', 'size', 'edits', 'print', 'terms_version') if k in d}, ensure_ascii=False)
+        imgs = (d.get('edits') or {}).get('images') or []
+        aids = sorted({im['asset_id'] for im in imgs})
+        if aids:   # 남의 그림 번호는 없는 것과 같다(404)
+            own = q(lambda con: {r[0] for r in con.execute('SELECT id FROM assets WHERE user=? AND id IN (%s)' % ','.join('?' * len(aids)),
+                                                             [s['sub']] + aids)})
+            if own != set(aids):
+                raise HTTPErr(404, '그림을 찾을 수 없습니다', code='asset_not_found')
+            if not CFG['image_edits']:
+                raise HTTPErr(400, '그림 바꾸기 발급은 아직 열리지 않았습니다', code='image_edits_closed')
+        spec_d = {k: d[k] for k in ('spec_version', 'design_id', 'size', 'edits', 'print', 'terms_version') if k in d}
+        spec = json.dumps(spec_d, ensure_ascii=False)
+        spec_hash = hashlib.sha256((d['product_id'] + '\n' + json.dumps(spec_d, ensure_ascii=False, sort_keys=True, separators=(',', ':'))).encode()).hexdigest()
+        lim = tier_limits(s['tier'])
 
         def ins(con):
-            n = con.execute("SELECT COUNT(*) FROM jobs WHERE user=? AND status IN ('queued','rendering')", (s['sub'],)).fetchone()[0]
+            if CFG['dedup'] > 0:   # 같은 회원·상품·명세를 10분 안에 다시 보내면 기존 작업 (D23)
+                r = con.execute("SELECT id,status FROM jobs WHERE user=? AND spec_hash=? AND created>? AND status NOT IN ('failed','hold') "
+                                "ORDER BY created DESC LIMIT 1", (s['sub'], spec_hash, now - CFG['dedup'])).fetchone()
+                if r:
+                    return ('dup', r['id'], r['status'])
+            n = con.execute("SELECT COUNT(*) FROM jobs WHERE user=? AND status IN ('queued','rendering') AND COALESCE(reissue_pending,0)=0",
+                            (s['sub'],)).fetchone()[0]
             if n >= CFG['max_active']:
-                return None
+                return ('active',)
+            mu, du = count_usage(con, s['sub'], now)
+            if mu >= lim[0]:
+                return ('month', mu)
+            if du >= lim[1]:
+                return ('day', du)
             for _ in range(5):
-                jid = 'DS-%s-%s' % (time.strftime('%Y%m%d'), secrets.token_hex(6).upper())
+                jid = 'DS-%s-%s' % (time.strftime('%Y%m%d', time.gmtime(now + CFG['tz_hours'] * 3600)), secrets.token_hex(6).upper())
                 try:
-                    con.execute('INSERT INTO jobs(id,user,product_id,spec,status,created,max_dl) VALUES(?,?,?,?,?,?,?)',
-                                (jid, s['sub'], d['product_id'], spec, 'queued', time.time(), CFG['max_dl']))
-                    return jid
+                    con.execute('INSERT INTO jobs(id,user,product_id,spec,status,created,max_dl,spec_hash,tier) VALUES(?,?,?,?,?,?,?,?,?)',
+                                (jid, s['sub'], d['product_id'], spec, 'queued', now, CFG['max_dl'], spec_hash, s['tier']))
+                    break
                 except sqlite3.IntegrityError:
                     continue
-            raise RuntimeError('job id collision')
-        jid = q(ins)
-        if not jid:
-            raise HTTPErr(429, '처리 중인 작업이 너무 많습니다 (%d건)' % CFG['max_active'])
-        return self.send(201, {'id': jid, 'status': 'queued'})
+            else:
+                raise RuntimeError('job id collision')
+            for a in aids:
+                con.execute('INSERT OR IGNORE INTO job_assets(job_id,asset_id,created) VALUES(?,?,?)', (jid, a, now))
+                con.execute('UPDATE assets SET delete_after=NULL WHERE id=?', (a,))
+            return ('ok', jid, mu + 1, du + 1)
+        r = q(ins)
+        if r[0] == 'dup':
+            return self.send(200, {'id': r[1], 'status': r[2], 'duplicate': True})
+        if r[0] == 'active':
+            raise HTTPErr(429, '처리 중인 작업이 너무 많습니다 (%d건)' % CFG['max_active'], code='active_limit')
+        _, _, nday, nmonth = period_starts(now)
+        if r[0] == 'month':
+            raise HTTPErr(429, '이번 달 발급 한도(%d건)를 모두 썼습니다' % lim[0], headers=[('Retry-After', str(int(nmonth - now) + 1))],
+                          code='month_limit', limit=lim[0], used=r[1])
+        if r[0] == 'day':
+            raise HTTPErr(429, '오늘 발급 한도(%d건)를 모두 썼습니다' % lim[1], headers=[('Retry-After', str(int(nday - now) + 1))],
+                          code='day_limit', limit=lim[1], used=r[1])
+        return self.send(201, {'id': r[1], 'status': 'queued', 'month_left': max(0, lim[0] - r[2]), 'day_left': max(0, lim[1] - r[3])})
 
     def own_job(self, jid, s):
         if not ID_RE.match(jid):
@@ -577,64 +1181,173 @@ class H(BaseHTTPRequestHandler):
         r = q(lambda con: con.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone())
         return r if r and r['user'] == s['sub'] else None
 
+    def reissue_left(self, r, now):
+        issued = r['issued'] or r['finished']
+        if r['compacted'] or not issued or now - issued > CFG['reissue_days'] * 86400:
+            return 0
+        return max(0, CFG['reissue_free'] - (r['reissue'] or 0))
+
     def job_status(self, jid):
         s = self.need_member()
         r = self.own_job(jid, s)
         if not r:
             raise HTTPErr(404, '작업을 찾을 수 없습니다')
         st = r['status']
-        if st in ('ready', 'downloaded') and r['expires'] and r['expires'] < time.time():
+        now = time.time()
+        if st in ('ready', 'downloaded') and r['expires'] and r['expires'] < now:
             st = 'expired'
-        out = {'id': r['id'], 'status': st, 'downloads': r['downloads'], 'max_downloads': r['max_dl'], 'error': r['error']}
+        out = {'id': r['id'], 'issue_id': display_id(r), 'status': st, 'downloads': r['downloads'], 'max_downloads': r['max_dl'],
+               'error': r['error'], 'reissue': r['reissue'] or 0, 'reissue_pending': bool(r['reissue_pending'])}
         if st in ('ready', 'downloaded'):
             out['expires'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['expires']))
-            out['download_url'] = '/d/' + make_link(r['id'], r['expires'])
+            out['download_url'] = '/d/' + make_link(r['id'], r['expires'], r['reissue'] or 0)
+        if st in ('ready', 'downloaded', 'expired'):
+            out['reissue_left'] = self.reissue_left(r, now)
         if st == 'queued':
             out['ahead'] = q(lambda con: con.execute("SELECT COUNT(*) FROM jobs WHERE status='queued' AND created<?", (r['created'],)).fetchone()[0])
         return self.send(200, out)
 
-    def download(self, tok):
+    # ---- 재발급 (D09)
+    def do_reissue(self, s, jid):
+        """-> (상태코드, 응답 dict)"""
+        self.rate('i:' + s['sub'], CFG['rate_issue'], '발급 요청')
+        now = time.time()
+
+        def run(con):
+            r = con.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+            if not r or r['user'] != s['sub']:
+                return (404, None)
+            st = r['status']
+            if st in ('ready', 'downloaded') and r['expires'] and now <= r['expires'] and r['downloads'] < r['max_dl']:
+                return (409, 'still_valid')
+            if st not in ('ready', 'downloaded', 'expired'):
+                return (409, 'reissuing' if st == 'reissue_queued' or r['reissue_pending'] else 'not_issued')
+            if self.reissue_left(r, now) <= 0:
+                return (409, 'new_issue')
+            con.execute("UPDATE jobs SET status='reissue_queued', file=NULL, reissue_pending=1, claimed=NULL, error=NULL WHERE id=?", (jid,))
+            return (202, r['file'], (r['reissue'] or 0) + 1)
+        res = q(run)
+        if res[0] == 404:
+            raise HTTPErr(404, '작업을 찾을 수 없습니다')
+        if res[0] == 409:
+            msg = {'still_valid': '지금 링크로 아직 받을 수 있습니다',
+                   'reissuing': '이미 재발급을 준비하고 있습니다',
+                   'not_issued': '발급이 끝난 작업만 재발급할 수 있습니다',
+                   'new_issue': '무료 재발급 기간(%d일) 또는 횟수(%d회)가 지났습니다. 새 발급으로 진행해 주세요' % (CFG['reissue_days'], CFG['reissue_free'])}[res[1]]
+            return 409, {'error': msg, 'code': res[1]}
+        remove_file(res[1])
+        return 202, {'id': jid, 'status': 'reissue_queued', 'reissue': res[2], 'issue_id': '%s-R%d' % (jid, res[2])}
+
+    def api_reissue(self, jid):
+        s = self.need_member()
+        if not ID_RE.match(jid):
+            raise HTTPErr(404, '작업을 찾을 수 없습니다')
+        code, out = self.do_reissue(s, jid)
+        return self.send(code, out)
+
+    # ---- 다운로드 확인 화면 (A16, D08)
+    def reissue_form(self, tok, s):
+        if s.get('via') != 'cookie':
+            return '<form method="post" action="/d/%s/reissue"><button type="submit">재발급 요청</button></form>' % esc(tok)
+        return ('<form method="post" action="/d/%s/reissue"><input type="hidden" name="csrf" value="%s">'
+                '<button type="submit">재발급 요청</button></form>' % (esc(tok), esc(csrf_for(s))))
+
+    def d_context(self, tok):
         t = parse_link(tok)
         if not t:
-            raise HTTPErr(403, '유효하지 않은 링크입니다')
-        s = self.member()   # 브라우저는 쿠키로 본인 확인 (헤더 불필요)
+            raise HTTPErr(403, '유효하지 않은 링크입니다. 작업 상태 화면에서 링크를 다시 받아 주세요')
+        s = self.member()
         if not s:
-            raise HTTPErr(401, '로그인이 필요합니다', code='login_required')
+            act = '<p><a href="%s">위즈홈에서 로그인하기</a></p>' % esc(CFG['login_url']) if CFG['login_url'] else ''
+            raise HTTPErr(401, '파일을 받으려면 로그인이 필요합니다. 위즈홈에 로그인한 뒤 "디스로 편집"으로 다시 들어와 이 링크를 열어 주세요',
+                          html_action=act)
         r = self.own_job(t[0], s)
         if not r:
-            raise HTTPErr(403, '본인의 파일만 내려받을 수 있습니다')
+            raise HTTPErr(403, '본인이 발급한 파일만 받을 수 있습니다')
+        return s, r, t
+
+    def d_state_error(self, state, tok, s, r):
+        if state == 'expired':
+            act = self.reissue_form(tok, s)
+            if r['error']:
+                act = '<p class="note">마지막 재발급 오류: %s</p>' % esc(r['error'][:300]) + act
+            raise HTTPErr(410, '다운로드 기간이 지났습니다. 발급 후 %d일 안이면 무료로 %d회까지 재발급할 수 있습니다' % (CFG['reissue_days'], CFG['reissue_free']),
+                          html_action=act)
+        if state == 'used_up':
+            raise HTTPErr(429, '다운로드 횟수(%d회)를 모두 사용했습니다' % r['max_dl'], html_action=self.reissue_form(tok, s))
+        if state == 'reissuing':
+            raise HTTPErr(409, '재발급을 준비하고 있습니다. 준비되면 작업 상태 화면에 새 링크가 나옵니다')
+        if state == 'pending':
+            raise HTTPErr(409, '아직 파일을 만들고 있습니다. 잠시 뒤 다시 열어 주세요')
+        raise HTTPErr(404, '받을 수 있는 파일이 없습니다')
+
+    def d_routes(self, m, p):
+        tok = p[1] if len(p) > 1 else ''
+        if len(p) == 2 and m == 'GET':
+            return self.d_page(tok)
+        if len(p) == 2 and m == 'POST':
+            return self.d_download(tok)
+        if len(p) == 3 and p[2] == 'reissue' and m == 'POST':
+            return self.d_reissue(tok)
+        raise HTTPErr(404, '없는 주소')
+
+    def d_page(self, tok):
+        """확인 화면: 횟수를 바꾸지 않는다 (링크 미리보기 로봇 대비, D08)."""
+        s, r, t = self.d_context(tok)
         now = time.time()
-        if r['status'] == 'expired' or now > t[1] or (r['expires'] and now > r['expires']):
-            raise HTTPErr(410, '다운로드 기간이 지났습니다. 재발급을 요청하세요')
-        if r['status'] not in ('ready', 'downloaded') or not r['file']:
-            raise HTTPErr(404, '파일이 없습니다')
-        if r['downloads'] >= r['max_dl']:
-            raise HTTPErr(429, '다운로드 횟수(%d회)를 모두 사용했습니다' % r['max_dl'])
+        state = link_state(r, t, now)
+        if state == 'stale':
+            loc = '/d/' + make_link(r['id'], r['expires'], r['reissue'] or 0)
+            return self.message_page(302, '새 링크로 이동합니다', '재발급된 새 링크로 이동합니다', '<p><a href="%s">새 링크 열기</a></p>' % esc(loc),
+                                     headers=[('Location', loc)])
+        if state != 'ok':
+            return self.d_state_error(state, tok, s, r)
+        body = render('download', issue_id=display_id(r), left=r['max_dl'] - r['downloads'], max=r['max_dl'],
+                      expires=fmt_time(r['expires']), checks=checks_html(r['meta']), tok=tok,
+                      csrf=csrf_for(s) if s['via'] == 'cookie' else '')
+        return self.send_page(200, '인쇄용 PDF 내려받기', body)
+
+    def d_csrf(self, s):
+        form = self.form_body()
+        if s['via'] == 'cookie' and not csrf_ok(s, form.get('csrf') or self.headers.get('X-CSRF-Token', '')):
+            raise HTTPErr(403, '화면이 오래되었습니다. 링크를 다시 열어 주세요')
+
+    def d_reissue(self, tok):
+        s, r, t = self.d_context(tok)
+        self.d_csrf(s)
+        code, out = self.do_reissue(s, r['id'])
+        if code == 202:
+            return self.message_page(202, '재발급을 요청했습니다', '재발급번호 %s. 준비되면 작업 상태 화면에 새 링크가 나옵니다. 기간과 횟수는 새로 시작합니다' % out['issue_id'])
+        return self.message_page(409, '재발급할 수 없습니다', out['error'])
+
+    def d_download(self, tok):
+        """POST로만 파일이 나간다. 횟수는 전송이 끝까지 간 경우에만 1 늘린다 (D08)."""
+        s, r, t = self.d_context(tok)
+        self.d_csrf(s)
+        state = link_state(r, t, time.time())
+        if state == 'stale':
+            raise HTTPErr(410, '지난 링크입니다. 링크를 다시 열어 주세요')
+        if state != 'ok':
+            return self.d_state_error(state, tok, s, r)
         try:
             f = open(r['file'], 'rb')
         except OSError:
-            raise HTTPErr(404, '파일이 없습니다')
+            raise HTTPErr(404, '받을 수 있는 파일이 없습니다')
         with f:
             size = os.fstat(f.fileno()).st_size
             head = [('Content-Type', 'application/pdf'), ('Content-Length', str(size)),
-                    ('Content-Disposition', 'attachment; filename="%s.pdf"' % r['id']), ('X-Content-SHA256', r['sha256'] or ''),
+                    ('Content-Disposition', 'attachment; filename="%s.pdf"' % display_id(r)), ('X-Content-SHA256', r['sha256'] or ''),
                     ('Cache-Control', 'no-store'), ('X-Content-Type-Options', 'nosniff'), ('Referrer-Policy', 'no-referrer')]
-            if self.command == 'HEAD':   # 횟수 불변
-                self.send_response(200)
-                for k, v in head: self.send_header(k, v)
-                self.end_headers(); self._sent = True
-                return
-            # 진행 중인 전송도 한도에 넣어(동시 요청으로 넘지 않게) 자리를 잡고, 횟수는 전송이 끝까지 간 경우에만 1 늘린다 (D08)
             jid = r['id']
 
-            def reserve(con):
-                x = con.execute('SELECT downloads,max_dl,status FROM jobs WHERE id=?', (jid,)).fetchone()
-                if not x or x['status'] not in ('ready', 'downloaded') or x['downloads'] + INFLIGHT.get(jid, 0) >= x['max_dl']:
+            def reserve(con):   # 진행 중인 전송도 한도에 넣어(동시 요청으로 넘지 않게) 자리를 잡는다
+                x = con.execute('SELECT downloads,max_dl,status,file FROM jobs WHERE id=?', (jid,)).fetchone()
+                if not x or x['status'] not in ('ready', 'downloaded') or x['file'] != r['file'] or x['downloads'] + INFLIGHT.get(jid, 0) >= x['max_dl']:
                     return False
                 INFLIGHT[jid] = INFLIGHT.get(jid, 0) + 1
                 return True
             if not q(reserve):
-                raise HTTPErr(429, '다운로드 횟수(%d회)를 모두 사용했습니다' % r['max_dl'])
+                raise HTTPErr(429, '다운로드 횟수(%d회)를 모두 사용했습니다' % r['max_dl'], html_action=self.reissue_form(tok, s))
             done = False
             try:
                 self.send_response(200)
@@ -662,20 +1375,298 @@ class H(BaseHTTPRequestHandler):
                 if not done:
                     self.close_connection = True
 
+    # ---- 파일 보내기 (그림)
+    def send_file(self, path, root, headers):
+        rp = os.path.realpath(path or '')
+        if not rp.startswith(os.path.realpath(root) + os.sep):
+            raise HTTPErr(404, '없습니다')
+        try:
+            f = open(rp, 'rb')
+        except OSError:
+            raise HTTPErr(404, '없습니다')
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            self.send_response(200)
+            for k, v in list(headers) + [('Content-Length', str(size)), ('X-Content-Type-Options', 'nosniff')]:
+                self.send_header(k, v)
+            self.end_headers(); self._sent = True
+            if self.command == 'HEAD':
+                return
+            for b in iter(lambda: f.read(CHUNK), b''):
+                self.wfile.write(b)
+
+    # ---- 회원 그림 (A20)
+    def asset_routes(self, m, p):
+        s = self.need_member()
+        if m == 'POST' and p == ['api', 'assets']:
+            return self.upload_asset(s)
+        if len(p) < 3 or not ASSET_RE.match(p[2]):
+            raise HTTPErr(404, '그림을 찾을 수 없습니다')
+        a = q(lambda con: con.execute('SELECT * FROM assets WHERE id=? AND user=?', (p[2], s['sub'])).fetchone())
+        if not a:
+            raise HTTPErr(404, '그림을 찾을 수 없습니다')   # 남의 그림도 같은 응답
+        if m == 'GET' and len(p) == 3:
+            return self.send(200, {'asset_id': a['id'], 'w': a['w'], 'h': a['h'], 'format': a['format'], 'mode': a['mode'],
+                                   'bytes': a['bytes'], 'preview_url': '/api/assets/%s/preview' % a['id']})
+        if m == 'GET' and len(p) == 4 and p[3] == 'preview':
+            ext = 'png' if a['preview_type'] == 'image/png' else 'jpg'
+            return self.send_file(a['preview_path'], assets_root(), [
+                ('Content-Type', a['preview_type']), ('Cache-Control', 'private, max-age=3600'),
+                ('Content-Disposition', 'inline; filename="preview.%s"' % ext), ('Content-Security-Policy', "default-src 'none'; sandbox")])
+        raise HTTPErr(404, '없는 주소')
+
+    def upload_asset(self, s):
+        n = self.content_length(required=True)
+        if n > CFG['img_max_bytes']:
+            raise HTTPErr(413, '그림 파일은 %dMB 이하만 올릴 수 있습니다' % (CFG['img_max_bytes'] // 1_000_000), code='too_large')
+        if n < 8:
+            raise HTTPErr(400, '그림 파일이 아닙니다', code='format')
+        if q(lambda con: asset_usage(con, s['sub'])) + n > CFG['asset_quota']:
+            raise HTTPErr(413, '그림 저장 공간(%dMB)을 모두 썼습니다. 쓰지 않는 디자인을 지워 주세요' % (CFG['asset_quota'] // 1_000_000), code='quota')
+        tmpd = os.path.join(assets_root(), 'tmp')
+        os.makedirs(tmpd, exist_ok=True)
+        mdir = member_dir(s['sub'])
+        os.makedirs(mdir, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=tmpd, suffix='.up')   # 이름은 서버가 정한다. 회원 파일 이름은 받지도 쓰지도 않음
+        aid = 'A' + secrets.token_hex(12).upper()
+        outs = []
+        try:
+            with os.fdopen(fd, 'wb') as f:      # 흘려 받기(1MB 단위, 메모리에 통째로 올리지 않음)
+                head = b''
+                for b in self.read_chunks(n):
+                    if len(head) < 8:
+                        head += b[:8 - len(head)]
+                        if len(head) >= 8 and not (head.startswith(PNG_MAGIC) or head.startswith(JPEG_MAGIC)):
+                            raise HTTPErr(415, 'JPEG, PNG 그림만 올릴 수 있습니다', code='format')
+                    f.write(b)
+            if not DECODE_SEM.acquire(timeout=30):
+                raise HTTPErr(503, '그림 처리가 밀려 있습니다. 잠시 뒤 다시 시도하세요', headers=[('Retry-After', '10')])
+            try:
+                info = reencode_image(tmp, mdir, aid)
+            finally:
+                DECODE_SEM.release()
+            outs = [info['print_path'], info['preview_path']]
+            total = info['print_bytes'] + info['preview_bytes']
+            now = time.time()
+
+            def ins(con):
+                if asset_usage(con, s['sub']) + total > CFG['asset_quota']:
+                    return False
+                con.execute('INSERT INTO assets(id,user,format,w,h,mode,bytes,preview_bytes,sha256,print_path,preview_path,preview_type,created,delete_after) '
+                            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                            (aid, s['sub'], info['format'], info['w'], info['h'], info['mode'], info['print_bytes'], info['preview_bytes'],
+                             info['sha256'], info['print_path'], info['preview_path'], info['preview_type'], now,
+                             now + CFG['asset_grace_days'] * 86400))   # 어느 디자인에도 쓰이지 않으면 30일 뒤 삭제
+                return True
+            if not q(ins):
+                raise HTTPErr(413, '그림 저장 공간(%dMB)을 모두 썼습니다' % (CFG['asset_quota'] // 1_000_000), code='quota')
+            outs = []
+            return self.send(201, {'asset_id': aid, 'w': info['w'], 'h': info['h'], 'format': info['format'], 'mode': info['mode'],
+                                   'bytes': info['print_bytes'], 'preview_url': '/api/assets/%s/preview' % aid})
+        finally:
+            try: os.remove(tmp)
+            except OSError: pass
+            for o in outs:
+                remove_under(assets_root(), o)
+
+    # ---- 디자인 (A22)
+    def design_body(self):
+        n = self.content_length()
+        if n > CFG['design_max_bytes'] + 8192:
+            raise HTTPErr(413, '디자인이 너무 큽니다 (%dMB 이하)' % (CFG['design_max_bytes'] // 1_000_000), code='too_large')
+        raw = b''.join(self.read_chunks(n))
+        try:
+            d = strict_json(raw or b'{}')
+        except Exception:
+            raise HTTPErr(400, 'JSON 형식 오류')
+        if not isinstance(d, dict) or set(d) - {'name', 'doc', 'rev', 'force'}:
+            raise HTTPErr(400, '형식 오류 (name, doc, rev, force)')
+        return d
+
+    def pack_doc(self, doc):
+        err = valid_doc(doc)
+        if err:
+            raise HTTPErr(400, err, code='doc')
+        text = json.dumps(doc, ensure_ascii=False, separators=(',', ':'))
+        size = len(text.encode())
+        if size > CFG['design_max_bytes']:
+            raise HTTPErr(413, '디자인이 너무 큽니다 (%dMB 이하)' % (CFG['design_max_bytes'] // 1_000_000), code='too_large')
+        n_assets = len(set(ASSET_SCAN_RE.findall(text)))
+        if n_assets > CFG['design_max_assets']:
+            raise HTTPErr(400, '디자인 하나에 그림은 %d장까지입니다' % CFG['design_max_assets'], code='too_many_assets')
+        return text, zlib.compress(text.encode(), 6), size
+
+    def design_routes(self, m, p):
+        s = self.need_member()
+        sub = s['sub']
+        if p == ['api', 'designs']:
+            if m == 'GET':
+                rows = q(lambda con: con.execute('SELECT id,name,rev,created,updated,size,product_id,mode FROM designs WHERE user=? ORDER BY updated DESC',
+                                                 (sub,)).fetchall())
+                return self.send(200, {'designs': [dict(r) for r in rows], 'limit': CFG['design_max']})
+            if m == 'POST':
+                d = self.design_body()
+                name = valid_name(d.get('name'), '제목 없음')
+                text, body, size = self.pack_doc(d.get('doc'))
+                now = time.time()
+                did = 'D' + secrets.token_hex(12).upper()
+
+                def ins(con):
+                    if con.execute('SELECT COUNT(*) FROM designs WHERE user=?', (sub,)).fetchone()[0] >= CFG['design_max']:
+                        return False
+                    con.execute('INSERT INTO designs(id,user,name,rev,created,updated,body,size,product_id,mode) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                                (did, sub, name, 1, now, now, body, size, d['doc'].get('product_id'), d['doc']['mode']))
+                    add_auto_version(con, did, 1, now, body, size)
+                    add_asset_refs(con, sub, did, text)
+                    return True
+                if not q(ins):
+                    raise HTTPErr(409, '디자인은 %d개까지 저장할 수 있습니다' % CFG['design_max'], code='design_limit')
+                return self.send(201, {'id': did, 'rev': 1, 'updated': now, 'name': name})
+            raise HTTPErr(404, '없는 주소')
+        if len(p) < 3 or not DESIGN_ID_RE.match(p[2]):
+            raise HTTPErr(404, '디자인을 찾을 수 없습니다')
+        did = p[2]
+        own = q(lambda con: con.execute('SELECT id,name,rev,updated,body FROM designs WHERE id=? AND user=?', (did, sub)).fetchone())
+        if not own:
+            raise HTTPErr(404, '디자인을 찾을 수 없습니다')   # 남의 디자인도 같은 응답
+        rest = p[3:]
+        if not rest:
+            if m == 'GET':
+                return self.send(200, {'id': did, 'name': own['name'], 'rev': own['rev'], 'updated': own['updated'],
+                                       'doc': json.loads(zlib.decompress(own['body']))})
+            if m == 'PUT':
+                return self.design_put(s, did)
+            if m == 'DELETE':
+                return self.design_delete(s, did)
+            raise HTTPErr(404, '없는 주소')
+        if rest == ['versions']:
+            if m == 'GET':
+                rows = q(lambda con: con.execute('SELECT v,kind,name,rev,created,size FROM design_versions WHERE design_id=? ORDER BY v DESC', (did,)).fetchall())
+                return self.send(200, {'versions': [dict(r) for r in rows], 'named_limit': CFG['design_named_max'], 'auto_limit': CFG['design_auto_keep']})
+            if m == 'POST':
+                d = self.json_body()
+                if set(d) - {'name'}:
+                    raise HTTPErr(400, '형식 오류 (name)')
+                now = time.time()
+
+                def snap(con):
+                    n = con.execute("SELECT COUNT(*) FROM design_versions WHERE design_id=? AND kind='named'", (did,)).fetchone()[0]
+                    if n >= CFG['design_named_max']:
+                        return None
+                    name = valid_name(d.get('name'), '버전 %d' % (n + 1))
+                    cur = con.execute('SELECT rev,body,size FROM designs WHERE id=?', (did,)).fetchone()
+                    c = con.execute('INSERT INTO design_versions(design_id,kind,name,rev,created,body,size) VALUES(?,?,?,?,?,?,?)',
+                                    (did, 'named', name, cur['rev'], now, cur['body'], cur['size']))
+                    return c.lastrowid, name, cur['rev']
+                r = q(snap)
+                if not r:
+                    raise HTTPErr(400, '이름 붙인 버전은 %d개까지입니다. 지난 버전을 지워 주세요' % CFG['design_named_max'], code='version_limit')
+                return self.send(201, {'v': r[0], 'name': r[1], 'rev': r[2], 'created': now})
+            raise HTTPErr(404, '없는 주소')
+        if len(rest) in (2, 3) and rest[0] == 'versions' and DIGITS_RE.match(rest[1]):
+            v = int(rest[1])
+            ver = q(lambda con: con.execute('SELECT * FROM design_versions WHERE v=? AND design_id=?', (v, did)).fetchone())
+            if not ver:
+                raise HTTPErr(404, '버전을 찾을 수 없습니다')
+            if len(rest) == 2 and m == 'GET':
+                return self.send(200, {'v': v, 'kind': ver['kind'], 'name': ver['name'], 'rev': ver['rev'], 'created': ver['created'],
+                                       'doc': json.loads(zlib.decompress(ver['body']))})
+            if len(rest) == 2 and m == 'DELETE':
+                if ver['kind'] != 'named':
+                    raise HTTPErr(400, '자동 저장 사본은 지울 수 없습니다')
+                q(lambda con: con.execute('DELETE FROM design_versions WHERE v=? AND design_id=?', (v, did)))
+                return self.send(200, {'ok': True})
+            if len(rest) == 3 and rest[2] == 'restore' and m == 'POST':
+                now = time.time()
+
+                def restore(con):
+                    cur = con.execute('SELECT rev FROM designs WHERE id=?', (did,)).fetchone()
+                    rev = cur['rev'] + 1
+                    con.execute('UPDATE designs SET body=?, size=?, rev=?, updated=? WHERE id=?', (ver['body'], ver['size'], rev, now, did))
+                    add_auto_version(con, did, rev, now, ver['body'], ver['size'])
+                    return rev
+                rev = q(restore)
+                return self.send(200, {'id': did, 'rev': rev, 'updated': now, 'restored_from': v})
+        raise HTTPErr(404, '없는 주소')
+
+    def design_put(self, s, did):
+        d = self.design_body()
+        if 'doc' not in d and 'name' not in d:
+            raise HTTPErr(400, 'doc 또는 name이 필요합니다')
+        force = d.get('force') is True
+        if 'force' in d and not isinstance(d['force'], bool):
+            raise HTTPErr(400, 'force는 참/거짓')
+        rev = d.get('rev')
+        if not force and (not isinstance(rev, int) or isinstance(rev, bool)):
+            raise HTTPErr(400, 'rev(수정 번호)가 필요합니다', code='rev_required')
+        name = valid_name(d['name'], None) if 'name' in d else None
+        packed = self.pack_doc(d['doc']) if 'doc' in d else None
+        now = time.time()
+
+        def upd(con):
+            cur = con.execute('SELECT rev,updated FROM designs WHERE id=? AND user=?', (did, s['sub'])).fetchone()
+            if not cur:
+                return ('gone',)
+            if not force and cur['rev'] != rev:     # 다른 창에서 고침 (D19)
+                return ('conflict', cur['rev'], cur['updated'])
+            nrev = cur['rev'] + 1
+            if packed:
+                text, body, size = packed
+                con.execute('UPDATE designs SET body=?, size=?, rev=?, updated=?, product_id=?, mode=? WHERE id=?',
+                            (body, size, nrev, now, d['doc'].get('product_id'), d['doc']['mode'], did))
+                add_auto_version(con, did, nrev, now, body, size)
+                add_asset_refs(con, s['sub'], did, text)
+            else:
+                con.execute('UPDATE designs SET rev=?, updated=? WHERE id=?', (nrev, now, did))
+            if name is not None:
+                con.execute('UPDATE designs SET name=? WHERE id=?', (name, did))
+            return ('ok', nrev)
+        r = q(upd)
+        if r[0] == 'gone':
+            raise HTTPErr(404, '디자인을 찾을 수 없습니다')
+        if r[0] == 'conflict':
+            raise HTTPErr(409, '다른 곳에서 수정되었습니다. 불러오거나 덮어쓰기를 고르세요', code='conflict', rev=r[1], updated=r[2],
+                          updated_at=fmt_time(r[2]))
+        return self.send(200, {'id': did, 'rev': r[1], 'updated': now})
+
+    def design_delete(self, s, did):
+        now = time.time()
+
+        def run(con):
+            aids = [x[0] for x in con.execute('SELECT asset_id FROM asset_refs WHERE design_id=?', (did,))]
+            con.execute('DELETE FROM designs WHERE id=? AND user=?', (did, s['sub']))
+            con.execute('DELETE FROM design_versions WHERE design_id=?', (did,))
+            con.execute('DELETE FROM asset_refs WHERE design_id=?', (did,))
+            marked = 0
+            for a in aids:      # 이 디자인만 쓰던 그림은 30일 뒤 삭제 예약 (D20)
+                if not con.execute('SELECT 1 FROM asset_refs WHERE asset_id=? LIMIT 1', (a,)).fetchone():
+                    marked += con.execute('UPDATE assets SET delete_after=? WHERE id=? AND delete_after IS NULL',
+                                          (now + CFG['asset_grace_days'] * 86400, a)).rowcount
+            return marked
+        marked = q(run)
+        return self.send(200, {'ok': True, 'assets_scheduled': marked})
+
     # ---- 작업기
     def worker_routes(self, m, p):
         if not self.worker_ok():
             raise HTTPErr(401, '작업기 인증 실패')
         if m == 'POST' and p == ['api', 'worker', 'claim']:
             def claim(con):
-                r = con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+                r = con.execute("SELECT * FROM jobs WHERE status IN ('queued','reissue_queued') ORDER BY created LIMIT 1").fetchone()
                 if r:
                     con.execute("UPDATE jobs SET status='rendering', claimed=? WHERE id=?", (time.time(), r['id']))
                 return r
             r = q(claim)
             if not r:
                 return self.send(204)
-            return self.send(200, {'id': r['id'], 'product_id': r['product_id'], **json.loads(r['spec'])})
+            out = {'id': r['id'], 'product_id': r['product_id'], **json.loads(r['spec'])}
+            if r['reissue_pending']:   # 재발급: 로컬 PDF가 있고 해시가 같으면 그대로, 없으면 다시 렌더 (A18)
+                out.update(kind='reissue', reissue=(r['reissue'] or 0) + 1, sha256=r['sha256'], issue_id='%s-R%d' % (r['id'], (r['reissue'] or 0) + 1))
+            else:
+                out['kind'] = 'new'
+            return self.send(200, out)
+        if len(p) == 4 and p[2] == 'assets' and m == 'GET':
+            return self.worker_asset(p[3])
         if len(p) != 4 or not ID_RE.match(p[2]):
             raise HTTPErr(404, '없는 주소')
         jid = p[2]
@@ -686,16 +1677,32 @@ class H(BaseHTTPRequestHandler):
             r = q(lambda con: con.execute('SELECT status,sha256 FROM jobs WHERE id=?', (jid,)).fetchone())
             if not r or r['status'] not in ('rendering', 'ready', 'downloaded'):
                 raise HTTPErr(409, '메타를 받을 수 없는 상태입니다')
-            if r['sha256'] and isinstance(meta.get('sha256'), str) and meta['sha256'] != r['sha256']:
+            if r['status'] != 'rendering' and r['sha256'] and isinstance(meta.get('sha256'), str) and meta['sha256'] != r['sha256']:
                 raise HTTPErr(400, '파일 해시 불일치')
             q(lambda con: con.execute('UPDATE jobs SET meta=? WHERE id=?', (json.dumps(meta, ensure_ascii=False), jid)))
             return self.send(200, {'ok': True})
         if m == 'POST' and p[3] == 'fail':
             d = self.json_body()
-            q(lambda con: con.execute("UPDATE jobs SET status=?, error=?, finished=? WHERE id=? AND status='rendering'",
-                                      ('hold' if d.get('hold') is True else 'failed', str(d.get('error', ''))[:300], time.time(), jid)))
+            now = time.time()
+            # 재발급 중 실패는 발급 자체를 실패로 바꾸지 않고 만료 상태로 되돌린다(한도 계산이 바뀌지 않게)
+            q(lambda con: con.execute(
+                "UPDATE jobs SET status=CASE WHEN reissue_pending=1 THEN 'expired' ELSE ? END, error=?, "
+                "finished=CASE WHEN reissue_pending=1 THEN finished ELSE ? END, reissue_pending=0 WHERE id=? AND status='rendering'",
+                ('hold' if d.get('hold') is True else 'failed', str(d.get('error', ''))[:300], now, jid)))
             return self.send(200, {'ok': True})
         raise HTTPErr(404, '없는 주소')
+
+    def worker_asset(self, aid):
+        """작업기용 그림(인쇄용 사본). 지금 처리 중인(rendering) 작업이 쓰는 그림만 준다."""
+        if not ASSET_RE.match(aid):
+            raise HTTPErr(404, '없습니다')
+        a = q(lambda con: con.execute("SELECT a.* FROM assets a WHERE a.id=? AND EXISTS(SELECT 1 FROM job_assets ja JOIN jobs j ON j.id=ja.job_id "
+                                      "WHERE ja.asset_id=a.id AND j.status='rendering' AND j.user=a.user)", (aid,)).fetchone())
+        if not a:
+            raise HTTPErr(404, '없습니다')
+        return self.send_file(a['print_path'], assets_root(), [
+            ('Content-Type', 'image/png' if a['format'] == 'png' else 'image/jpeg'), ('X-Content-SHA256', a['sha256']),
+            ('Cache-Control', 'no-store'), ('Content-Disposition', 'attachment; filename="%s.%s"' % (a['id'], 'png' if a['format'] == 'png' else 'jpg'))])
 
     def upload_result(self, jid):
         n = self.content_length(required=True)
@@ -741,8 +1748,11 @@ class H(BaseHTTPRequestHandler):
             tmp = None
             meta_json = json.dumps(meta, ensure_ascii=False) if meta is not None else r['meta']
             now = time.time()
-            ok = q(lambda con: con.execute("UPDATE jobs SET status='ready', finished=?, expires=?, file=?, sha256=?, meta=? WHERE id=? AND status='rendering'",
-                                           (now, now + CFG['ttl'], final, sha, meta_json, jid)).rowcount)
+            # 재발급이면 차수 +1, 기간·횟수 새로 (D09). 처음 발급 시각(issued)은 그대로
+            ok = q(lambda con: con.execute(
+                "UPDATE jobs SET status='ready', finished=?, expires=?, file=?, sha256=?, meta=?, downloads=0, "
+                "reissue=COALESCE(reissue,0)+COALESCE(reissue_pending,0), reissue_pending=0, issued=COALESCE(issued, ?) "
+                "WHERE id=? AND status='rendering'", (now, now + CFG['ttl'], final, sha, meta_json, now, jid)).rowcount)
             if not ok:
                 raise HTTPErr(409, '처리 중인 작업이 아닙니다')
             final = None
@@ -785,19 +1795,86 @@ class Server(ThreadingHTTPServer):
             self.slots.release()
 
 
-# ---------------------------------------------------------------- 시작
+# ---------------------------------------------------------------- 설정 (잠정 결정 값. 나중에 tools/ds_config.py로 옮길 수 있게 한 표로)
+
+# (환경변수, CFG 키, 기본값, 형, 최솟값, 설명)
+SETTINGS = [
+    ('DS_TTL_SEC', 'ttl', 7 * 86400.0, float, 1, '다운로드 기간 초(D08)'),
+    ('DS_MAX_DL', 'max_dl', 5, int, 1, '다운로드 횟수(D08)'),
+    ('DS_LEASE_SEC', 'lease', 600.0, float, 1, '작업기 점유 제한 초'),
+    ('DS_MAX_ACTIVE', 'max_active', 5, int, 1, '회원당 대기·처리 중 작업 수(D23)'),
+    ('DS_MAX_PDF', 'max_pdf', 500_000_000, int, 5, '결과 PDF 업로드 한도 바이트'),
+    ('DS_MAX_JSON', 'max_json', 65536, int, 1024, '회원 JSON 본문 한도 바이트'),
+    ('DS_IO_TIMEOUT', 'io_timeout', 30.0, float, 0.5, '소켓 시간 제한 초'),
+    ('DS_MIN_RATE', 'min_rate', 16384.0, float, 1, '최소 전송 속도 B/s'),
+    ('DS_MAX_CONN', 'max_conn', 128, int, 2, '동시 연결 한도'),
+    ('DS_SWEEP_SEC', 'sweep', 60.0, float, 0.1, '정리 주기 초'),
+    ('DS_TOKEN_MAX_LIFE', 'max_life', 600.0, float, 1, '위즈홈 토큰 최대 수명 초'),
+    ('DS_SESSION_TTL', 'session_ttl', 43200, int, 60, '세션 쿠키 수명 초'),
+    # A15 등급·한도·속도 (D17, D23)
+    ('DS_ISSUE_TIERS', 'issue_tiers', 'premium,gold', str, None, '인쇄 PDF 발급 가능 등급(쉼표, D17)'),
+    ('DS_LIMIT_PREMIUM_MONTH', 'lim_premium_month', 30, int, 0, '프리미엄 월 발급 한도(D23)'),
+    ('DS_LIMIT_PREMIUM_DAY', 'lim_premium_day', 10, int, 0, '프리미엄 하루 발급 한도(D23)'),
+    ('DS_LIMIT_GOLD_MONTH', 'lim_gold_month', 100, int, 0, '골드 월 발급 한도(D23)'),
+    ('DS_LIMIT_GOLD_DAY', 'lim_gold_day', 30, int, 0, '골드 하루 발급 한도(D23)'),
+    ('DS_LIMIT_STANDARD_MONTH', 'lim_standard_month', 0, int, 0, '스탠다드 월 한도(DS_ISSUE_TIERS에 넣을 때만)'),
+    ('DS_LIMIT_STANDARD_DAY', 'lim_standard_day', 0, int, 0, '스탠다드 하루 한도(DS_ISSUE_TIERS에 넣을 때만)'),
+    ('DS_TIER_FRESH_SEC', 'tier_fresh', 3600.0, float, 1, '발급 직전 등급 정보 최대 나이 초(D16)'),
+    ('DS_DEDUP_SEC', 'dedup', 600.0, float, 0, '같은 명세 재요청을 기존 작업으로 돌려주는 시간 초(0=끔)'),
+    ('DS_RATE_IP_PER_MIN', 'rate_ip', 60, int, 0, 'IP별 분당 요청 수(0=끔)'),
+    ('DS_RATE_MEMBER_PER_MIN', 'rate_member', 60, int, 0, '회원별 분당 요청 수(0=끔)'),
+    ('DS_RATE_ISSUE_PER_MIN', 'rate_issue', 5, int, 0, '회원별 분당 발급·재발급 요청 수(0=끔)'),
+    ('DS_TRUST_PROXY', 'trust_proxy', 0, int, 0, '1이면 X-Forwarded-For 마지막 값을 IP로(앞단 프록시가 있을 때만)'),
+    ('DS_TZ_HOURS', 'tz_hours', 9.0, float, -12, '하루·한 달 경계와 화면 시각의 시간대(UTC+시간)'),
+    ('DS_RECHECK_URL', 'recheck_url', '', str, None, '등급 재확인 때 보낼 위즈홈 주소(https)'),
+    ('DS_LOGIN_URL', 'login_url', '', str, None, '다운로드 화면의 로그인 안내 링크(https)'),
+    # A16 재발급 (D09)
+    ('DS_REISSUE_DAYS', 'reissue_days', 30.0, float, 0, '무료 재발급 기간 일(D09)'),
+    ('DS_REISSUE_FREE', 'reissue_free', 2, int, 0, '무료 재발급 횟수(D09)'),
+    # DB 정리 (D10, Q5)
+    ('DS_SPEC_KEEP_DAYS', 'spec_keep_days', 90.0, float, 0, '작업의 편집 내용(글자·그림 번호) 보관 일(D10)'),
+    ('DS_RECORD_KEEP_DAYS', 'record_keep_days', 1826.0, float, 0, '발급 기록 보관 일(D10, 5년)'),
+    ('DS_FAILED_KEEP_DAYS', 'failed_keep_days', 90.0, float, 0, '실패한 작업 행 보관 일'),
+    # A20 그림 (D20). 파일 크기·화소 수는 ds_config(image_max_bytes, image_max_pixels)가 있으면 그 값
+    ('DS_IMAGE_MAX_SIDE', 'img_max_side', 10000, int, 1, '그림 긴 변 최대 화소(D20)'),
+    ('DS_PREVIEW_SIDE', 'preview_side', 2000, int, 16, '축소본 긴 변 화소(D20)'),
+    ('DS_ASSET_QUOTA', 'asset_quota', 500_000_000, int, 1, '회원당 그림 합계 바이트(D20)'),
+    ('DS_ASSET_GRACE_DAYS', 'asset_grace_days', 30.0, float, 0, '쓰이지 않는 그림 삭제까지 일(D20)'),
+    ('DS_IMAGE_EDITS', 'image_edits', 0, int, 0, '1이면 그림 바꾸기 발급 접수(A19·A21 끝난 뒤에만 켤 것)'),
+    ('DS_DECODE_CONC', 'decode_conc', 2, int, 1, '동시에 디코딩하는 그림 수(메모리 보호)'),
+    # A22 디자인 (D19)
+    ('DS_DESIGN_MAX_BYTES', 'design_max_bytes', 2_000_000, int, 1024, '디자인 1개 JSON 바이트(D19)'),
+    ('DS_DESIGN_MAX', 'design_max', 100, int, 1, '회원당 디자인 수(D19)'),
+    ('DS_DESIGN_MAX_ASSETS', 'design_max_assets', 20, int, 0, '디자인당 그림 수(D20)'),
+    ('DS_DESIGN_AUTO_KEEP', 'design_auto_keep', 20, int, 1, '자동 저장 사본 수(D19)'),
+    ('DS_DESIGN_AUTO_BUCKET', 'design_auto_bucket', 600.0, float, 0.001, '자동 저장 사본 솎는 구간 초(D19)'),
+    ('DS_DESIGN_NAMED_MAX', 'design_named_max', 10, int, 0, '이름 붙인 버전 수(D19)'),
+]
+
 
 def _env_num(name, default, cast=float, lo=None):
     v = os.environ.get(name)
     if v is None or v == '':
         return default
+    if cast is str:
+        return v
     try:
         x = cast(v)
     except ValueError:
         sys.exit('%s 값이 숫자가 아닙니다' % name)
+    if cast is float and not math.isfinite(x):
+        sys.exit('%s 값이 숫자가 아닙니다' % name)
     if lo is not None and x < lo:
         sys.exit('%s 값은 %s 이상이어야 합니다' % (name, lo))
     return x
+
+
+def settings_table():
+    rows = ['| 환경변수 | 기본값 | 설명 |', '|---|---|---|']
+    for env, _, d, _, _, desc in SETTINGS:
+        rows.append('| `%s` | `%s` | %s |' % (env, d, desc))
+    rows.append('| `DS_IMAGE_MAX_BYTES`, `DS_IMAGE_MAX_PIXELS` | `20000000`, `50000000` | 그림 파일 바이트·화소 수(ds_config.py 공통 설정) |')
+    return '\n'.join(rows)
 
 
 def load_config(data):
@@ -823,15 +1900,36 @@ def load_config(data):
             cat = json.load(fh)
         if not isinstance(cat, dict):
             sys.exit('DS_CATALOG_PUBLIC 형식 오류')
+    st = {key: _env_num(env, d, cast, lo) for env, key, d, cast, lo, _ in SETTINGS}
+    tiers = tuple(t.strip() for t in st['issue_tiers'].split(',') if t.strip())
+    if not tiers or any(t not in TIERS for t in tiers):
+        sys.exit('DS_ISSUE_TIERS 값은 %s 중에서 쉼표로' % ', '.join(TIERS))
+    for k in ('recheck_url', 'login_url'):
+        if st[k] and (not st[k].startswith('https://') or any(ord(c) < 0x21 or ord(c) > 0x7e for c in st[k])):
+            sys.exit('DS_%s 는 https:// 로 시작하는 주소여야 합니다' % k.upper())
+    st['issue_tiers'] = tiers
+    st['limits'] = {t: (st.get('lim_%s_month' % t, 0), st.get('lim_%s_day' % t, 0)) for t in tiers}
+    img_bytes, img_px = 20_000_000, 50_000_000
+    if _ds_config is not None:
+        try:
+            dc = _ds_config.load()
+            img_bytes, img_px = int(dc['image_max_bytes']), int(dc['image_max_pixels'])
+        except Exception as e:
+            sys.exit('ds_config 설정 오류: %s' % e)
+    else:
+        img_bytes = _env_num('DS_IMAGE_MAX_BYTES', img_bytes, int, 1)
+        img_px = _env_num('DS_IMAGE_MAX_PIXELS', img_px, int, 1)
+    if img_bytes < 8 or img_px < 1:
+        sys.exit('DS_IMAGE_MAX_BYTES, DS_IMAGE_MAX_PIXELS 값이 너무 작습니다')
+    CFG.update(st)
     CFG.update(data=data, worker_tokens=keys('DS_WORKER_TOKEN'), wizhome_keys=keys('DS_WIZHOME_KEY'),
                session_keys=keys('DS_SESSION_KEY'), link_keys=keys('DS_LINK_KEY'),
-               iss=os.environ.get('DS_TOKEN_ISS', 'wizhome'), max_life=_env_num('DS_TOKEN_MAX_LIFE', 600.0, float, 1),
-               session_ttl=_env_num('DS_SESSION_TTL', 43200, int, 60), dev_auth=os.environ.get('DS_DEV_AUTH') == '1',
-               ttl=_env_num('DS_TTL_SEC', 7 * 86400.0, float, 1), max_dl=_env_num('DS_MAX_DL', 5, int, 1),
-               lease=_env_num('DS_LEASE_SEC', 600.0, float, 1), max_active=_env_num('DS_MAX_ACTIVE', 5, int, 1),
-               max_pdf=_env_num('DS_MAX_PDF', 500_000_000, int, 5), max_json=_env_num('DS_MAX_JSON', 65536, int, 1024),
-               io_timeout=_env_num('DS_IO_TIMEOUT', 30.0, float, 0.5), min_rate=_env_num('DS_MIN_RATE', 16384.0, float, 1),
-               max_conn=_env_num('DS_MAX_CONN', 128, int, 2), sweep=_env_num('DS_SWEEP_SEC', 60.0, float, 0.1), catalog=cat)
+               iss=os.environ.get('DS_TOKEN_ISS', 'wizhome'), dev_auth=os.environ.get('DS_DEV_AUTH') == '1',
+               trust_proxy=bool(st['trust_proxy']), image_edits=bool(st['image_edits']),
+               img_max_bytes=img_bytes, img_max_pixels=img_px, catalog=cat)
+
+
+DECODE_SEM = threading.BoundedSemaphore(2)
 
 
 def devtoken(argv):
@@ -848,24 +1946,38 @@ def devtoken(argv):
 
 
 def main():
+    global DECODE_SEM
     if len(sys.argv) > 1 and sys.argv[1] == 'devtoken':
         return devtoken(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == 'settings':
+        return print(settings_table())
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, default=8800); ap.add_argument('--host', default='127.0.0.1')
     ap.add_argument('--data', default='./queue_data')
     a = ap.parse_args()
     load_config(a.data)
+    try:
+        load_templates()
+    except OSError:
+        sys.exit('화면 틀(tools/ds_web/*.html)을 찾을 수 없습니다')
+    DECODE_SEM = threading.BoundedSemaphore(CFG['decode_conc'])
     H.timeout = CFG['io_timeout']
     os.makedirs(files_dir(), exist_ok=True)
     for fn in os.listdir(files_dir()):   # 지난번에 끊긴 업로드 임시 파일 정리
         if fn.endswith('.part'):
             remove_file(os.path.join(files_dir(), fn))
+    tmpd = os.path.join(assets_root(), 'tmp')
+    if os.path.isdir(tmpd):
+        for fn in os.listdir(tmpd):
+            remove_under(tmpd, os.path.join(tmpd, fn))
     init_db()
     expire_sweep()
     threading.Thread(target=sweeper, daemon=True).start()
     srv = Server((a.host, a.port), H, CFG['max_conn'])
     if CFG['dev_auth']:
         print('경고: 개발용 인증 켜짐 (DS_DEV_AUTH=1) — X-User 헤더를 그대로 믿습니다. 실서비스에서 쓰지 마세요', flush=True)
+    if CFG['image_edits']:
+        print('주의: 그림 바꾸기 발급 접수 켜짐 (DS_IMAGE_EDITS=1) — 렌더 격리(A19)가 끝난 뒤에만 켜세요', flush=True)
     print('디스 대기열 서버 %s:%d (기간 %ds, 횟수 %d)' % (a.host, srv.server_address[1], CFG['ttl'], CFG['max_dl']), flush=True)
     srv.serve_forever()
 

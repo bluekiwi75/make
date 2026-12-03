@@ -1,0 +1,14 @@
+{
+  "_note": "디스 편집기 글꼴 목록. 편집기는 이 파일만 읽습니다(글꼴 선택 목록, 웹 글꼴 주소). server는 A23(글꼴 대응표 통일)에서 render_job.py와 맞출 자리이며 지금은 비어 있습니다. license는 A23에서 확인해 채웁니다.",
+  "version": 1,
+  "default": "Noto Sans KR",
+  "fonts": [
+    {"name": "노토 산스", "family": "Noto Sans KR", "google": "Noto+Sans+KR:wght@400;700;900", "server": null, "license": null},
+    {"name": "나눔명조", "family": "Nanum Myeongjo", "google": "Nanum+Myeongjo:wght@400;700", "server": null, "license": null},
+    {"name": "블랙한산스", "family": "Black Han Sans", "google": "Black+Han+Sans", "server": null, "license": null},
+    {"name": "도현", "family": "Do Hyeon", "google": "Do+Hyeon", "server": null, "license": null},
+    {"name": "주아", "family": "Jua", "google": "Jua", "server": null, "license": null},
+    {"name": "고운바탕", "family": "Gowun Batang", "google": "Gowun+Batang:wght@400;700", "server": null, "license": null},
+    {"name": "나눔손글씨 펜", "family": "Nanum Pen Script", "google": "Nanum+Pen+Script", "server": null, "license": null}
+  ]
+}

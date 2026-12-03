@@ -1,0 +1,11 @@
+<dl class="info">
+<dt>발급번호</dt><dd>{{issue_id}}</dd>
+<dt>남은 횟수</dt><dd>{{left}}회 (전체 {{max}}회)</dd>
+<dt>받을 수 있는 기한</dt><dd>{{expires}}</dd>
+</dl>
+{{{checks}}}
+<form method="post" action="/d/{{tok}}">
+<input type="hidden" name="csrf" value="{{csrf}}">
+<button type="submit">PDF 내려받기 (1회 차감)</button>
+</form>
+<p class="note">단추를 눌러야 횟수가 줄어듭니다. 이 화면을 열거나 메신저로 링크를 보내는 것만으로는 줄지 않으며, 전송이 중간에 끊긴 경우에도 줄지 않습니다.</p>

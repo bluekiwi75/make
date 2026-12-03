@@ -4,34 +4,38 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>디스(DS) 편집기</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;700;900&family=Nanum+Myeongjo:wght@400;700&family=Black+Han+Sans&family=Do+Hyeon&family=Jua&family=Gowun+Batang:wght@400;700&family=Nanum+Pen+Script&display=swap">
+<!-- 웹 글꼴은 app.js가 fonts.json(또는 config.js의 fontCss)을 읽어 붙입니다 -->
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="top">
   <div class="brand"><b>디스</b><span>DS · 편집기</span></div>
-  <label class="sel">크기
+  <span id="mode-label" class="modelabel" hidden></span>
+  <label class="sel free-only">크기
     <select id="preset"></select>
   </label>
-  <span class="size" id="custom">
+  <span class="size free-only" id="custom">
     <input id="cw" type="number" min="100" max="20000" aria-label="가로(px)"> ×
     <input id="ch" type="number" min="100" max="20000" aria-label="세로(px)">
     <button id="apply-size" type="button">적용</button>
   </span>
   <span class="sp"></span>
+  <span id="save-status" class="savestatus" data-state="local" role="status" aria-live="polite"></span>
+  <button id="my-designs" type="button" hidden>내 디자인</button>
   <select id="load-sample" class="samplesel" title="샘플 템플릿을 편집기로 가져옵니다" aria-label="샘플 가져오기"><option value="">샘플 가져오기 ▾</option></select>
   <button id="undo" type="button" title="실행 취소 (Ctrl+Z)">↶ 취소</button>
   <button id="redo" type="button" title="다시 실행 (Ctrl+Y)">↷ 다시</button>
   <button id="save-json" type="button" title="디스 작업용 편집 JSON">편집 JSON</button>
   <button id="load-json" type="button">불러오기</button>
+  <button id="save-spec" type="button" class="tpl-only" title="인쇄 발급용 편집 명세(v1)">편집 명세</button>
+  <button id="to-free" type="button" class="tpl-only" title="자유 모드로 바꾸면 인쇄 발급은 할 수 없습니다">자유 모드로</button>
   <button id="export" type="button" class="primary">PNG 저장</button>
   <input id="json-file" type="file" accept=".json,application/json" hidden>
 </header>
+<div id="notice" class="notice" role="status" aria-live="polite" hidden><span id="notice-text"></span><button id="notice-close" type="button" aria-label="안내 닫기">×</button></div>
 
 <div class="main">
-  <nav class="tools" aria-label="도구">
+  <nav class="tools free-only" aria-label="도구">
     <button data-add="text" type="button"><i>T</i>텍스트</button>
     <button data-add="rect" type="button"><i>▭</i>사각형</button>
     <button data-add="circle" type="button"><i>◯</i>원</button>
@@ -39,37 +43,42 @@
     <button data-add="line" type="button"><i>╱</i>선</button>
     <button data-add="blank" type="button" title="빈 텍스트 박스를 만들고 바로 입력"><i>Ⓣ</i>빈 텍스트</button>
     <button id="add-image" type="button" title="그림 파일 첨부 (여러 장, 붙여넣기도 가능)"><i>▣</i>그림 첨부</button>
-    <input id="img-file" type="file" accept="image/*" multiple hidden>
-    <input id="img-replace" type="file" accept="image/*" hidden>
+    <input id="img-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+    <input id="img-replace" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
     <label class="tool-color"><i>■</i>배경<input id="bg" type="color" value="#ffffff"></label>
   </nav>
 
   <main class="stage" id="stage">
-    <div class="paper"><canvas id="c"></canvas></div>
+    <div class="paper" id="paper"><canvas id="c"></canvas><div id="tpl-boxes" class="boxes" aria-hidden="true"></div></div>
+    <div id="guest" class="guest" hidden>
+      <img id="guest-img" alt="템플릿 미리보기" hidden>
+      <p id="guest-text"></p>
+      <a id="guest-login" class="btn" hidden>로그인하고 편집하기</a>
+      <button id="guest-close" type="button">닫고 자유 편집하기</button>
+    </div>
     <div class="hint" id="hint"></div>
   </main>
 
   <aside class="side" aria-label="속성">
-    <section id="p-empty" class="panel">
+    <section id="p-tpl" class="panel tpl-only">
+      <h3>편집할 수 있는 칸</h3>
+      <p class="mute small">표시된 칸의 글자만 바꿀 수 있습니다. 위치·크기·글꼴·색은 원본 그대로 인쇄됩니다.</p>
+      <ol id="tpl-fields" class="fields"></ol>
+      <input id="tpl-img" type="file" accept="image/png,image/jpeg" hidden>
+    </section>
+
+    <section id="p-empty" class="panel free-only">
       <h3>속성</h3>
       <p class="mute">요소를 선택하면 여기서 글자 내용, 색, 글꼴, 투명도를 바꿀 수 있습니다. 그림은 끌어다 놓거나 붙여넣기(Ctrl+V)로도 첨부됩니다.</p>
     </section>
 
-    <section id="p-obj" class="panel" hidden>
+    <section id="p-obj" class="panel free-only" hidden>
       <h3>속성</h3>
       <div id="p-text" hidden>
         <label>내용 <textarea id="txt" rows="3" placeholder="글자를 입력하세요"></textarea></label>
         <p class="mute small">캔버스에서 글자를 더블클릭해도 바로 수정됩니다.</p>
         <label>글꼴
-          <select id="font">
-            <option value="Noto Sans KR">노토 산스</option>
-            <option value="Nanum Myeongjo">나눔명조</option>
-            <option value="Black Han Sans">블랙한산스</option>
-            <option value="Do Hyeon">도현</option>
-            <option value="Jua">주아</option>
-            <option value="Gowun Batang">고운바탕</option>
-            <option value="Nanum Pen Script">나눔손글씨 펜</option>
-          </select>
+          <select id="font"></select>
         </label>
         <div class="row">
           <label>크기 <input id="fsize" type="number" min="6" max="1200"></label>
@@ -112,15 +121,50 @@
       </div>
     </section>
 
-    <section class="panel">
+    <section class="panel free-only">
       <h3>레이어</h3>
       <ol id="layers" class="layers"></ol>
     </section>
   </aside>
 </div>
 
+<dialog id="dlg-conflict" class="dlg" aria-labelledby="dlg-conflict-h">
+  <h3 id="dlg-conflict-h">다른 곳에서 수정됨</h3>
+  <p id="dlg-conflict-text"></p>
+  <div class="dlg-btns">
+    <button id="conflict-load" type="button">서버 것 불러오기</button>
+    <button id="conflict-overwrite" type="button" class="primary">내 것으로 덮어쓰기</button>
+  </div>
+</dialog>
+
+<dialog id="dlg-confirm" class="dlg" aria-labelledby="dlg-confirm-h">
+  <h3 id="dlg-confirm-h">확인</h3>
+  <p id="dlg-confirm-text"></p>
+  <div class="dlg-btns">
+    <button id="confirm-no" type="button">취소</button>
+    <button id="confirm-yes" type="button" class="primary">확인</button>
+  </div>
+</dialog>
+
+<dialog id="dlg-designs" class="dlg wide" aria-labelledby="dlg-designs-h">
+  <div class="dlg-head">
+    <h3 id="dlg-designs-h">내 디자인</h3>
+    <span class="sp"></span>
+    <input id="designs-vname" type="text" maxlength="60" placeholder="버전 이름" aria-label="버전 이름">
+    <button id="designs-keep" type="button" title="지금 상태를 이름 붙인 버전으로 남깁니다">현재 상태를 버전으로 남기기</button>
+    <button id="designs-close" type="button" aria-label="닫기">닫기</button>
+  </div>
+  <p id="designs-msg" class="mute small"></p>
+  <ul id="designs-list" class="designs"></ul>
+  <div id="versions" class="versions" hidden>
+    <h4 id="versions-h">버전</h4>
+    <ul id="versions-list"></ul>
+  </div>
+</dialog>
+
 <div id="toast" role="status" aria-live="polite"></div>
 
+<script src="config.js"></script>
 <script src="vendor/fabric.min.js"></script>
 <script src="samples.js"></script>
 <script src="app.js"></script>

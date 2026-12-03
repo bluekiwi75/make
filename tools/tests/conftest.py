@@ -17,6 +17,14 @@ for p in (TOOLS, HERE):
 
 import make_fixtures  # noqa: E402
 
+# A06: 렌더는 ICC 설정이 없으면 실패한다. 시험은 Ghostscript에 딸린 기본 CMYK 프로파일을 쓴다(저장소에 ICC를 넣지 않음).
+# 시험 중 실행되는 모든 render_job.py(작업기 시험 포함)가 물려받도록 환경변수에 기본값을 둔다.
+GS_CMYK_ICC = '/usr/share/color/icc/ghostscript/default_cmyk.icc'
+if os.path.exists(GS_CMYK_ICC):
+    os.environ.setdefault('DS_ICC', GS_CMYK_ICC)
+else:
+    os.environ.setdefault('DS_ALLOW_NO_ICC', '1')
+
 
 def have(*cmds):
     return all(shutil.which(c) for c in cmds)
@@ -59,15 +67,18 @@ def fx(tmp_path_factory):
         pytest.skip('합성 시험 파일을 만들지 못함: %s' % e)
 
 
-def run_render(job, tmp, env=None, name='job.json'):
-    """render_job.py를 별도 프로세스로 실행. -> (종료 코드, 출력, meta 또는 None, 결과 폴더 또는 None)"""
+def run_render(job, tmp, env=None, name='job.json', args=()):
+    """render_job.py를 별도 프로세스로 실행. -> (종료 코드, 출력, meta 또는 None, 결과 폴더 또는 None)
+    env 값이 None이면 그 환경변수를 지운다."""
     tmp = str(tmp)
     jp = os.path.join(tmp, name)
     with open(jp, 'w', encoding='utf8') as f: json.dump(job, f, ensure_ascii=False)
     out = os.path.join(tmp, 'out')
     e = dict(os.environ)
-    if env: e.update(env)
-    r = subprocess.run([sys.executable, '-I', os.path.join(TOOLS, 'render_job.py'), jp, '--out', out],
+    for k, v in (env or {}).items():
+        if v is None: e.pop(k, None)
+        else: e[k] = v
+    r = subprocess.run([sys.executable, '-I', os.path.join(TOOLS, 'render_job.py'), jp, '--out', out] + list(args),
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=e, timeout=600)
     text = r.stdout.decode('utf8', 'replace')
     m = re.search(r'^작업 \S+: \S+ \([\d.]+초\) -> (.+)$', text, re.M)
@@ -93,3 +104,30 @@ def psd_job(fx, **kw):
            'print': {'bleed_mm': 0}}
     job.update(kw)
     return job
+
+
+def raster_cmyk(pdf, tmp, dpi=150, name=None):
+    """PDF 1쪽을 CMYK(0~255) numpy 배열로 (Ghostscript tiff32nc)"""
+    import numpy as np
+    from PIL import Image
+    tif = os.path.join(str(tmp), (name or os.path.basename(pdf)) + '.%d.tif' % dpi)
+    subprocess.run(['gs', '-q', '-dBATCH', '-dNOPAUSE', '-dSAFER', '-sDEVICE=tiff32nc', '-r%d' % dpi, '-sOutputFile=' + tif, pdf], check=True)
+    with Image.open(tif) as im:
+        return np.asarray(im).astype(int)
+
+
+def pf(meta, name):
+    """meta의 자동 검사 항목 하나 -> dict 또는 None"""
+    for p in meta['preflight']:
+        if p['item'] == name: return p
+    return None
+
+
+def pdf_page(pdf):
+    from pypdf import PdfReader
+    return PdfReader(pdf).pages[0]
+
+
+def n_images(pdf):
+    out = subprocess.run(['pdfimages', '-list', pdf], stdout=subprocess.PIPE).stdout.decode()
+    return len([l for l in out.splitlines()[2:] if l.split()[2:3] == ['image']])

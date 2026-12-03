@@ -363,7 +363,43 @@ def check_render_job(job, cfg=None):
         _keys(im, {'name', 'file'}, '그림 편집')
         check_image_file(im.get('file'), cfg)
         ni.append({'name': clean_name(im.get('name'), cfg), 'file': im['file']})
+    if job.get('size') is not None:
+        _keys(job['size'], SIZE_KEYS, '크기')
+        if 'w_mm' not in job['size']: raise SpecError('크기에 w_mm가 없습니다')
+        if _num(job['size']['w_mm'], '가로(w_mm)', 0) <= 0: raise SpecError('가로(w_mm) 범위 밖입니다')
     return {'texts': nt, 'images': ni}
+
+
+def size_scale(w_mm, trim_mm, cfg, extra_mm=0.0):
+    """크기 선택(D12) -> 배율. 원본 재단 크기 기준 10%~2000%, 긴 변 한도, PDF 페이지 한도를 확인한다.
+    extra_mm: 페이지에 더해지는 도련·여백(양쪽 합). 렌더에서 재확인용(접수는 validate + check_page_limit)."""
+    tw, th = float(trim_mm[0]), float(trim_mm[1])
+    if tw <= 0 or th <= 0: raise SpecError('원본 크기를 알 수 없습니다')
+    w = _num(w_mm, '가로(w_mm)', 0)
+    lo, hi = tw * cfg['size_min_pct'] / 100.0, tw * cfg['size_max_pct'] / 100.0
+    if not (lo - 1e-6 <= w <= hi + 1e-6):
+        raise SpecError('가로(w_mm) 범위 밖입니다 (%.0f~%.0fmm)' % (lo, hi))
+    s = w / tw
+    long_side = max(tw, th) * s
+    if long_side > cfg['size_max_long_mm'] + 1e-6:
+        raise SpecError('긴 변이 %.0fmm를 넘습니다' % cfg['size_max_long_mm'])
+    if long_side + extra_mm > cfg['page_max_mm'] + 1e-6:
+        raise SpecError('PDF 한 페이지로 만들 수 있는 크기(%.0fmm)를 넘습니다' % cfg['page_max_mm'])
+    return s
+
+
+def check_page_limit(norm, catalog, cfg=None):
+    """접수 단계에서 validate() 뒤에 부르는 PDF 페이지 한도 검사(A10). validate()의 긴 변 한도(D12, 10000mm)보다
+    PDF 한 페이지 한도(page_max_mm, 기본 5000mm)가 작아서 따로 둔다. 도련·재단선 여백을 포함해 계산한다."""
+    cfg = cfg or ds_config.load()
+    entry = catalog_entry(catalog, norm['product_id'])
+    trim = entry.get('trim_mm')
+    pr = norm.get('print') or {}
+    extra = 2 * float(pr.get('bleed_mm', 0)) + (2 * cfg['marks_slug_mm'] if pr.get('marks') else 0)
+    if not (isinstance(trim, (list, tuple)) and len(trim) == 2):
+        return None
+    w = norm['size']['w_mm'] if norm.get('size') else float(trim[0])
+    return size_scale(w, trim, cfg, extra)
 
 
 def main():

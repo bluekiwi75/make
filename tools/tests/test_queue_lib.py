@@ -2,7 +2,7 @@
 
 비밀값은 시험마다 secrets로 새로 만들고 파일에 남기지 않습니다.
 """
-import hashlib, http.client, importlib.util, json, os, queue, re, secrets, subprocess, sys, threading, time
+import hashlib, http.client, importlib.util, json, os, queue, re, secrets, subprocess, sys, threading, time, urllib.parse
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent.parent
@@ -80,19 +80,37 @@ class Member:
     def status(self, jid):
         return self.srv.req('GET', '/api/jobs/' + jid, headers=self.h())
 
+    def download(self, url, csrf=None, **extra):
+        """확인 화면의 단추처럼 POST(form csrf)로 파일 받기 (A16)."""
+        body = urllib.parse.urlencode({'csrf': self.csrf if csrf is None else csrf}).encode()
+        return self.srv.req('POST', url, body, self.h(**dict({'Content-Type': 'application/x-www-form-urlencoded'}, **extra)))
+
+    def jreq(self, method, path, obj=None, **extra):
+        body = None if obj is None else json.dumps(obj).encode()
+        h = self.h(method in ('POST', 'PUT', 'DELETE'), **dict({'Content-Type': 'application/json'} if body is not None else {}, **extra))
+        return self.srv.req(method, path, body, h)
+
+
+# A15의 한도·속도 제한·중복 방지는 기존 흐름 시험(같은 명세를 여러 번 접수, 한 IP에서 많은 요청)과 부딪히므로
+# 기본으로 풀어 둔다. 한도 자체를 시험할 때는 QServer(..., relax=False) 또는 해당 환경변수를 직접 준다.
+RELAX = {'DS_RATE_IP_PER_MIN': 0, 'DS_RATE_MEMBER_PER_MIN': 0, 'DS_RATE_ISSUE_PER_MIN': 0, 'DS_DEDUP_SEC': 0,
+         'DS_LIMIT_PREMIUM_MONTH': 100000, 'DS_LIMIT_PREMIUM_DAY': 100000, 'DS_LIMIT_GOLD_MONTH': 100000, 'DS_LIMIT_GOLD_DAY': 100000}
+
 
 class QServer:
-    def __init__(self, tmp, keys=None, **env):
+    def __init__(self, tmp, keys=None, relax=True, **env):
         self.tmp = Path(tmp)
         self.keys = keys or rand_keys()
         self.data = self.tmp / 'data'
         e = clean_env()
         e.update(self.keys)
         e.update({'DS_IO_TIMEOUT': '10', 'DS_SWEEP_SEC': '1'})
+        if relax:
+            e.update({k: str(v) for k, v in RELAX.items()})
         e.update({k: str(v) for k, v in env.items()})
         self.log_path = self.tmp / ('server-%s.log' % secrets.token_hex(3))
         self.logf = open(self.log_path, 'wb')
-        self.p = subprocess.Popen([sys.executable, '-I', str(QUEUE), '--port', '0', '--data', str(self.data)],
+        self.p = subprocess.Popen([sys.executable, '-I', '-B', str(QUEUE), '--port', '0', '--data', str(self.data)],
                                   stdout=subprocess.PIPE, stderr=self.logf, env=e)
         self.out, self.port = '', None
         lines = queue.Queue()

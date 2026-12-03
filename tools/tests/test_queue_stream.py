@@ -133,7 +133,9 @@ def test_big_upload_download_memory_and_lock(tmp_path):
         url = m.status(jid).json()['download_url']
         # 끊긴 다운로드: 횟수 불변
         sk = socket.create_connection(('127.0.0.1', srv.port), timeout=30)
-        sk.sendall(('GET %s HTTP/1.1\r\nHost: x\r\nCookie: %s\r\n\r\n' % (url, m.cookie)).encode())
+        form = 'csrf=' + m.csrf
+        sk.sendall(('POST %s HTTP/1.1\r\nHost: x\r\nCookie: %s\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s'
+                    % (url, m.cookie, len(form), form)).encode())
         got = b''
         while len(got) < 5 << 20:
             got += sk.recv(1 << 20)
@@ -146,7 +148,7 @@ def test_big_upload_download_memory_and_lock(tmp_path):
         poll = Poller(m, jid); poll.start()
         t0 = time.monotonic()
         c = srv.conn(timeout=60)
-        c.request('GET', url, headers=m.h())
+        c.request('POST', url, body=('csrf=' + m.csrf).encode(), headers=m.h(**{'Content-Type': 'application/x-www-form-urlencoded'}))
         r = c.getresponse()
         assert r.status == 200 and int(r.getheader('Content-Length')) == size
         h, got = hashlib.sha256(), 0

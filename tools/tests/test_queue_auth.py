@@ -246,7 +246,7 @@ def test_logout(srv):
 
 def _start_fail(tmp_path, keys):
     e = L.clean_env(); e.update(keys)
-    p = subprocess.run([sys.executable, '-I', str(L.QUEUE), '--port', '0', '--data', str(tmp_path / 'd')],
+    p = subprocess.run([sys.executable, '-I', '-B', str(L.QUEUE), '--port', '0', '--data', str(tmp_path / 'd')],
                        env=e, capture_output=True, timeout=20)
     return p.returncode, (p.stdout + p.stderr).decode('utf8', 'replace')
 
@@ -294,7 +294,7 @@ def test_session_expiry_unit():
 def test_devtoken_cli(tmp_path):
     k = L.rand_keys()
     e = L.clean_env(); e['DS_WIZHOME_KEY'] = k['DS_WIZHOME_KEY']
-    p = subprocess.run([sys.executable, '-I', str(L.QUEUE), 'devtoken', '--sub', '77', '--tier', 'gold'], env=e, capture_output=True, timeout=20)
+    p = subprocess.run([sys.executable, '-I', '-B', str(L.QUEUE), 'devtoken', '--sub', '77', '--tier', 'gold'], env=e, capture_output=True, timeout=20)
     tok = p.stdout.decode().strip()
     c = DQ.verify_member_token(tok, [k['DS_WIZHOME_KEY']])
     assert c['sub'] == '77' and c['tier'] == 'gold'

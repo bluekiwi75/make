@@ -36,19 +36,21 @@ def test_full_flow_with_cookie(srv):
     st = a.status(jid).json()
     assert st['status'] == 'ready' and st['download_url'].startswith('/d/')
     url = st['download_url']
-    # 브라우저처럼: 쿠키만, X-User 없음. HEAD는 횟수 불변
+    # 브라우저처럼: 쿠키만, X-User 없음. GET·HEAD는 확인 화면이라 횟수 불변 (A16: 파일은 POST로만)
     h = srv.req('HEAD', url, headers=a.h())
-    assert h.status == 200 and h.body == b'' and h.header('Content-Length') == str(len(pdf))
+    assert h.status == 200 and h.body == b'' and h.header('Content-Type').startswith('text/html')
+    g = srv.req('GET', url, headers=a.h())
+    assert g.status == 200 and not g.body.startswith(b'%PDF')
     assert a.status(jid).json()['downloads'] == 0
-    r = srv.req('GET', url, headers=a.h())
+    r = a.download(url)
     assert r.status == 200 and r.body == pdf
     assert r.header('Content-Type') == 'application/pdf'
     assert r.header('Cache-Control') == 'no-store' and r.header('X-Content-Type-Options') == 'nosniff'
     assert r.header('X-Content-SHA256') == meta['sha256']
     st = a.status(jid).json()
     assert st['status'] == 'downloaded' and st['downloads'] == 1
-    assert srv.req('GET', url, headers=a.h()).status == 200
-    r = srv.req('GET', url, headers=a.h())
+    assert a.download(url).status == 200
+    r = a.download(url)
     assert r.status == 429                                       # DS_MAX_DL=2
     # 로그인 없이(쿠키 없음) 링크만으로는 받지 못함
     assert srv.req('GET', url).status == 401

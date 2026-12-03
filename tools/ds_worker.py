@@ -1,85 +1,777 @@
 #!/usr/bin/env python3
 """디스(DS) 로컬 작업기: 웹 대기열에서 작업을 가져와(pull) render_job.py로 인쇄 PDF를 만들고 결과를 올린다.
 
-로컬 PC/서버에서 실행합니다. 밖으로만 통신하므로 공유기 포트를 열 필요가 없습니다.
+로컬 서버에서 실행합니다. 밖으로만 통신하므로 공유기 포트를 열 필요가 없습니다. 표준 라이브러리만 씁니다.
 
   DS_WORKER_TOKEN=토큰 python3 -I tools/ds_worker.py --server https://웹서버 --catalog catalog.json --out endprintfile
 
-catalog.json: 상품 번호 -> 원본 파일 (웹에서 온 요청은 파일 경로를 직접 지정할 수 없고, 반드시 이 목록으로만 원본을 찾는다)
-  {"P1": {"type": "ai", "path": "/원본/677252W.ai"}, "P2": {"type": "psd", "path": "/원본/30004063_2.psd"}}
+catalog.json: 상품 번호 -> 원본 파일. 웹에서 온 요청은 파일 경로를 직접 지정할 수 없고, 반드시 이 목록으로만 원본을 찾는다.
+  옛 형식 {"P1": {"type": "ai", "path": "/원본/677252W.ai"}} 과 PLAN 2.2 형식({"primary", "sources", "editable", …}) 모두 읽는다.
+
+처리 순서 (PLAN A17, A18)
+  1. 점유(claim)  2. 받은 명세를 ds_spec.validate로 다시 검증(실패 = 재시도 없이 실패 보고)
+  3. ds_spec.to_render_job으로 렌더 명세(원본 경로는 로컬 카탈로그에서만)  4. render_job.py 실행(시간 제한, 점유 연장)
+  5. 결과는 --result-json 파일로 받는다(옛 render_job은 출력 문장으로 대체)  6. 메타 선전송 → PDF 흘려 올리기(SHA-256)
+  일시적 실패(시간 초과, 비정상 종료, 업로드 끊김·거절)는 DS_WORKER_RETRY_DELAYS 간격으로 재시도하고, 상한을 넘으면 실패 보고.
+  업로드 실패 뒤 재시도는 다시 렌더하지 않고 이미 만든 PDF를 올린다. 시도 횟수는 --state 폴더에 남아 재시작·재점유에도 이어진다.
+
+환경변수
+  DS_WORKER_TOKEN            작업기 토큰(필수)
+  DS_LEASE_SEC               대기열의 점유 제한(초, 기본 600). 대기열 서버와 같은 값으로
+  DS_WORKER_HEARTBEAT_SEC    점유 연장 간격(초, 기본 60)
+  DS_WORKER_RENDER_TIMEOUT   렌더 1회 시간 제한(초, 기본 1800). 서버가 점유 연장을 모르면 점유 제한보다 짧게 자동 축소
+  DS_WORKER_RETRY_DELAYS     재시도 간격(초, 쉼표, 기본 "60,300,900" = 3회 재시도)
+  DS_WORKER_MAX_BACKOFF      서버 무응답 시 최대 대기(초, 기본 60)
+  DS_WORKER_NAME             생존 신호에 보낼 작업기 이름(기본: 호스트 이름)
+  DS_WORKER_ASSET_DIR        (개발용) 회원 그림이 미리 놓인 로컬 폴더. 없으면 그림 편집은 실패 처리(A21 전)
+  DS_WORKER_TMP              작업 임시 폴더(dsw_…)를 만들 위치(기본: 시스템 임시 폴더)
 """
-import argparse, base64, hashlib, json, os, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import argparse, datetime, hashlib, http.client, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import ds_spec        # noqa: E402  (편집 명세 검증, 렌더 명세 변환)
+import make_catalog   # noqa: E402  (source_of: 옛·새 카탈로그 형식)
+
+MARKER = '.ds_endprintfile'          # ds_cleanup.py가 확인하는 표식 파일
+CLAIM_KEYS = {'id', 'kind', 'reissue', 'sha256', 'issue_id'}   # 대기열 claim 응답에서 명세 밖에 허용하는 항목
+SHA_RE = re.compile(r'[0-9a-f]{64}')
+NET_ERRORS = (OSError, http.client.HTTPException)   # urllib.error.URLError, 시간 초과, 연결 끊김 포함
+CHUNK = 1 << 20
 
 
-def call(url, method='GET', data=None, headers=None, timeout=300):
+class Permanent(Exception):
+    """재시도해도 결과가 같은 실패(명세 오류, 카탈로그 없음, 검사 불합격 등). hold=True면 '보류'로 보고"""
+    def __init__(self, msg, hold=False):
+        super().__init__(msg)
+        self.hold = hold
+
+
+class Transient(Exception):
+    """일시적 실패(시간 초과, 메모리 부족, 업로드 끊김·거절). keep_pdf=False면 다음 시도에서 다시 렌더"""
+    def __init__(self, msg, keep_pdf=True):
+        super().__init__(msg)
+        self.keep_pdf = keep_pdf
+
+
+class LeaseLost(Exception):
+    """대기열이 이 작업의 점유를 다른 쪽에 넘겼다고 알려 옴"""
+
+
+# ------------------------------------------------------------ 설정
+def _env_num(name, default, cast=float, lo=None):
+    v = os.environ.get(name)
+    if v is None or v.strip() == '':
+        return default
+    try:
+        x = cast(v)
+    except ValueError:
+        raise SystemExit('%s 값이 숫자가 아닙니다' % name)
+    if lo is not None and x < lo:
+        raise SystemExit('%s 값은 %s 이상이어야 합니다' % (name, lo))
+    return x
+
+
+def _env_delays(name, default):
+    v = os.environ.get(name)
+    if v is None or v.strip() == '':
+        return list(default)
+    try:
+        out = [float(x) for x in v.split(',') if x.strip() != '']
+    except ValueError:
+        raise SystemExit('%s 형식 오류 (예: 60,300,900)' % name)
+    if any(x < 0 for x in out):
+        raise SystemExit('%s 값은 0 이상이어야 합니다' % name)
+    return out
+
+
+def public_error(msg, limit=300):
+    """회원 화면에 보일 수 있는 실패 사유: 로컬 경로를 지우고 길이를 줄인다"""
+    s = str(msg)
+    s = re.sub(r"(?:[A-Za-z]:)?[\\/](?:[^\s'\"\\/]+[\\/])+[^\s'\",)]*", '<경로>', s)   # 두 단계 이상인 경로만
+    s = ''.join(ch if ch >= ' ' or ch == '\n' else ' ' for ch in s)
+    return s[:limit]
+
+
+def call(url, method='GET', data=None, headers=None, timeout=60):
+    """-> (상태 코드, 본문). 네트워크 오류는 NET_ERRORS로 올라간다"""
     req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        try:
+            body = e.read()
+        except Exception:
+            body = b''
+        return e.code, body
 
 
-def process(job, a, catalog, auth):
-    jid = job['id']
-    src = catalog.get(job['product_id'])
-    if not src:
-        return report_fail(a, auth, jid, '카탈로그에 없는 상품: %s' % job['product_id'])
-    spec = {'job_id': jid, 'source': src, 'edits': job.get('edits', {}), 'print': job.get('print', {})}
-    work = tempfile.mkdtemp(prefix='dsw_')
-    jp = os.path.join(work, 'job.json')
-    json.dump(spec, open(jp, 'w', encoding='utf8'), ensure_ascii=False)
-    r = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'render_job.py'), jp, '--out', a.out],
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=a.timeout)
-    out = r.stdout.decode('utf8', 'replace')
-    folder = None
-    for line in out.splitlines():
-        if line.startswith('작업 ') and '->' in line: folder = line.split('->', 1)[1].strip()
-    if not folder or not os.path.isdir(folder):
-        return report_fail(a, auth, jid, '작업 폴더를 찾지 못했습니다: ' + out[-200:])
-    meta = json.load(open(os.path.join(folder, 'meta.json'), encoding='utf8'))
-    pdf = os.path.join(folder, 'print.pdf')
-    if meta['status'] != 'ready' or not os.path.exists(pdf):
-        return report_fail(a, auth, jid, meta.get('error') or '검사 불합격: ' + '; '.join('%s %s' % (x['item'], x['detail']) for x in meta['preflight'] if x['result'] == 'fail'), hold=meta['status'] == 'hold')
-    data = open(pdf, 'rb').read()
-    m = base64.b64encode(json.dumps({'sha256': hashlib.sha256(data).hexdigest(), 'trim_mm': meta['trim_mm'], 'warnings': meta['warnings'],
-                                     'preflight': meta['preflight']}, ensure_ascii=False).encode()).decode()
-    st, body = call('%s/api/worker/%s/result' % (a.server, jid), 'PUT', data, dict(auth, **{'X-Meta': m, 'Content-Type': 'application/pdf'}))
-    print('  업로드 %s: %s' % (jid, st), body[:100])
-    return st == 200
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(CHUNK), b''):
+            h.update(b)
+    return h.hexdigest()
 
 
-def report_fail(a, auth, jid, msg, hold=False):
-    print('  실패 %s: %s' % (jid, msg[:150]))
-    call('%s/api/worker/%s/fail' % (a.server, jid), 'POST', json.dumps({'error': msg, 'hold': hold}).encode(), dict(auth, **{'Content-Type': 'application/json'}))
-    return False
+def inside(path, base):
+    rp, rb = os.path.realpath(path), os.path.realpath(base)
+    return os.path.commonpath([rp, rb]) == rb
+
+
+def atomic_json(path, obj):
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix='.tmp_', suffix='.json')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf8') as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try: os.remove(tmp)
+        except OSError: pass
+        raise
+
+
+# ------------------------------------------------------------ 시도 기록 (재시작·재점유에도 횟수가 이어지게)
+class Ledger:
+    KEEP_SEC = 30 * 86400
+
+    def __init__(self, state_dir):
+        self.dir = state_dir
+        os.makedirs(state_dir, exist_ok=True)
+        self.path = os.path.join(state_dir, 'attempts.json')
+        self.lock = threading.Lock()
+        try:
+            with open(self.path, encoding='utf8') as f:
+                d = json.load(f)
+            self.d = d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            self.d = {}
+        now = time.time()
+        self.d = {k: v for k, v in self.d.items() if isinstance(v, dict) and now - v.get('updated', 0) < self.KEEP_SEC}
+
+    def get(self, jid):
+        with self.lock:
+            return dict(self.d.get(jid) or {'attempts': 0, 'errors': []})
+
+    def update(self, jid, **kw):
+        with self.lock:
+            e = self.d.setdefault(jid, {'attempts': 0, 'errors': []})
+            e.update(kw)
+            e['updated'] = time.time()
+            atomic_json(self.path, self.d)
+            return dict(e)
+
+    def fail_once(self, jid, msg, keep_pdf=True):
+        with self.lock:
+            e = self.d.setdefault(jid, {'attempts': 0, 'errors': []})
+            e['attempts'] = int(e.get('attempts', 0)) + 1
+            e['errors'] = (list(e.get('errors') or []) + [public_error(msg, 200)])[-5:]
+            if not keep_pdf:
+                e.pop('folder', None); e.pop('sha256', None)
+            e['updated'] = time.time()
+            atomic_json(self.path, self.d)
+            return e['attempts']
+
+    def done(self, jid):
+        with self.lock:
+            if self.d.pop(jid, None) is not None:
+                atomic_json(self.path, self.d)
+
+
+# ------------------------------------------------------------ 점유 연장(생존 신호)
+class Heartbeat(threading.Thread):
+    """작업 하나를 처리하는 동안(렌더, 업로드, 재시도 대기) 주기적으로 점유를 연장한다"""
+    def __init__(self, worker, jid):
+        super().__init__(daemon=True)
+        self.w, self.jid = worker, jid
+        self.stop_ev = threading.Event()
+        self.lost = threading.Event()
+
+    def run(self):
+        while not self.stop_ev.wait(self.w.hb_sec):
+            if self.w.heartbeat([self.jid]) == 'lost':
+                self.lost.set()
+
+    def stop(self):
+        self.stop_ev.set()
+
+
+# ------------------------------------------------------------ 작업기
+class Worker:
+    def __init__(self, server, catalog_path, out, *, render=None, state=None, timeout=None, interval=5.0,
+                 sleep=time.sleep, log=None, token=None, asset_dir=None, tmp_dir=None):
+        self.server = server.rstrip('/')
+        tok = token if token is not None else os.environ.get('DS_WORKER_TOKEN', '')
+        if not tok:
+            raise SystemExit('DS_WORKER_TOKEN 환경변수를 설정하세요')
+        self.auth = {'Authorization': 'Bearer ' + tok}
+        self.catalog_path = catalog_path
+        self._cat, self._cat_mtime = None, None
+        self.out = os.path.abspath(out)
+        self.render_prog = render or os.environ.get('DS_WORKER_RENDER') or os.path.join(HERE, 'render_job.py')
+        self.lease = _env_num('DS_LEASE_SEC', 600.0, float, 1)
+        self.hb_sec = _env_num('DS_WORKER_HEARTBEAT_SEC', 60.0, float, 0.05)
+        self.render_timeout = float(timeout) if timeout else _env_num('DS_WORKER_RENDER_TIMEOUT', 1800.0, float, 1)
+        self.delays = _env_delays('DS_WORKER_RETRY_DELAYS', (60, 300, 900))
+        self.max_backoff = _env_num('DS_WORKER_MAX_BACKOFF', 60.0, float, 0.01)
+        self.name = (os.environ.get('DS_WORKER_NAME') or socket.gethostname())[:64]
+        self.asset_dir = asset_dir if asset_dir is not None else (os.environ.get('DS_WORKER_ASSET_DIR') or None)
+        self.tmp_dir = tmp_dir if tmp_dir is not None else (os.environ.get('DS_WORKER_TMP') or None)
+        self.interval = float(interval)
+        self.sleep = sleep
+        self.log = log or (lambda *a: print(*a, flush=True))
+        self.hb_supported = None       # None = 아직 모름, True/False
+        self._last_idle_hb = 0.0
+        self.backoff = 0.0              # 서버 무응답 시 대기(초), 응답이 오면 0
+        self._caps = None
+        self.prepare_out()
+        self.ledger = Ledger(state or os.path.join(self.out, '.ds_worker'))
+
+    # ---- 준비
+    def prepare_out(self):
+        """결과 폴더 준비. 새로 만든 빈 폴더에만 표식 파일을 둔다(이미 있는 다른 폴더를 정리 대상으로 만들지 않도록)"""
+        if os.path.islink(self.out):
+            raise SystemExit('--out 이 심볼릭 링크입니다. 실제 폴더를 주세요')
+        new = not os.path.exists(self.out)
+        os.makedirs(self.out, exist_ok=True)
+        mk = os.path.join(self.out, MARKER)
+        if new or (not os.listdir(self.out)):
+            with open(mk, 'w', encoding='utf8') as f:
+                f.write('디스 endprintfile 폴더 표식 (ds_cleanup.py가 확인). 이 파일을 다른 폴더로 옮기지 마세요.\n')
+        elif not os.path.lexists(mk):
+            self.log('경고: 결과 폴더에 표식 파일(%s)이 없습니다. 정리(ds_cleanup.py)를 쓰려면 '
+                     '`python3 -I tools/ds_cleanup.py init --out 폴더`로 만드세요' % MARKER)
+
+    def catalog(self):
+        """카탈로그를 읽는다(파일이 바뀌면 다시 읽음 — 며칠씩 도는 작업기를 재시작하지 않아도 되게)"""
+        try:
+            m = os.stat(self.catalog_path).st_mtime_ns
+        except OSError:
+            m = None
+        if self._cat is None or (m is not None and m != self._cat_mtime):
+            with open(self.catalog_path, encoding='utf8') as f:
+                cat = json.load(f)
+            if not isinstance(cat, dict):
+                raise SystemExit('카탈로그 형식 오류')
+            self._cat, self._cat_mtime = cat, m
+        return self._cat
+
+    def render_caps(self):
+        """render_job.py가 --result-json/--work를 아는지 도움말로 확인(한 번만)"""
+        if self._caps is None:
+            try:
+                r = subprocess.run([sys.executable, '-I', self.render_prog, '--help'], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, timeout=60)
+                txt = r.stdout.decode('utf8', 'replace')
+            except Exception:
+                txt = ''
+            self._caps = {'result_json': '--result-json' in txt, 'work': '--work' in txt}
+            if not self._caps['result_json']:
+                self.log('알림: render_job.py에 --result-json이 없어 출력 문장으로 결과 폴더를 찾습니다(호환 경로)')
+        return self._caps
+
+    # ---- 서버 통신
+    def url(self, *parts):
+        return self.server + '/' + '/'.join(urllib.parse.quote(p, safe='') for p in parts)
+
+    def post_json(self, path_parts, obj, timeout=60):
+        return call(self.url(*path_parts), 'POST', json.dumps(obj, ensure_ascii=False).encode('utf8'),
+                    dict(self.auth, **{'Content-Type': 'application/json'}), timeout)
+
+    def heartbeat(self, jobs):
+        """-> 'ok' | 'lost' | 'unsupported' | 'error'.
+        약속: POST /api/worker/heartbeat {"worker","jobs":[id]} → 200 {"ok":true,"lost":[id…]} (lost에 든 작업은 점유를 잃음)
+              404 = 서버가 아직 모름(점유 연장 없음), 409 = jobs의 점유를 잃음"""
+        try:
+            st, body = self.post_json(['api', 'worker', 'heartbeat'], {'worker': self.name, 'jobs': list(jobs)}, timeout=30)
+        except NET_ERRORS:
+            return 'error'
+        if st == 404 or st == 405:
+            if self.hb_supported is not False:
+                self.log('알림: 대기열이 점유 연장(/api/worker/heartbeat)을 지원하지 않습니다. '
+                         '렌더 제한을 점유 제한(%ds)보다 짧게 줄이고, 재시도는 재점유 때 이어서 합니다' % self.lease)
+            self.hb_supported = False
+            return 'unsupported'
+        if st == 409:
+            self.hb_supported = True
+            return 'lost'
+        if st != 200:
+            return 'error'
+        self.hb_supported = True
+        try:
+            d = json.loads(body or b'{}')
+            lost = d.get('lost') if isinstance(d, dict) else None
+        except ValueError:
+            lost = None
+        if isinstance(lost, list) and any(j in lost for j in jobs):
+            return 'lost'
+        return 'ok'
+
+    def report_fail(self, jid, msg, hold=False):
+        msg = public_error(msg)
+        self.log('  %s %s: %s' % ('보류' if hold else '실패', jid, msg[:150]))
+        for i in range(3):
+            try:
+                st, _ = self.post_json(['api', 'worker', jid, 'fail'], {'error': msg, 'hold': bool(hold)})
+                if st < 500:
+                    return st
+            except NET_ERRORS as e:
+                self.log('  실패 보고 연결 오류:', e)
+            self.sleep(min(self.max_backoff, 2 ** i))
+        return None
+
+    def final_fail(self, jid, msg, hold=False, key=None):
+        """실패·보류 보고. 기록은 지우지 않고 '끝남'으로 남겨, 같은 작업이 다시 와도 렌더하지 않는다(30일 뒤 정리)"""
+        msg = public_error(msg)
+        self.ledger.update(key or jid, final={'error': msg, 'hold': bool(hold)})
+        self.report_fail(jid, msg, hold=hold)
+        return 'hold' if hold else 'failed'
+
+    def effective_timeout(self):
+        if self.hb_supported is not True:
+            margin = min(120.0, self.lease * 0.25)
+            return max(1.0, min(self.render_timeout, self.lease - margin))
+        return self.render_timeout
+
+    # ---- 작업 처리
+    def process(self, job):
+        """작업 1건. 반환: 'ready' | 'failed' | 'hold' | 'retry_later' | 'lost'. 예외를 밖으로 내보내지 않는다"""
+        jid = job.get('id') if isinstance(job, dict) else None
+        if not isinstance(jid, str) or not ds_spec.SAFE_JOB_ID_RE.fullmatch(jid):
+            self.log('  작업 번호 형식 오류로 처리하지 않음: %r' % (str(jid)[:40],))
+            return 'failed'
+        max_fail = 1 + len(self.delays)
+        # 시도 기록 열쇠: 재발급은 차수마다 따로 센다(앞선 재발급의 실패 기록이 다음 재발급을 막지 않게)
+        key = jid if job.get('kind') != 'reissue' else '%s-R%s' % (jid, str(job.get('reissue'))[:8])
+        hb = Heartbeat(self, jid)
+        first = self.heartbeat([jid])          # 지원 여부 확인 겸 첫 연장
+        if first == 'lost':
+            return 'lost'
+        if self.hb_supported is not False:     # 모름(연결 오류)이어도 시도는 계속
+            hb.start()
+        try:
+            while True:
+                rec = self.ledger.get(key)
+                if rec.get('final') and key != jid and time.time() - rec.get('updated', 0) > 3 * self.lease:
+                    # 재발급 실패 뒤 회원이 나중에 다시 요청한 것(대기열은 같은 차수를 다시 줌): 처음부터
+                    self.ledger.done(key)
+                    rec = self.ledger.get(key)
+                if rec.get('final'):
+                    # 이미 실패로 끝낸 작업이 다시 왔다(실패 보고가 닿지 않았거나 점유가 풀린 뒤였음): 일하지 않고 다시 보고
+                    f = rec['final']
+                    self.report_fail(jid, f.get('error', '실패'), hold=bool(f.get('hold')))
+                    return 'hold' if f.get('hold') else 'failed'
+                if rec.get('attempts', 0) >= max_fail:
+                    last = (rec.get('errors') or ['알 수 없음'])[-1]
+                    return self.final_fail(jid, '%d회 시도 후 실패: %s' % (rec['attempts'], last), key=key)
+                try:
+                    self.attempt(job, jid, hb, key)
+                    self.ledger.done(key)
+                    return 'ready'
+                except Permanent as e:
+                    return self.final_fail(jid, str(e), hold=e.hold, key=key)
+                except LeaseLost:
+                    n = self.ledger.fail_once(key, '점유를 잃음(다른 작업기로 넘어감)')
+                    self.log('  점유를 잃었습니다 %s (시도 %d/%d)' % (jid, n, max_fail))
+                    return 'lost'
+                except Transient as e:
+                    n = self.ledger.fail_once(key, str(e), keep_pdf=e.keep_pdf)
+                    self.log('  일시적 실패 %s (시도 %d/%d): %s' % (jid, n, max_fail, public_error(e, 150)))
+                except Exception as e:     # 작업기 자체의 예상 못 한 오류도 횟수에 넣어 무한 반복을 막는다
+                    n = self.ledger.fail_once(key, '작업기 내부 오류: %s' % type(e).__name__)
+                    self.log('  작업기 내부 오류 %s (시도 %d/%d): %r' % (jid, n, max_fail, e))
+                if n >= max_fail:
+                    continue                       # 위에서 실패 보고
+                if not self.hb_supported:
+                    # 점유를 연장할 수 없으면 기다리는 동안 점유가 풀린다. 횟수만 남기고 손을 떼면
+                    # 대기열이 점유 제한 뒤 다시 내주고, 그때 이어서 시도한다(상한은 기록으로 지킴)
+                    return 'retry_later'
+                delay = self.delays[n - 1]
+                self.log('  %d초 뒤 다시 시도' % delay)
+                if hb.lost.wait(delay):
+                    self.ledger.fail_once(key, '점유를 잃음(재시도 대기 중)')
+                    return 'lost'
+        finally:
+            hb.stop()
+
+    def attempt(self, job, jid, hb, key=None):
+        key = key or jid
+        kind = job.get('kind', 'new')
+        if kind not in ('new', 'reissue'):
+            raise Permanent('작업 종류 형식 오류')
+        reissue = job.get('reissue') if kind == 'reissue' else None
+        if kind == 'reissue' and (isinstance(reissue, bool) or not isinstance(reissue, int) or reissue < 1):
+            raise Permanent('재발급 차수 형식 오류')
+        expect = job.get('sha256') if kind == 'reissue' else None
+        if expect is not None and (not isinstance(expect, str) or not SHA_RE.fullmatch(expect)):
+            expect = None                              # 서버가 해시를 모르면 meta.json 해시로만 확인
+        rec = self.ledger.get(key)
+        folder, mode = None, ('rerender' if reissue else 'render')
+        if rec.get('folder') and self.pdf_intact(rec['folder'], rec.get('sha256')):
+            # 이번 작업(차수)에서 이미 만든 PDF가 있다 = 업로드만 실패했던 것: 다시 렌더하지 않는다
+            folder, mode = rec['folder'], rec.get('mode') or mode
+        elif reissue:
+            folder = self.local_pdf(jid, expect)       # A18: 로컬 PDF가 그대로(서버가 아는 해시와 같음)면 다시 올리기만
+            mode = 'reupload' if folder else 'rerender'
+        if not folder:
+            folder = self.render(job, jid, hb)
+            self.ledger.update(key, folder=folder, sha256=self.read_meta(folder).get('sha256'), mode=mode)
+        if hb.lost.is_set():
+            raise LeaseLost()
+        self.upload(jid, folder, hb, reissue=reissue, mode=mode)
+        if reissue:
+            self.record_reissue(folder, reissue, mode)
+
+    # ---- 명세 → 렌더
+    def build_render_job(self, job, jid, work):
+        cat = self.catalog()
+        extra = set(job) - ds_spec.TOP_KEYS - CLAIM_KEYS
+        if extra:      # 서버가 보낸 모르는 항목(예: source 경로)은 무시하지 않고 거부
+            raise Permanent('명세 오류: 모르는 항목 %s' % ', '.join(sorted(str(k)[:20] for k in extra)[:3]))
+        spec = {k: job[k] for k in ds_spec.TOP_KEYS if k in job}
+        try:
+            norm = ds_spec.validate(spec, cat)       # 2차 검증(대기열이 뚫려도 여기서 막음)
+        except ds_spec.SpecError as e:
+            raise Permanent('명세 오류: %s' % e)
+        entry = cat[norm['product_id']]
+        try:
+            typ, path = make_catalog.source_of(entry)
+        except (KeyError, TypeError, AttributeError):
+            raise Permanent('카탈로그 항목에 원본 정보가 없습니다')
+        if typ not in ('ai', 'psd') or not isinstance(path, str) or not path:
+            raise Permanent('카탈로그 항목에 원본 정보가 없습니다')
+        if not os.path.isfile(path):
+            # 원본 디스크가 잠시 빠진 경우일 수 있어 일시적 실패로 본다(상한 있음)
+            raise Transient('원본 파일을 열 수 없습니다(카탈로그·원본 디스크 확인 필요)')
+        try:
+            rj = ds_spec.to_render_job(norm, cat, jid, assets=lambda a: self.asset_path(a, work))
+        except ds_spec.SpecError as e:
+            raise Permanent('명세 오류: %s' % e)
+        rj['source'] = {'type': typ, 'path': path}
+        return rj
+
+    def asset_path(self, asset_id, work):
+        if self.asset_dir:
+            return ds_spec.resolve_asset(asset_id, self.asset_dir, work)
+        return self.fetch_asset(asset_id, work)
+
+    def fetch_asset(self, asset_id, work):
+        """A21 자리 (그림 업로드 API A20이 생기면 구현).
+        TODO(A21): GET {server}/api/worker/assets/<asset_id> (Bearer) 를 work/assets/<asset_id>.part 로 흘려 받고,
+          응답 해시 헤더와 SHA-256이 같은지 확인 → 형식(PNG/JPEG) 확장자로 이름 바꾸기 → ds_spec.check_image_file(…, inside=work)
+          → 경로 반환. 해시가 틀리거나 404면 SpecError(재시도 없음), 연결 끊김은 Transient.
+        지금은 그림 편집을 처리할 수 없으므로 재시도 없는 실패로 돌린다."""
+        raise ds_spec.SpecError('그림 편집은 아직 지원하지 않습니다')
+
+    def render(self, job, jid, hb):
+        caps = self.render_caps()
+        work = tempfile.mkdtemp(prefix='dsw_', dir=self.tmp_dir)
+        try:
+            rj = self.build_render_job(job, jid, work)
+            jp = os.path.join(work, 'job.json')
+            with open(jp, 'w', encoding='utf8') as f:
+                json.dump(rj, f, ensure_ascii=False)
+            res_path = os.path.join(work, 'result.json')
+            cmd = [sys.executable, '-I', self.render_prog, jp, '--out', self.out]
+            if caps['work']:
+                rw = os.path.join(work, 'render')       # render_job의 임시 폴더도 우리 폴더 안에(강제 종료돼도 함께 지움)
+                os.makedirs(rw)
+                cmd += ['--work', rw]
+            if caps['result_json']:
+                cmd += ['--result-json', res_path]
+            log_path = os.path.join(work, 'render.log')
+            timeout = self.effective_timeout()
+            with open(log_path, 'wb') as logf:
+                p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+                t0, why = time.monotonic(), None
+                while True:
+                    try:
+                        p.wait(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if hb.lost.is_set():
+                        why = 'lost'
+                    elif time.monotonic() - t0 > timeout:
+                        why = 'timeout'
+                    if why:
+                        kill_tree(p)
+                        break
+            if why == 'lost':
+                raise LeaseLost()
+            if why == 'timeout':
+                raise Transient('렌더 시간 초과(%d초)' % timeout, keep_pdf=False)
+            if p.returncode < 0:
+                raise Transient('렌더가 비정상 종료됨(신호 %d, 메모리 부족 등)' % -p.returncode, keep_pdf=False)
+            with open(log_path, 'rb') as f:
+                text = f.read().decode('utf8', 'replace')
+            if caps['result_json']:
+                res = self.read_result_file(res_path, text)
+            else:
+                res = self.read_result_stdout(text)
+            return self.check_result(res, jid)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)      # W3: 회원 글자가 든 job.json 포함
+
+    def read_result_file(self, path, text):
+        try:
+            with open(path, encoding='utf8') as f:
+                res = json.load(f)
+            if not isinstance(res, dict):
+                raise ValueError
+            return res
+        except (OSError, ValueError):
+            raise Transient('렌더 결과 파일이 없습니다: ' + public_error(text[-200:]), keep_pdf=False)
+
+    def read_result_stdout(self, text):
+        """호환 경로: 옛 render_job의 '작업 … -> 폴더' 문장"""
+        folder = None
+        for line in text.splitlines():
+            if line.startswith('작업 ') and '->' in line:
+                folder = line.split('->', 1)[1].strip()
+        if not folder:
+            if '작업 번호 형식 오류' in text:
+                raise Permanent('작업 번호 형식 오류')
+            raise Transient('렌더 결과 폴더를 찾지 못했습니다: ' + public_error(text[-200:]), keep_pdf=False)
+        meta = self.read_meta(folder)
+        return {'status': meta.get('status'), 'folder': folder, 'error': meta.get('error'), 'meta': os.path.join(folder, 'meta.json')}
+
+    def read_meta(self, folder):
+        if not inside(folder, self.out):
+            raise Permanent('렌더 결과 폴더가 결과 폴더 밖입니다')
+        try:
+            with open(os.path.join(folder, 'meta.json'), encoding='utf8') as f:
+                m = json.load(f)
+            if not isinstance(m, dict):
+                raise ValueError
+            return m
+        except (OSError, ValueError):
+            raise Transient('meta.json을 읽지 못했습니다', keep_pdf=False)
+
+    def check_result(self, res, jid):
+        folder = res.get('folder')
+        if (not isinstance(folder, str) or not folder) and res.get('status') == 'fail' and res.get('retryable') is False:
+            raise Permanent(str(res.get('error') or '렌더 실패'))      # 렌더가 시작 전에 거부(명세 오류 등)
+        if not isinstance(folder, str) or not folder:
+            raise Transient('렌더 결과에 폴더가 없습니다: ' + public_error(res.get('error') or ''), keep_pdf=False)
+        folder = os.path.realpath(folder if os.path.isabs(folder) else os.path.join(self.out, folder))
+        if not inside(folder, self.out) or os.path.basename(folder) != jid:
+            raise Permanent('렌더 결과 폴더가 올바르지 않습니다')
+        meta = self.read_meta(folder)
+        status = res.get('status') or meta.get('status')
+        if status == 'ready':
+            pdf = os.path.join(folder, 'print.pdf')
+            if not os.path.isfile(pdf) or os.path.islink(pdf):
+                raise Transient('결과 PDF가 없습니다', keep_pdf=False)
+            if meta.get('sha256') and sha256_file(pdf) != meta['sha256']:
+                raise Transient('결과 PDF 해시가 meta.json과 다릅니다', keep_pdf=False)
+            return folder
+        if status == 'hold':
+            fails = '; '.join('%s %s' % (x.get('item'), x.get('detail')) for x in meta.get('preflight') or []
+                              if isinstance(x, dict) and x.get('result') == 'fail')
+            raise Permanent('검사 불합격: ' + (fails or '사유 없음'), hold=True)
+        err = str(res.get('error') or meta.get('error') or '렌더 실패')
+        retry = res.get('retryable', meta.get('retryable'))
+        if isinstance(retry, bool):                     # render_job이 판정해 주면 그대로(--result-json 판)
+            if retry:
+                raise Transient(err, keep_pdf=False)
+            raise Permanent(err)
+        if is_transient_error(err):                     # 옛 render_job: 오류 문장으로 추정
+            raise Transient(err, keep_pdf=False)
+        raise Permanent(err)
+
+    # ---- 업로드 (메타 선전송 → 파일 흘려 보내기)
+    def upload(self, jid, folder, hb, reissue=None, mode='render'):
+        meta = self.read_meta(folder)
+        pdf = os.path.join(folder, 'print.pdf')
+        sha = sha256_file(pdf)
+        if meta.get('sha256') and meta['sha256'] != sha:
+            raise Transient('결과 PDF 해시가 meta.json과 다릅니다', keep_pdf=False)
+        m = {'sha256': sha, 'trim_mm': meta.get('trim_mm'), 'warnings': meta.get('warnings') or [],
+             'preflight': meta.get('preflight') or []}
+        if reissue:
+            m.update(reissue=reissue, reissue_mode=mode)
+        try:
+            st, body = self.post_json(['api', 'worker', jid, 'meta'], m)
+        except NET_ERRORS as e:
+            raise Transient('메타 전송 끊김: %s' % type(e).__name__)
+        if st == 409:
+            raise Transient('대기열이 메타를 거절함(409, 점유 만료)')
+        if st == 400:
+            raise Transient('대기열이 메타를 거절함(400): ' + public_error(body[:100].decode('utf8', 'replace')))
+        if st != 200:
+            raise Transient('메타 전송 응답 %d' % st)
+        if hb.lost.is_set():
+            raise LeaseLost()
+        size = os.path.getsize(pdf)
+        headers = dict(self.auth, **{'Content-Type': 'application/pdf', 'Content-Length': str(size),
+                                     'X-Content-SHA256': sha})
+        try:
+            with open(pdf, 'rb') as f:
+                st, body = call(self.url('api', 'worker', jid, 'result'), 'PUT', f, headers,
+                                timeout=max(60.0, self.lease))
+        except NET_ERRORS as e:
+            raise Transient('업로드 끊김: %s' % type(e).__name__)
+        self.log('  업로드 %s: %s %s' % (jid, st, body[:80].decode('utf8', 'replace')))
+        if st == 200:
+            return
+        if st == 409:
+            raise Transient('대기열이 업로드를 거절함(409, 점유 만료)')
+        if st == 400:      # 해시·PDF 형식 오류: 다음 시도는 다시 렌더
+            raise Transient('대기열이 업로드를 거절함(400): ' + public_error(body[:100].decode('utf8', 'replace')), keep_pdf=False)
+        if st in (411, 413):
+            raise Permanent('대기열이 결과 파일을 받을 수 없습니다(%d)' % st)
+        raise Transient('업로드 응답 %d' % st)
+
+    # ---- 재발급(A18 작업기 쪽)
+    def find_folder(self, jid):
+        """결과폴더/YYYY/MM/<jid> 를 찾는다(심볼릭 링크는 따라가지 않음). 여러 개면 가장 최근 것"""
+        found = []
+        try:
+            years = [e for e in os.scandir(self.out) if re.fullmatch(r'\d{4}', e.name) and e.is_dir(follow_symlinks=False)]
+        except OSError:
+            return None
+        for y in years:
+            try:
+                months = [e for e in os.scandir(y.path) if re.fullmatch(r'\d{2}', e.name) and e.is_dir(follow_symlinks=False)]
+            except OSError:
+                continue
+            for mo in months:
+                p = os.path.join(mo.path, jid)
+                if os.path.isdir(p) and not os.path.islink(p):
+                    found.append(p)
+        return sorted(found)[-1] if found else None
+
+    def pdf_intact(self, folder, expect_sha=None):
+        try:
+            if not folder or not inside(folder, self.out) or os.path.islink(folder):
+                return False
+            pdf = os.path.join(folder, 'print.pdf')
+            if not os.path.isfile(pdf) or os.path.islink(pdf):
+                return False
+            meta = self.read_meta(folder)
+            sha = sha256_file(pdf)
+            return meta.get('status') == 'ready' and meta.get('sha256') == sha and (expect_sha in (None, sha))
+        except (Permanent, Transient, OSError):
+            return False
+
+    def local_pdf(self, jid, expect_sha=None):
+        f = self.find_folder(jid)
+        return f if f and self.pdf_intact(f, expect_sha) else None
+
+    def record_reissue(self, folder, n, mode):
+        """재발급 이력: 차수, 방식(reupload/rerender), 해시. 다시 렌더한 경우 새 해시가 meta.json과 여기에 남는다"""
+        p = os.path.join(folder, 'reissue.json')
+        try:
+            with open(p, encoding='utf8') as f:
+                hist = json.load(f)
+            if not isinstance(hist, list):
+                hist = []
+        except (OSError, ValueError):
+            hist = []
+        hist.append({'n': n, 'mode': mode, 'sha256': self.read_meta(folder).get('sha256'),
+                     'at': datetime.datetime.now().astimezone().isoformat(timespec='seconds')})
+        atomic_json(p, hist)
+
+    # ---- 반복
+    def run(self, once=False, max_loops=None):
+        """대기열을 계속 확인한다. once: 대기 작업이 없으면 0, 서버에 닿지 못하면 1을 돌려주고 끝"""
+        self.log('작업기 시작: %s (점유 제한 %ds, 렌더 제한 %ds, 재시도 %s)' % (
+            self.server, self.lease, self.render_timeout, ','.join('%g' % d for d in self.delays)))
+        loops = 0
+        while max_loops is None or loops < max_loops:
+            loops += 1
+            st, body, err = None, b'', None
+            try:
+                st, body = call(self.server + '/api/worker/claim', 'POST', b'', self.auth, 30)
+            except NET_ERRORS as e:
+                err = e
+            if st == 200:
+                self.backoff = 0.0
+                try:
+                    job = json.loads(body)
+                    self.log('작업 받음:', job.get('id'), job.get('product_id'),
+                             '(재발급 %s차)' % job.get('reissue') if job.get('kind') == 'reissue' else '')
+                except (ValueError, AttributeError) as e:
+                    self.log('작업 응답 형식 오류:', e)
+                    self.sleep(self.interval)
+                    continue
+                try:
+                    r = self.process(job)
+                except Exception as e:      # process는 예외를 내지 않지만, 혹시라도 작업기가 죽지 않게
+                    self.log('작업 처리 중 오류:', repr(e))
+                    r = 'error'
+                if r in ('retry_later', 'lost'):
+                    self.sleep(self.interval)
+                continue
+            if st == 204:
+                self.backoff = 0.0
+                if once:
+                    return 0
+                self.idle_heartbeat()
+                self.sleep(self.interval)
+                continue
+            if err is not None:
+                self.log('연결 오류:', err)
+            else:
+                self.log('claim 응답', st, body[:100])
+            if once:
+                return 1
+            self.backoff = min(self.max_backoff, max(self.interval, self.backoff * 2))
+            self.sleep(self.backoff)
+        return 0
+
+    def idle_heartbeat(self):
+        if self.hb_supported is False:
+            return
+        now = time.monotonic()
+        if now - self._last_idle_hb >= self.hb_sec:
+            self._last_idle_hb = now
+            self.heartbeat([])
+
+
+def is_transient_error(err):
+    """render_job의 'fail' 사유 중 다시 해 볼 만한 것(시간 초과, 메모리, 설정, 디스크)"""
+    return bool(re.search(r'TimeoutExpired|timed out|시간 초과|MemoryError|메모리|Killed|ConfigError|'
+                          r'No space left|BrokenPipe|ResourceWarning|Resource temporarily', err, re.I))
+
+
+def kill_tree(p):
+    """렌더와 그 자식(Ghostscript, Chromium)을 함께 끝낸다"""
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.wait()
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--server', required=True); ap.add_argument('--catalog', required=True); ap.add_argument('--out', default='endprintfile')
-    ap.add_argument('--interval', type=float, default=5); ap.add_argument('--timeout', type=int, default=900)
-    ap.add_argument('--once', action='store_true', help='대기 작업이 없을 때까지 처리하고 종료')
+    ap = argparse.ArgumentParser(description='디스 로컬 작업기')
+    ap.add_argument('--server', required=True); ap.add_argument('--catalog', required=True)
+    ap.add_argument('--out', default='endprintfile')
+    ap.add_argument('--interval', type=float, default=5, help='대기 작업이 없을 때 확인 간격(초)')
+    ap.add_argument('--timeout', type=float, default=None, help='렌더 1회 제한(초). 기본 DS_WORKER_RENDER_TIMEOUT 또는 1800')
+    ap.add_argument('--state', default=None, help='시도 기록 폴더(기본: 결과폴더/.ds_worker)')
+    ap.add_argument('--render', default=None, help=argparse.SUPPRESS)
+    ap.add_argument('--once', action='store_true', help='대기 작업이 없을 때까지 처리하고 종료(서버에 닿지 못하면 종료 코드 1)')
     a = ap.parse_args()
-    tok = os.environ.get('DS_WORKER_TOKEN')
-    if not tok: sys.exit('DS_WORKER_TOKEN 환경변수를 설정하세요')
-    auth = {'Authorization': 'Bearer ' + tok}
-    catalog = json.load(open(a.catalog, encoding='utf8'))
-    print('작업기 시작: %s' % a.server)
-    while True:
-        try:
-            st, body = call(a.server + '/api/worker/claim', 'POST', b'', auth, 30)
-            if st == 200:
-                job = json.loads(body); print('작업 받음:', job['id'], job['product_id'])
-                process(job, a, catalog, auth)
-                continue
-            if st not in (204,): print('claim 응답', st, body[:100])
-        except Exception as e:
-            print('연결 오류:', e)
-        if a.once and st == 204: break
-        time.sleep(a.interval)
+    w = Worker(a.server, a.catalog, a.out, render=a.render, state=a.state, timeout=a.timeout, interval=a.interval)
+    try:
+        sys.exit(w.run(once=a.once))
+    except KeyboardInterrupt:
+        sys.exit(130)
 
 
 if __name__ == '__main__':
