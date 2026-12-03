@@ -17,7 +17,7 @@ foreach ($file in $Files) {
   if ($file -match "\.m?js$") { node --check $file; if ($LASTEXITCODE -ne 0) { throw "구문 오류: $file" } }
 }
 if (-not $SkipTests) {
-  node --test tools/qa/ship-engine.test.mjs tools/qa/auth.test.mjs tools/qa/order-flow.test.mjs tools/qa/merge-flow.test.mjs tools/qa/flow-reconcile.test.mjs tools/qa/flow-state.test.mjs tools/qa/stock-ledger.test.mjs tools/qa/set-password.test.mjs 2>&1 | Select-Object -Last 10
+  node --test tools/qa/ship-engine.test.mjs tools/qa/auth.test.mjs tools/qa/order-flow.test.mjs tools/qa/merge-flow.test.mjs tools/qa/flow-reconcile.test.mjs tools/qa/flow-state.test.mjs tools/qa/stock-ledger.test.mjs tools/qa/set-password.test.mjs tools/qa/collect-range.test.mjs 2>&1 | Select-Object -Last 10
   if ($LASTEXITCODE -ne 0) { throw "테스트 실패" }
 }
 node build.mjs

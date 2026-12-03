@@ -278,7 +278,7 @@ async function storeMarketOrders(env,owner,business,market,sealed,items) {
     const {data,added,updated,skipped}=mergeMarketOrders(row?JSON.parse(row.payload):empty,items);
     if(!added&&!updated)return {added,updated,skipped};
     const payload=JSON.stringify(data);
-    if(marketEncoder.encode(payload).length>1750000||!validData(data))throw new MarketError("주문 저장 한도에 도달했거나 일부 주문 정보가 지원 범위를 벗어났습니다.",422);
+    if(marketEncoder.encode(payload).length>59000000||!validData(data))throw new MarketError("주문 저장 한도에 도달했거나 일부 주문 정보가 지원 범위를 벗어났습니다.",422);
     const statement=row
       ? env.DB.prepare("UPDATE market_state SET revision = revision + 1, payload = ? WHERE owner_id = ? AND revision = ? AND "+matchingConnection).bind(payload,key,row.revision,...binding)
       : env.DB.prepare("INSERT INTO market_state (owner_id,revision,payload) SELECT ?,1,? WHERE "+matchingConnection+" ON CONFLICT(owner_id) DO NOTHING").bind(key,payload,...binding);

@@ -350,7 +350,15 @@ function ledgerCheck(previous, next) {
   return bad;
 }
 
+// 최근 n일 날짜(YYYY-MM-DD, 오늘부터 과거 순). today 는 한국시간 날짜.
+function recentDays(today, n) {
+  const base = Date.parse(today + "T00:00:00Z");
+  const count = Math.max(1, Math.min(31, Math.floor(Number(n) || 1)));
+  return Array.from({length: count}, (_, i) => new Date(base - i * 86400000).toISOString().slice(0, 10));
+}
+
 if (typeof module !== "undefined") module.exports = {
+  recentDays,
   flowCancelReasons, flowReturnGrades, flowExtraKeys, flowLedgerHas, flowConfirmIssue, flowCanDelete, flowRejectTarget, flowReasonProblem, flowResolve,
   flowStates, flowShippedStates, flowHistoryLimit, flowLegacyStatus, flowTransitions, flowMarketMoves,
   flowHasTracking, flowStatus, flowIsShipped, flowFromLegacy, flowCanMove, flowHistoryPush,

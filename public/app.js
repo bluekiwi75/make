@@ -815,6 +815,9 @@ function marketSettings(){
       }).join("")+'</div>');
 }
 const collectionResults=new Map();
+let collectionDays=7;
+const collectionDayOptions=[1,3,7,14];
+const collectionSpan=dates=>dates.length>1?dates.at(-1).slice(5)+"~"+dates[0].slice(5):dates[0].slice(5);
 const collectionSelections=new Map();
 const channelProvider={"쿠팡":"coupang","네이버":"naver","11번가":"eleven","옥션":"auction","지마켓":"gmarket"};
 const collectionKey=(slot,channel)=>JSON.stringify([slot,channel]);
@@ -838,7 +841,7 @@ function collectionPage(){
       (linked?'<button data-action="collect-one" data-channel="'+esc(name)+'">자동수집</button>':'—')+
       '</td><td>'+esc(collectionResults.get(collectionKey(business,name))||"—")+'</td></tr>';
   }).join("");
-  return head("주문수집","선택한 판매처의 한국시간 기준 오늘 주문을 가져옵니다.",'<a class="button" href="#setup">판매처 관리</a>')+'<section class="panel">'+panelHead("판매처별 수집",btn("모두 선택","collect-all")+btn("모두 해제","collect-none")+btn("선택 자동수집","collect-selected",true))+(marketError?'<div class="note">'+esc(marketError)+' '+btn("다시 시도","market-retry")+'</div>':'')+'<div class="table-wrap"><table><thead><tr>'+th(["선택","판매처","연결 상태","수동 입력","자동 수집","수집 결과"])+'</tr></thead><tbody>'+rows+'</tbody></table></div></section>';
+  return head("주문수집","선택한 판매처의 최근 "+collectionDays+"일(한국시간) 주문을 가져옵니다. 이미 가져온 주문은 중복 없이 최신 상태로 맞춰집니다.",'<label class="inline-field">수집 기간 <select id="collect-days" aria-label="수집 기간">'+collectionDayOptions.map(n=>'<option value="'+n+'"'+(n===collectionDays?" selected":"")+'>'+(n===1?"오늘":"최근 "+n+"일")+'</option>').join("")+'</select></label> <a class="button" href="#setup">판매처 관리</a>')+'<section class="panel">'+panelHead("판매처별 수집",btn("모두 선택","collect-all")+btn("모두 해제","collect-none")+btn("선택 자동수집","collect-selected",true))+(marketError?'<div class="note">'+esc(marketError)+' '+btn("다시 시도","market-retry")+'</div>':'')+'<div class="table-wrap"><table><thead><tr>'+th(["선택","판매처","연결 상태","수동 입력","자동 수집","수집 결과"])+'</tr></thead><tbody>'+rows+'</tbody></table></div></section>';
 }
 async function collectSelected(channels){
   if(!channels.length){notify("수집할 판매처를 선택해 주세요.");return;}
@@ -855,13 +858,19 @@ async function collectSelected(channels){
     return;
   }
   busy=true;renderBusiness();
-  const date=day();
+  const dates=recentDays(day(),collectionDays);
   try{
     for(const [channel,market] of connected){
       const key=collectionKey(target,channel);
-      collectionResults.set(key,"수집 중…");render();
-      try{const r=await marketCall({market,action:"sync",date},target);collectionResults.set(key,"신규 "+r.added+" · 갱신 "+r.updated+" · 확인 필요 "+(r.skipped||0));}
-      catch(error){collectionResults.set(key,error.message);}
+      const sum={added:0,updated:0,skipped:0};const done=[];let failed="";
+      for(const date of dates){
+        collectionResults.set(key,"수집 중… "+(done.length+1)+"/"+dates.length+"일");render();
+        if(done.length&&(market==="auction"||market==="gmarket"))await new Promise(resolve=>setTimeout(resolve,5200));
+        try{const r=await marketCall({market,action:"sync",date},target);sum.added+=r.added||0;sum.updated+=r.updated||0;sum.skipped+=r.skipped||0;done.push(date);}
+        catch(error){failed=date.slice(5)+" 실패: "+error.message;break;}
+      }
+      const counts="신규 "+sum.added+" · 갱신 "+sum.updated+" · 확인 필요 "+sum.skipped;
+      collectionResults.set(key,!done.length?failed:counts+" · "+collectionSpan(done)+" 완료"+(failed?", "+failed:""));
     }
     await load(target);
   }finally{busy=false;render();}
@@ -2531,6 +2540,7 @@ $("content").addEventListener("submit",event=>{
   if(range){rangeByPage[page()]=range;render();}
 });
 $("business").addEventListener("change",event=>{void changeBusiness(event.target.value);});
+$("content").addEventListener("change",event=>{if(event.target.id!=="collect-days")return;const n=Number(event.target.value);if(collectionDayOptions.includes(n)){collectionDays=n;render();}});
 $("invoices").addEventListener("change",async event=>{
   const file=event.target.files[0];event.target.value="";
   if(file)try{await importInvoices(file);}catch(error){notify(error.message);}
