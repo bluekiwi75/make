@@ -180,3 +180,9 @@ DECISIONS D26·D29·D30·D31의 잠정 값이거나 제 추측이며 모두 설�
 
 ## 실행 기록
 (아래 "전체 시험" 줄은 마지막 실행 결과)
+- 전체 `PYTHONDONTWRITEBYTECODE=1 DS_CHROMIUM=/opt/pw-browsers/chromium python3 -m pytest -q -p no:cacheprovider tools/tests`
+  → **777 통과, 6 실패, 2 건너뜀**(10분 15초).
+  - 실패 1: `test_integration_flow.py`(제 변경 때문: 작업기 환경에 `DS_ICC_DEV`가 복사되지 않음). 위 "다른 파일" 1번의 한 줄을 넣은 사본으로 돌리면 **통과**(28초, 사본은 지움).
+  - 실패 5: `test_editor_*`(편집기 담당이 동시에 `ds-editor/`를 고치던 중). 편집기 시험만 다시 돌리면 **48개 모두 통과**.
+- 제 담당 시험만: render·spec·config·catalog·worker·batch·editable 시험 전부 통과(새 시험 47개 포함). 작업 전 기준선은 317 통과.
+- 실제 샘플 측정은 위 A37·A40 표(로컬 확인만, 샘플은 저장소에 넣지 않음).
