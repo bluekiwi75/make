@@ -59,7 +59,7 @@
   `w6-preview-slow`, `w6-preview-unsupported`, `w6-fields-limits`, `w6-pending`, `real-preview-overlaps`.
 
 ## 시험
-`DS_CHROMIUM=/opt/pw-browsers/chromium PYTHONDONTWRITEBYTECODE=1 python3 -m pytest tools/tests/test_editor_*.py` — 결과 수치는 최종 보고.
+`DS_CHROMIUM=/opt/pw-browsers/chromium PYTHONDONTWRITEBYTECODE=1 python3 -m pytest tools/tests/test_editor_*.py` — → **59 passed, 건너뜀 0**(기존 48 + 새 wave6 10 + 실서버 미리보기 1, 5분 36초).
 - 기존 시험의 발급 단계는 `preview_ready(pg)`(미리보기 → 확인란)를 거치게 바꿨고(단언은 유지), `test_issue_flow`는 크기 변경 → 무효 → 다시 미리보기를 확인하도록 늘림.
 - 실서버(`test_editor_real.py`): 작업 중인 `ds_queue.py`의 실제 미리보기 API에 붙고, 작업기 대신 `fulfill_preview`가 claim(features preview) → `preview_meta` → PUT PNG.
   새 `test_real_preview_overlaps_ack`: `DS_PREVIEW_REQUIRED=1`, 겹침·보류 사유가 있는 미리보기 → 실제 PNG·상자 표시 → ① 없이 직접 보낸 요청은 실제 400 `overlap_unconfirmed`,
