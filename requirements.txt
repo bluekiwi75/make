@@ -1,0 +1,14 @@
+# 디스(DS) 도구 파이썬 패키지 (시험한 판: Python 3.13, 2026-12)
+# 외부 프로그램도 필요: ghostscript(10.02 시험), poppler-utils(pdffonts/pdfimages/pdftoppm), fonts-nanum, fonts-noto-cjk
+#   sudo apt install ghostscript poppler-utils fonts-nanum fonts-noto-cjk
+#   pip install -r requirements.txt && playwright install chromium
+pypdf>=6.0          # 6.17.0
+pdfplumber>=0.11    # 0.11.10
+reportlab>=4.0      # 5.0.1
+psd-tools>=1.10     # 1.27.0 (시험 파일 생성기의 글자 레이어 합성에 필요)
+playwright>=1.40    # 1.65.3 (PSD 렌더)
+numpy>=1.26         # 2.5.3
+pillow>=10.0        # 13.0.0
+
+# 시험
+pytest>=8.0         # 9.1.1

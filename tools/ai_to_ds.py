@@ -161,11 +161,12 @@ def _area(b):
 
 def area_pick(pg, reader_page, art):
     """작업 영역(재단 크기, 위쪽 기준 좌표)과 그 근거를 고른다.
-    1) 페이지(아트보드; TrimBox가 페이지보다 작으면 TrimBox)에 그림이 넉넉히 차 있으면(그림 영역이 페이지의 50% 이상) 페이지.
-       → 페이지 밖으로 나간 그림은 도련 여유로 본다.
-    2) 큰 아트보드 가운데에 작게 그린 디자인(예: A4 위에 180×30mm 배너)이면, 그림 영역의 50% 이상을 덮는
-       가장 큰 채워진 사각형(디자인의 바탕). 이전 판의 "첫 사각형" 규칙은 배경 사각형이 없는 디자인에서 틀렸다(REVIEW C2).
-    3) 그런 사각형이 없으면 그림 영역(ArtBox가 있으면 그것, 없으면 그림들의 외곽).
+    1) 기본은 페이지(= 일러스트레이터 아트보드; TrimBox가 페이지보다 작으면 TrimBox).
+       페이지 밖으로 나간 그림은 도련 여유로 본다.
+    2) 예외: 큰 아트보드 가운데에 작게 그린 디자인(예: A4 위의 180×30mm 배너). 그림이 페이지의 50% 미만만 차지하고,
+       그림 영역의 50% 이상을 덮으면서 페이지의 70% 이하인 채워진 사각형(디자인의 바탕)이 있으면 그중 가장 큰 것.
+    이전 판은 "첫 사각형"을 무조건 작업 영역으로 봐서 배경 사각형이 없는 디자인에서 틀렸다(REVIEW C2).
+    바탕 사각형이 없으면 그림 외곽이나 ArtBox로 줄이지 않는다(여백이 많은 흰 바탕 명함을 잘라 먹기 때문).
     """
     W, H = float(pg.width), float(pg.height)
     page = (0.0, 0.0, W, H); src = 'page'
@@ -186,19 +187,11 @@ def area_pick(pg, reader_page, art):
     for r in pg.rects:
         if not r.get('fill'): continue
         b = _bbox(r)
-        if _area(b) >= 0.5 * _area(inside) and (best is None or _area(b) > _area(best)):
+        if _area(b) >= 0.5 * _area(inside) and _area(b) <= 0.7 * _area(page) and (best is None or _area(b) > _area(best)):
             best = b
     if best is not None:
         return best, 'rect'
-    try:
-        if '/ArtBox' in reader_page:
-            mb = [float(v) for v in reader_page.mediabox]
-            b = [float(v) for v in reader_page['/ArtBox']]
-            ab = (b[0] - mb[0], mb[3] - b[3], b[2] - mb[0], mb[3] - b[1])
-            if _area(ab) > 0: return ab, 'artbox'
-    except Exception:
-        pass
-    return inside if _area(inside) > 0 else page, 'art'
+    return page, src
 
 
 def _resource_facts(reader_page):

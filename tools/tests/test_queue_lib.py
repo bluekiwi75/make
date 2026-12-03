@@ -2,7 +2,7 @@
 
 비밀값은 시험마다 secrets로 새로 만들고 파일에 남기지 않습니다.
 """
-import hashlib, http.client, importlib.util, json, os, re, secrets, select, subprocess, sys, time
+import hashlib, http.client, importlib.util, json, os, queue, re, secrets, subprocess, sys, threading, time
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent.parent
@@ -95,17 +95,25 @@ class QServer:
         self.p = subprocess.Popen([sys.executable, '-I', str(QUEUE), '--port', '0', '--data', str(self.data)],
                                   stdout=subprocess.PIPE, stderr=self.logf, env=e)
         self.out, self.port = '', None
+        lines = queue.Queue()
+
+        def reader():
+            for line in self.p.stdout:
+                lines.put(line.decode('utf8', 'replace'))
+            lines.put(None)
+        threading.Thread(target=reader, daemon=True).start()
         deadline = time.time() + 15
         while time.time() < deadline and self.port is None:
-            r, _, _ = select.select([self.p.stdout], [], [], 0.5)
-            if r:
-                line = self.p.stdout.readline().decode('utf8', 'replace')
-                if not line:
-                    break
-                self.out += line
-                m = re.search(r'대기열 서버 127\.0\.0\.1:(\d+)', line)
-                if m:
-                    self.port = int(m.group(1))
+            try:
+                line = lines.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            self.out += line
+            m = re.search(r'대기열 서버 127\.0\.0\.1:(\d+)', line)
+            if m:
+                self.port = int(m.group(1))
         if self.port is None:
             self.stop()
             raise RuntimeError('서버 시작 실패: ' + self.out + self.log())
@@ -118,7 +126,8 @@ class QServer:
         self.logf.close()
 
     def log(self):
-        self.logf.flush()
+        if not self.logf.closed:
+            self.logf.flush()
         return self.log_path.read_text('utf8', 'replace')
 
     def conn(self, timeout=30, blocksize=1 << 20):
@@ -163,8 +172,11 @@ class QServer:
         r = member.submit()
         assert r.status == 201, r.body
         jid = r.json()['id']
-        job = self.claim()
-        assert job['id'] == jid
+        while True:   # 앞서 남은 대기 작업은 실패 처리하고 이 작업을 찾는다
+            job = self.claim()
+            if job['id'] == jid:
+                break
+            self.req('POST', '/api/worker/%s/fail' % job['id'], b'{"error":"skip"}', self.worker())
         r = self.upload(jid, data or fake_pdf())
         assert r.status == 200, r.body
         st = member.status(jid).json()

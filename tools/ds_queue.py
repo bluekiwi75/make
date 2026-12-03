@@ -38,6 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CFG = {}
 DBLOCK = threading.Lock()   # DB 접근 구간에서만 잡는다 (본문 수신·파일 전송 중에는 잡지 않음)
+INFLIGHT = {}               # 작업번호 -> 진행 중인 다운로드 수 (DBLOCK 안에서만 바꿈)
 CHUNK = 1 << 20             # 업로드·다운로드 단위 1MB
 MAX_TEXT = 200
 MAX_EDITS = 50
@@ -206,7 +207,7 @@ def safe_next(n):
     u = urllib.parse.urlsplit(n)
     if u.scheme or u.netloc:
         return '/'
-    return n
+    return urllib.parse.quote(n, safe=''.join(chr(c) for c in range(0x21, 0x7f)))   # 한글 등은 %로 (헤더는 ASCII만)
 
 
 # ---------------------------------------------------------------- DB
@@ -623,10 +624,16 @@ class H(BaseHTTPRequestHandler):
                 for k, v in head: self.send_header(k, v)
                 self.end_headers(); self._sent = True
                 return
-            # 횟수를 먼저 잡아 두고(동시 요청으로 한도를 넘지 않게), 전송이 끊기면 되돌린다 (D08)
-            ok = q(lambda con: con.execute("UPDATE jobs SET downloads=downloads+1 WHERE id=? AND downloads<max_dl AND status IN ('ready','downloaded')",
-                                           (r['id'],)).rowcount)
-            if not ok:
+            # 진행 중인 전송도 한도에 넣어(동시 요청으로 넘지 않게) 자리를 잡고, 횟수는 전송이 끝까지 간 경우에만 1 늘린다 (D08)
+            jid = r['id']
+
+            def reserve(con):
+                x = con.execute('SELECT downloads,max_dl,status FROM jobs WHERE id=?', (jid,)).fetchone()
+                if not x or x['status'] not in ('ready', 'downloaded') or x['downloads'] + INFLIGHT.get(jid, 0) >= x['max_dl']:
+                    return False
+                INFLIGHT[jid] = INFLIGHT.get(jid, 0) + 1
+                return True
+            if not q(reserve):
                 raise HTTPErr(429, '다운로드 횟수(%d회)를 모두 사용했습니다' % r['max_dl'])
             done = False
             try:
@@ -645,10 +652,14 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 done = sent == size
             finally:
-                if done:
-                    q(lambda con: con.execute("UPDATE jobs SET status='downloaded' WHERE id=? AND status='ready'", (r['id'],)))
-                else:
-                    q(lambda con: con.execute('UPDATE jobs SET downloads=downloads-1 WHERE id=? AND downloads>0', (r['id'],)))
+                def release(con):
+                    INFLIGHT[jid] -= 1
+                    if not INFLIGHT[jid]:
+                        del INFLIGHT[jid]
+                    if done:
+                        con.execute("UPDATE jobs SET downloads=downloads+1, status=CASE WHEN status='ready' THEN 'downloaded' ELSE status END WHERE id=?", (jid,))
+                q(release)
+                if not done:
                     self.close_connection = True
 
     # ---- 작업기

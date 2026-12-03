@@ -307,11 +307,6 @@ def finalize_pdf(pdf, trim_mm, bleed_mm, issue_id, created):
     os.replace(tmp, pdf)
 
 
-def set_boxes(pdf, trim_mm, bleed_mm):
-    """(옛 이름 호환) 박스만 넣는 대신 finalize_pdf를 쓰세요."""
-    finalize_pdf(pdf, trim_mm, bleed_mm, 'DS', datetime.datetime.now().astimezone())
-
-
 def pdf_fonts(pdf):
     """pdffonts의 글꼴 줄 목록(머리 두 줄 제외)"""
     return [l for l in sh(['pdffonts', pdf]).splitlines()[2:] if l.strip()]

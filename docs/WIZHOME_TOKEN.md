@@ -1,0 +1,99 @@
+# 위즈홈 → 디스(DS) 로그인 토큰 규격
+
+읽는 사람: 위즈홈 서버 개발자, 디스 운영자. 결정 배경은 `docs/DECISIONS.md` D16. 구현은 `tools/ds_queue.py`의 `/auth/handoff`.
+
+## 1. 흐름
+
+1. 회원이 위즈홈에서 "디스로 편집"을 누르면 **위즈홈 서버**가 아래 토큰을 만듭니다(브라우저 스크립트에서 만들면 안 됨: 서명키가 새어 나감).
+2. 위즈홈 화면이 토큰을 디스로 넘깁니다. **POST 폼 자동 제출을 권장**합니다(주소 줄·접속 기록에 토큰이 남지 않음).
+   `POST https://ds.<위즈홈도메인>/auth/handoff` , `Content-Type: application/x-www-form-urlencoded`, 필드 `token`, `next`(선택)
+   GET(`/auth/handoff?token=…&next=…`)도 받지만 접속 기록에 남을 수 있어 예비용입니다.
+3. 디스는 토큰을 검사한 뒤 세션 쿠키(`ds_session`: HttpOnly·Secure·SameSite=Lax, 12시간)와 위조 방지 쿠키(`ds_csrf`)를 주고 `next`로 302 이동합니다. `next`는 디스 안의 경로(`/`로 시작)만 허용하며, 아니면 `/`로 갑니다.
+4. 실패하면 401과 `{"error": "...", "code": "<사유>"}`를 돌려줍니다. 사유: `format`, `alg`, `signature`, `iss`, `aud`, `claims`, `expired`, `iat_future`, `lifetime`, `sub`, `tier`, `jti`, `replay`(이미 쓴 토큰).
+
+## 2. 토큰 (JWT, HS256)
+
+머리: `{"alg":"HS256","typ":"JWT"}` — `alg`가 HS256이 아니면(`none`, HS512, RS256 등) 거부합니다.
+
+| 항목 | 필수 | 값 |
+|---|---|---|
+| `iss` | 예 | `"wizhome"` (디스의 `DS_TOKEN_ISS`와 같아야 함) |
+| `aud` | 예 | `"ds"` (또는 `"ds"`를 포함한 배열) |
+| `sub` | 예 | 회원 번호 **문자열**. 영문·숫자·`_.-`만, 64자 이하. **이메일·이름·전화번호 금지** |
+| `tier` | 예 | `none` / `standard` / `premium` / `gold` 중 하나 |
+| `tier_exp` | 아니오 | 등급 만료 시각(유닉스 초). 없으면 `null` |
+| `iat` | 예 | 만든 시각(유닉스 초). 디스 시계보다 5분 넘게 미래면 거부 |
+| `exp` | 예 | 만료 시각. **`iat + 300`(5분) 권장**, `exp - iat`가 600초를 넘으면 거부 |
+| `jti` | 예 | 한 번만 쓰는 무작위 값(16바이트 이상 권장, 128자 이하). 같은 값은 두 번 받지 않음 |
+| `product_id` | 아니오 | 편집을 시작할 상품 번호 |
+
+예시(가짜 값, 서명 생략):
+
+```
+머리   {"alg":"HS256","typ":"JWT"}
+내용   {"iss":"wizhome","aud":"ds","sub":"104233","tier":"premium","tier_exp":1798761600,
+        "iat":1796300000,"exp":1796300300,"jti":"9f1c2b7e0d4a4e51a8c3f6b2d7e9a011"}
+토큰   eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJ3aXpob21lIiwi…(생략).<서명>
+```
+
+두 서버의 시계는 NTP로 맞춰 두어야 합니다(만료 판정에 여유를 두지 않음).
+
+### PHP 발급 예시
+
+```php
+function b64u($s) { return rtrim(strtr(base64_encode($s), '+/', '-_'), '='); }
+$key = getenv('DS_WIZHOME_KEY');                       // 코드·저장소에 쓰지 말 것
+$now = time();
+$h = b64u(json_encode(['alg' => 'HS256', 'typ' => 'JWT']));
+$p = b64u(json_encode(['iss' => 'wizhome', 'aud' => 'ds', 'sub' => (string)$member_no, 'tier' => $tier,
+    'tier_exp' => $tier_exp, 'iat' => $now, 'exp' => $now + 300, 'jti' => bin2hex(random_bytes(16))]));
+$jwt = "$h.$p." . b64u(hash_hmac('sha256', "$h.$p", $key, true));
+// 화면: <form method="post" action="https://ds.예시/auth/handoff"> 에 token=$jwt, next=/editor?p=상품번호 를 넣고 자동 제출
+```
+
+### 파이썬 발급 예시
+
+```python
+import base64, hashlib, hmac, json, os, secrets, time
+b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+def ds_token(member_no, tier, tier_exp=None):
+    now, key = int(time.time()), os.environ['DS_WIZHOME_KEY'].encode()
+    h = b64u(json.dumps({'alg': 'HS256', 'typ': 'JWT'}).encode())
+    p = b64u(json.dumps({'iss': 'wizhome', 'aud': 'ds', 'sub': str(member_no), 'tier': tier, 'tier_exp': tier_exp,
+                         'iat': now, 'exp': now + 300, 'jti': secrets.token_hex(16)}).encode())
+    return h + '.' + p + '.' + b64u(hmac.new(key, (h + '.' + p).encode(), hashlib.sha256).digest())
+```
+
+시험 때는 위즈홈 없이 `DS_WIZHOME_KEY=… python3 -I tools/ds_queue.py devtoken --sub 1001 --tier premium`으로 같은 형식의 토큰을 만들 수 있습니다.
+
+## 3. 비밀값 네 가지 (서로 다른 값, 각 32자 이상)
+
+| 환경변수 | 쓰는 곳 | 아는 쪽 |
+|---|---|---|
+| `DS_WIZHOME_KEY` | 위 토큰 서명·검증 | 위즈홈 서버 + 디스 서버 |
+| `DS_SESSION_KEY` | 디스 세션 쿠키·위조 방지 토큰 서명 | 디스 서버만 |
+| `DS_LINK_KEY` | 다운로드 링크(`/d/…`) 서명 | 디스 서버만 |
+| `DS_WORKER_TOKEN` | 로컬 작업기 → 대기열(`Authorization: Bearer`) | 디스 서버 + 로컬 작업기 |
+
+두 값이 같거나 32자보다 짧으면 디스 서버가 시작을 거부합니다. 만드는 법: `python3 -c "import secrets; print(secrets.token_urlsafe(48))"`.
+값은 서버의 환경변수(서비스 설정 파일, 권한 600)에만 두고 저장소·채팅·메일에 쓰지 않습니다.
+
+## 4. 서명키 교체 절차
+
+디스는 각 비밀값마다 `<이름>_OLD`를 하나 더 받습니다. `_OLD`가 있으면 **검증은 새 값과 옛 값 둘 다**, **새로 만드는 서명은 새 값으로만** 합니다. 환경변수는 시작할 때만 읽으므로 바꾼 뒤 디스 서버를 다시 시작합니다(진행 중인 업로드는 끊기고 작업기가 다시 시도합니다).
+
+**`DS_WIZHOME_KEY` (정기 교체)**
+1. 새 값을 만든다.
+2. 디스: `DS_WIZHOME_KEY_OLD=<옛 값>`, `DS_WIZHOME_KEY=<새 값>`으로 바꾸고 재시작. (이때부터 둘 다 받음)
+3. 위즈홈: 발급 코드의 키를 새 값으로 바꾼다.
+4. 10분 뒤(토큰 최대 수명 600초) 디스에서 `DS_WIZHOME_KEY_OLD`를 지우고 재시작.
+
+**`DS_SESSION_KEY`**: `_OLD`에 옛 값을 두고 12시간(세션 수명) 뒤 지웁니다.
+**`DS_LINK_KEY`**: 링크는 상태 조회 때마다 새 키로 다시 만들어지므로 `_OLD`는 이미 보낸 링크를 살려 둘 기간(최대 다운로드 기간 7일)만 둡니다.
+**`DS_WORKER_TOKEN`**: 서버에 `_OLD`=옛 값, 새 값을 넣고 재시작 → 작업기의 값을 새 값으로 바꾸고 재시작 → 서버의 `_OLD`를 지우고 재시작.
+
+**새어 나갔을 때(긴급)**: `_OLD`를 두지 않고 곧바로 새 값만 넣어 재시작합니다. 영향: `DS_WIZHOME_KEY` — 넘기던 중인 토큰만 실패(회원이 다시 누르면 됨). `DS_SESSION_KEY` — 모든 회원이 로그아웃(위즈홈에서 다시 들어오면 됨). `DS_LINK_KEY` — 보낸 링크가 무효, 상태 화면에서 새 링크가 나옴. `DS_WORKER_TOKEN` — 작업기를 새 값으로 바꿀 때까지 작업이 멈춤. 새어 나간 기간의 서버 로그를 확인합니다(로그에는 토큰·쿠키·링크 값이 남지 않으므로 시각·경로·응답 코드로 봅니다).
+
+## 5. 개발용 인증 (실서비스 금지)
+
+`DS_DEV_AUTH=1`일 때만 `X-User: <회원번호>`(선택 `X-Tier`) 헤더를 로그인으로 믿습니다. 켜지면 시작할 때 "개발용 인증 켜짐" 경고가 찍힙니다. **기본은 꺼짐**이며, 꺼져 있으면 `X-User`는 무시되어 401이 납니다.

@@ -6,7 +6,9 @@
   1) 점검     python3 -I tools/ds_batch.py scan   원본폴더 --db ds.sqlite
   2) 시험     python3 -I tools/ds_batch.py run    원본폴더 결과폴더 --db ds.sqlite --pilot 200
   3) 전체     python3 -I tools/ds_batch.py run    원본폴더 결과폴더 --db ds.sqlite --workers 4
-  4) 보고서   python3 -I tools/ds_batch.py report 결과폴더 --db ds.sqlite   (결과폴더/report.html, failures.csv)
+  4) 보고서   python3 -I tools/ds_batch.py report 결과폴더 --db ds.sqlite   (결과폴더/report.html, survey.json, failures.csv)
+     report.html의 "결정 점검 요약"과 "실태 조사 표"가 DECISIONS의 가정(D02·D03·D05·D11·D12·D13-1·D15)을 숫자로 보여 줍니다.
+     PSD 색 모드·ppi·화소 크기는 scan 단계에서 파일 머리만 읽어 전체를 셉니다(빠름). 나머지는 run으로 변환한 파일만 셉니다.
 
 필요: Python 3.9+, pdfplumber, pypdf, psd-tools, poppler(pdftoppm). 선택: ghostscript(PDF 호환 없이 저장된 옛 AI)
 원본 파일은 읽기만 하며 수정하지 않습니다.
@@ -97,6 +99,21 @@ def ai_header(path, kind):
     return r
 
 
+def sniff(path, ext):
+    """파일 종류를 헤더로 판별: ai_pdf(PDF 호환 AI), ai_ps(옛 PS형 AI), psd, other"""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(16)
+    except OSError:
+        return 'unreadable'
+    if ext == 'ai':
+        if head.startswith(b'%PDF'): return 'ai_pdf'
+        if head.startswith(b'%!PS'): return 'ai_ps'
+        return 'other'
+    if ext == 'psd': return 'psd' if head.startswith(b'8BPS') else 'other'
+    return 'other'
+
+
 def header_facts(path, ext, kind):
     if ext == 'psd' and kind == 'psd': return psd_header(path)
     if ext == 'ai' and kind in ('ai_pdf', 'ai_ps'): return ai_header(path, kind)
@@ -135,6 +152,12 @@ def cmd_scan(a):
     total = con.execute('SELECT COUNT(*),SUM(size) FROM files').fetchone()
     print('합계 %d개, %.1f GB' % (total[0], (total[1] or 0) / 1e9))
     print('변환 대상: AI(PDF 호환), PSD. ai_ps는 PDF 호환 없이 저장된 옛 AI로 Ghostscript가 있어야 변환됩니다.')
+    modes = Counter()
+    for (h,) in con.execute("SELECT hdr FROM files WHERE ext='psd' AND hdr IS NOT NULL AND hdr!='null'"):
+        modes[json.loads(h).get('mode')] += 1
+    if modes:
+        print('PSD 색 모드(머리 정보): ' + ', '.join('%s %d' % kv for kv in modes.most_common()))
+    print('다음: run --pilot 200 으로 표본 변환 → report 로 report.html(실태 조사 표) 생성')
 
 
 # ---------------------------------------------------------------- 변환(작업자)
@@ -171,7 +194,15 @@ def work_pdf(pdf_path, out, oid, S):
     note = ''
     if info['rasters']: note = '래스터 이미지 %d개 포함(레이어로 미분리)' % info['rasters']
     if info['paths'] + info['texts'] == 0: note = '추출된 객체 없음'
+    info['meta'] = {k: info.get(k) for k in AI_META}
+    info['meta']['layers_n'] = len(data['layers'])
+    info['meta']['text_names'] = [l['name'] for l in data['layers'] if l['kind'] == 'text']
     return ('partial' if note else 'ok'), note, info
+
+
+# ai_to_ds.convert()의 info에서 실태 조사용으로 남기는 키
+AI_META = ('area_mm', 'area_src', 'page_pt', 'outside_mm', 'chars', 'texts', 'paths', 'rasters', 'raster_ppi_min',
+           'spots', 'transparency', 'rgb', 'pages', 'creator', 'pdf_version', 'alpha_probe')
 
 
 def _psd_text_extra(l):
@@ -220,8 +251,31 @@ def work_psd(path, out, oid, S, max_px=2000):
     s = min(1.0, float(max_px) / max(W, H))
     os.makedirs(os.path.join(out, 'assets', oid), exist_ok=True)
     layers, fonts, n_text, n_img = [], set(), 0, 0
+    st = Counter()
+    for l in psd.descendants():                 # 실태 조사용 집계(숨긴 레이어 포함)
+        k = l.kind
+        if l.is_group(): st['groups'] += 1; continue
+        st['layers'] += 1
+        if not l.is_visible(): st['hidden'] += 1
+        if k == 'type': st['type_layers'] += 1
+        elif k == 'smartobject': st['smart'] += 1
+        elif k == 'shape': st['shape'] += 1
+        elif k != 'pixel': st['adjust'] += 1    # 조정·채우기 레이어
+        try:
+            if l.has_effects() and any(getattr(e, 'enabled', True) for e in l.effects): st['effects'] += 1
+        except Exception: pass
+        try:
+            if l.has_mask() or l.has_vector_mask(): st['masks'] += 1
+        except Exception: pass
+        try:
+            if getattr(l, 'clipping', False): st['clipped'] += 1
+        except Exception: pass
+        try:
+            if str(getattr(l.blend_mode, 'name', l.blend_mode)).upper() not in ('NORMAL', 'PASS_THROUGH'): st['blend'] += 1
+        except Exception: pass
     for i, l in enumerate(psd.descendants()):
-        if l.is_group() or not l.visible: continue
+        # is_visible(): 부모 그룹이 숨겨져 있으면 거짓 (l.visible은 레이어 자신만 봄, REVIEW C5)
+        if l.is_group() or not l.is_visible(): continue
         x, y = round(l.left * s, 1), round(l.top * s, 1)
         w, h = round(l.width * s, 1), round(l.height * s, 1)
         if l.kind == 'type':
@@ -238,6 +292,12 @@ def work_psd(path, out, oid, S, max_px=2000):
             if l.width <= 0 or l.height <= 0: continue
             im = l.topil()
             if im is None: continue
+            if im.mode not in ('RGB', 'RGBA', 'L', 'LA', 'P'):   # CMYK·Lab 등은 PNG로 못 쓴다: 웹용 RGB(+알파)로 바꾼다
+                a_ = None
+                try: a_ = l.topil(channel=-1)
+                except Exception: pass
+                im = im.convert('RGB')
+                if a_ is not None and a_.size == im.size: im.putalpha(a_)
             if s < 1: im = im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))))
             fn = os.path.join('assets', oid, '%d.png' % i)
             im.save(os.path.join(out, fn), optimize=False); n_img += 1
@@ -248,19 +308,40 @@ def work_psd(path, out, oid, S, max_px=2000):
         im = psd.topil()
         if im is not None:
             if s < 1: im = im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))))
+            if im.mode not in ('RGB', 'RGBA', 'L', 'LA', 'P'): im = im.convert('RGB')
             fn = os.path.join('assets', oid, 'flat.png'); im.save(os.path.join(out, fn)); n_img += 1
             layers.append({'kind': 'image', 'name': '합성 이미지', 'x': 0, 'y': 0, 'w': round(W * s), 'h': round(H * s), 'src': fn.replace(os.sep, '/')})
     data = {'w': round(W * s), 'h': round(H * s), 'scale': s, 'orig': [W, H], 'layers': layers}
     with open(os.path.join(out, 'layers', oid + '.json'), 'w', encoding='utf8') as f:
         json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
-    pv_note = ''
+    pv_note = ''; tac = None
     try:  # 미리보기: 파일에 저장된 합성 이미지(빠름). 아주 크면 내장 썸네일만 사용
         pv = psd.topil() if W * H <= 180e6 else None
         if pv is None: raise RuntimeError('크기가 커서 합성 미리보기 생략')
+        if pv.mode == 'CMYK':   # 잉크 총량(D05): 긴 변 1200px로 줄인 합성 그림의 상위 1% 값(근사)
+            try:
+                import numpy as np
+                t = pv.copy(); t.thumbnail((1200, 1200))
+                tac = round(float(np.percentile(np.asarray(t, dtype=np.uint16).sum(axis=2), 99)) * 100 / 255, 1)
+            except Exception:
+                tac = None
         pv.thumbnail((800, 800)); pv.convert('RGB').save(os.path.join(out, 'preview', oid + '.png')); del pv
     except Exception as e:
         pv_note = ' / 미리보기 없음'
     info = {'paths': 0, 'texts': n_text, 'rasters': n_img, 'fonts': sorted(fonts), 'px': [W, H]}
+    ppi = None
+    try:
+        from psd_tools.constants import Resource
+        ri = psd.image_resources.get_data(Resource.RESOLUTION_INFO)
+        if ri is not None: ppi = round(ri.horizontal / 65536.0, 2)
+    except Exception:
+        pass
+    try: cm = PSD_MODES.get(int(psd.color_mode), str(psd.color_mode))
+    except (TypeError, ValueError): cm = str(psd.color_mode)
+    info['meta'] = dict(st, mode=cm,
+                        depth=psd.depth, px=[W, H], ppi=ppi, tac_p99=tac, texts=n_text, images=n_img,
+                        text_names=[l['name'] for l in layers if l['kind'] == 'text'],
+                        image_names=[l['name'] for l in layers if l['kind'] == 'image'])
     return 'ok', '글자 %d, 이미지 레이어 %d, 원본 %dx%d를 %dx%d로 축소%s' % (n_text, n_img, W, H, data['w'], data['h'], pv_note), info
 
 
@@ -307,6 +388,9 @@ def cmd_run(a):
     exts = tuple(x.strip() for x in a.ext.split(',')) if a.ext else EXTS
     q = 'SELECT path,ext,kind FROM files WHERE status IN (%s) AND ext IN (%s)' % (','.join('?' * len(states)), ','.join('?' * len(exts)))
     rows = con.execute(q, states + exts).fetchall()
+    if getattr(a, 'resurvey', False):   # 옛 판으로 변환해 실태 정보(meta)가 없는 성공 건도 다시 변환
+        rows += con.execute("SELECT path,ext,kind FROM files WHERE status IN ('ok','partial') AND meta IS NULL AND ext IN (%s)"
+                            % ','.join('?' * len(exts)), exts).fetchall()
     if a.pilot:
         random.seed(7); by = {}
         for r in rows: by.setdefault(r[1], []).append(r)
@@ -328,9 +412,11 @@ def cmd_run(a):
                 futs = [ex.submit(convert_one, j) for j in batch]
                 for f in as_completed(futs):
                     p, oid, st, note, info, secs = f.result()
-                    con.execute('UPDATE files SET status=?,note=?,secs=?,paths=?,texts=?,rasters=?,fonts=?,out_id=?,updated=? WHERE path=?',
+                    meta = info.get('meta')
+                    con.execute('UPDATE files SET status=?,note=?,secs=?,paths=?,texts=?,rasters=?,fonts=?,out_id=?,updated=?,meta=? WHERE path=?',
                                 (st, note, round(secs, 3), info.get('paths'), info.get('texts'), info.get('rasters'),
-                                 json.dumps(info.get('fonts', []), ensure_ascii=False), oid, time.time(), p))
+                                 json.dumps(info.get('fonts', []), ensure_ascii=False), oid, time.time(),
+                                 json.dumps(meta, ensure_ascii=False) if meta is not None else None, p))
                     done += 1
                     if done % 25 == 0 or batch is psd_jobs:
                         con.commit(); el = time.time() - t0
@@ -342,42 +428,222 @@ def cmd_run(a):
     make_report(con, a.out)
 
 
+# ---------------------------------------------------------------- 실태 조사 집계 (A02)
+RATIO_TOL = 0.02     # AI·PSD 짝의 가로세로 비율이 "같다"고 보는 허용 차이(2%) — 잠정 기준
+PSD_PX_BINS = ((1000, '1,000px 미만'), (3000, '1,000~2,999'), (5000, '3,000~4,999'), (10000, '5,000~9,999'),
+               (15000, '10,000~14,999'), (None, '15,000px 이상'))
+PPI_BINS = ((72, '72 미만'), (72.5, '72'), (150, '73~149'), (250, '150~249'), (300, '250~299'), (301, '300'),
+            (350, '301~349'), (None, '350 이상'))
+MM_BINS = ((100, '100mm 미만'), (300, '100~299'), (1000, '300~999'), (3000, '1,000~2,999'), (None, '3,000mm 이상'))
+LAYER_BINS = ((1, '0'), (2, '1'), (6, '2~5'), (21, '6~20'), (51, '21~50'), (None, '51 이상'))
+CHAR_BINS = ((1, '0 (윤곽선 저장 추정)'), (11, '1~10'), (51, '11~50'), (201, '51~200'), (None, '201 이상'))
+
+
+def _bin(v, bins):
+    for edge, label in bins:
+        if edge is None or v < edge: return label
+    return bins[-1][1]
+
+
+def _dist(vals, bins):
+    c = Counter(_bin(v, bins) for v in vals)
+    return [[label, c.get(label, 0)] for _, label in bins]
+
+
+def _pct(a, b):
+    return '%.1f%%' % (100.0 * a / b) if b else '-'
+
+
+def survey(con, ratio_tol=RATIO_TOL):
+    """DB에서 실태 조사 표를 만든다. 반환: {'summary': [...], 'tables': [(제목, 모집단 설명, 머리, 행)], 'facts': {...}}"""
+    rows = con.execute('SELECT path,ext,kind,status,note,fonts,stem,hdr,meta FROM files').fetchall()
+    T, F = [], {}
+    ld = lambda x: (json.loads(x) if x else None) or None
+    files = [dict(path=r[0], ext=r[1], kind=r[2], status=r[3], note=r[4], fonts=r[5], stem=r[6] or stem_of(r[0]),
+                  hdr=ld(r[7]), meta=ld(r[8])) for r in rows]
+    psd_all = [f for f in files if f['ext'] == 'psd']
+    ai_all = [f for f in files if f['ext'] == 'ai']
+    psd_h = [f for f in psd_all if f['hdr']]
+    psd_m = [f for f in psd_all if f['meta']]
+    ai_m = [f for f in ai_all if f['meta']]
+    done = [f for f in files if f['status'] in ('ok', 'partial', 'fail', 'skip')]
+
+    # 상태
+    st = Counter((f['ext'], f['status']) for f in files)
+    T.append(('상태별 개수', '전체(scan)', ['확장자', 'ok', 'partial', 'fail', 'skip', 'pending'],
+              [[e] + [st.get((e, k), 0) for k in ('ok', 'partial', 'fail', 'skip', 'pending')] for e in EXTS]))
+    fails = Counter((f['note'] or '').split(':')[0][:60] for f in files if f['status'] == 'fail')
+    T.append(('실패 사유 상위 10', '변환한 파일', ['사유', '개수'], [list(x) for x in fails.most_common(10)]))
+    kinds = Counter((f['ext'], f['kind']) for f in files)
+    T.append(('파일 종류(머리 바이트 판별)', '전체(scan)', ['확장자', '종류', '개수'], [[k[0], k[1], v] for k, v in kinds.most_common()]))
+    aiver = Counter(' / '.join(x for x in (('PDF ' + (f['hdr'] or {}).get('pdf', '?')) if f['kind'] == 'ai_pdf' else f['kind'],
+                                           (f['hdr'] or {}).get('creator')) if x) for f in ai_all)
+    T.append(('AI 판(PDF 판 번호 / 옛 AI의 만든 프로그램)', '전체(scan)', ['판', '개수'], [list(x) for x in aiver.most_common(15)]))
+    crt = Counter((f['meta'] or {}).get('creator') or '(없음)' for f in ai_m)
+    T.append(('AI 만든 프로그램(Creator/Producer)', '변환한 AI', ['프로그램', '개수'], [list(x) for x in crt.most_common(10)]))
+
+    # PSD (머리 정보: 전체)
+    modes = Counter(f['hdr'].get('mode') for f in psd_h)
+    T.append(('PSD 색 모드', '전체(scan, 머리 정보)', ['모드', '개수', '비율'],
+              [[m, c, _pct(c, len(psd_h))] for m, c in modes.most_common()]))
+    depth = Counter(f['hdr'].get('depth') for f in psd_h)
+    T.append(('PSD 비트 수(채널당)', '전체(scan)', ['비트', '개수'], [[d, c] for d, c in depth.most_common()]))
+    ppis = [f['hdr']['ppi'] for f in psd_h if f['hdr'].get('ppi')]
+    T.append(('PSD 저장 ppi 분포', '전체(scan)', ['구간', '개수'], _dist(ppis, PPI_BINS) + [['(정보 없음)', len(psd_h) - len(ppis)]]))
+    T.append(('PSD 저장 ppi 상위 값', '전체(scan)', ['ppi', '개수'], [list(x) for x in Counter(ppis).most_common(10)]))
+    longpx = [max(f['hdr']['px']) for f in psd_h]
+    T.append(('PSD 화소 크기(긴 변)', '전체(scan)', ['구간', '개수'], _dist(longpx, PSD_PX_BINS)))
+    mm = [max(f['hdr']['px']) / f['hdr']['ppi'] * 25.4 for f in psd_h if f['hdr'].get('ppi')]
+    T.append(('PSD 실제 크기(긴 변 mm = 화소 ÷ 저장 ppi)', '전체(scan, ppi 있는 것)', ['구간', '개수'], _dist(mm, MM_BINS)))
+    lay = [f['hdr'].get('layers_raw', 0) for f in psd_h]
+    T.append(('PSD 레이어 수(그룹 표시 포함, 머리 정보)', '전체(scan)', ['구간', '개수'], _dist(lay, LAYER_BINS)))
+    lay_m = [f['meta'].get('layers', 0) for f in psd_m]
+    T.append(('PSD 레이어 수(그룹 제외, 변환 결과)', '변환한 PSD', ['구간', '개수'], _dist(lay_m, LAYER_BINS)))
+    feat = [('글자 레이어 있음', 'type_layers'), ('스마트 오브젝트 있음', 'smart'), ('레이어 효과 있음', 'effects'),
+            ('마스크 있음', 'masks'), ('클리핑 레이어 있음', 'clipped'), ('조정·채우기 레이어 있음', 'adjust'),
+            ('셰이프 레이어 있음', 'shape'), ('혼합 모드(표준 외) 있음', 'blend'), ('숨긴 레이어 있음', 'hidden')]
+    T.append(('PSD 구성 요소가 있는 파일 수', '변환한 PSD', ['항목', '파일 수', '비율'],
+              [[nm, sum(1 for f in psd_m if f['meta'].get(k)), _pct(sum(1 for f in psd_m if f['meta'].get(k)), len(psd_m))] for nm, k in feat]))
+    tacs = [f['meta']['tac_p99'] for f in psd_m if f['meta'].get('tac_p99') is not None]
+    T.append(('CMYK PSD 잉크 총량(상위 1%, 근사)', '변환한 CMYK PSD', ['구간', '개수'],
+              _dist(tacs, ((260, '260% 미만'), (300.01, '260~300%'), (340, '300% 초과~340%'), (None, '340% 이상')))))
+
+    # AI (변환 결과)
+    def mmkey(m):
+        w, h = m.get('area_mm') or (0, 0)
+        return '%d×%d' % (round(w), round(h))
+    T.append(('AI 작업 영역(아트보드) 크기 상위 20 (mm)', '변환한 AI', ['크기', '개수'],
+              [list(x) for x in Counter(mmkey(f['meta']) for f in ai_m).most_common(20)]))
+    T.append(('AI 작업 영역 긴 변', '변환한 AI', ['구간', '개수'], _dist([max(f['meta'].get('area_mm') or [0]) for f in ai_m], MM_BINS)))
+    src = Counter(f['meta'].get('area_src') for f in ai_m)
+    T.append(('AI 작업 영역 판정 근거', '변환한 AI', ['근거', '개수'], [[{'page': '페이지(아트보드)', 'trimbox': 'TrimBox', 'rect': '가장 큰 바탕 사각형',
+                                                                     'artbox': 'ArtBox', 'art': '그림 외곽'}.get(k, k), v] for k, v in src.most_common()]))
+    out_any = sum(1 for f in ai_m if max(f['meta'].get('outside_mm') or [0]) >= 1)
+    out_all3 = sum(1 for f in ai_m if min(f['meta'].get('outside_mm') or [0]) >= 3)
+    out_all1 = sum(1 for f in ai_m if min(f['meta'].get('outside_mm') or [0]) >= 1)
+    n0 = sum(1 for f in ai_m if f['meta'].get('chars') == 0 and f['meta'].get('paths'))   # 도형은 있는데 글자가 없음
+    nr = sum(1 for f in ai_m if f['meta'].get('rasters'))
+    ns = sum(1 for f in ai_m if f['meta'].get('spots'))
+    nt = sum(1 for f in ai_m if f['meta'].get('transparency'))
+    ng = sum(1 for f in ai_m if f['meta'].get('rgb'))
+    npg = sum(1 for f in ai_m if (f['meta'].get('pages') or 1) > 1)
+    lowppi = sum(1 for f in ai_m if f['meta'].get('raster_ppi_min') is not None and f['meta']['raster_ppi_min'] < 250)
+    T.append(('AI 특성', '변환한 AI', ['항목', '파일 수', '비율'], [
+        ['작업 영역 밖에 그림 있음(어느 한 변 1mm 이상)', out_any, _pct(out_any, len(ai_m))],
+        ['사방 1mm 이상 그림 있음(도련 1mm 가능)', out_all1, _pct(out_all1, len(ai_m))],
+        ['사방 3mm 이상 그림 있음(도련 3mm 가능)', out_all3, _pct(out_all3, len(ai_m))],
+        ['글자 0개이고 도형은 있음(윤곽선으로 저장 추정)', n0, _pct(n0, len(ai_m))],
+        ['래스터 그림 포함', nr, _pct(nr, len(ai_m))],
+        ['래스터 그림 유효 ppi 250 미만(원본 크기 기준)', lowppi, _pct(lowppi, len(ai_m))],
+        ['별색(Separation/DeviceN) 사용', ns, _pct(ns, len(ai_m))],
+        ['투명도 사용', nt, _pct(nt, len(ai_m))],
+        ['RGB 색 객체 포함', ng, _pct(ng, len(ai_m))],
+        ['여러 페이지(첫 페이지만 변환)', npg, _pct(npg, len(ai_m))]]))
+    T.append(('AI 글자 수', '변환한 AI', ['구간', '개수'], _dist([f['meta'].get('chars') or 0 for f in ai_m], CHAR_BINS)))
+    spots = Counter(n for f in ai_m for n in (f['meta'].get('spots') or []))
+    T.append(('AI 별색 이름 상위 10', '변환한 AI', ['별색', '파일 수'], [list(x) for x in spots.most_common(10)]))
+
+    # 글꼴
+    fonts = Counter(); nf = 0
+    for f in files:
+        if f['fonts'] and f['fonts'] != '[]':
+            nf += 1
+            for n in set(json.loads(f['fonts'])): fonts[n] += 1
+    T.append(('글꼴 이름별 사용 파일 수 (상위 50)', '변환한 파일 중 글꼴 정보가 있는 %d개' % nf, ['글꼴', '파일 수'], [list(x) for x in fonts.most_common(50)]))
+
+    # AI·PSD 짝
+    by = {}
+    for f in files: by.setdefault(f['stem'].casefold(), []).append(f)
+    pairs = dup = comp = same = 0; diff = []
+    for k, fs in by.items():
+        a_ = [f for f in fs if f['ext'] == 'ai']; p_ = [f for f in fs if f['ext'] == 'psd']
+        if not (a_ and p_): continue
+        pairs += 1
+        if len(a_) > 1 or len(p_) > 1: dup += 1; continue
+        am, ph = a_[0]['meta'], p_[0]['hdr'] or p_[0]['meta']
+        if not (am and am.get('area_mm') and ph and ph.get('px')): continue
+        ra = am['area_mm'][0] / max(am['area_mm'][1], 1e-6); rp = ph['px'][0] / max(ph['px'][1], 1)
+        comp += 1
+        if abs(ra / rp - 1) <= ratio_tol: same += 1
+        else: diff.append([fs[0]['stem'], '%.3f' % ra, '%.3f' % rp])
+    T.append(('같은 이름줄기의 AI·PSD 짝', '전체(비율 비교는 AI를 변환한 짝만)', ['항목', '값'], [
+        ['짝이 있는 이름줄기', pairs], ['그중 같은 이름이 여럿(비교 제외)', dup], ['비율을 비교한 짝', comp],
+        ['비율 일치(차이 %.0f%% 이내)' % (ratio_tol * 100), '%d (%s)' % (same, _pct(same, comp))]]))
+    T.append(('비율이 다른 짝 (최대 20)', '비교한 짝', ['이름줄기', 'AI 가로/세로', 'PSD 가로/세로'], diff[:20]))
+
+    # 결정 점검 요약
+    n_done = sum(1 for f in done if f['status'] in ('ok', 'partial', 'fail'))
+    n_bad = sum(1 for f in done if f['status'] in ('partial', 'fail'))
+    cmyk = modes.get('CMYK', 0)
+    low = sum(1 for v in ppis if v < 250)
+    tac_over = sum(1 for v in tacs if v > 300)
+    top5 = sum(c for _, c in fonts.most_common(5))
+    S = [
+        ['D15 어도비 미사용', '실패+부분 변환 비율 (20% 이상이면 재검토)', _pct(n_bad, n_done), '%d / %d' % (n_bad, n_done)],
+        ['D02·A33 CMYK PSD', 'PSD 중 CMYK 모드 (5% 이상이면 A33 진행)', _pct(cmyk, len(psd_h)), '%d / %d' % (cmyk, len(psd_h))],
+        ['D05 잉크 총량', 'CMYK PSD 중 상위1% TAC 300% 초과', _pct(tac_over, len(tacs)), '%d / %d (근사)' % (tac_over, len(tacs))],
+        ['D12 해상도', 'PSD 중 저장 ppi 250 미만', _pct(low, len(ppis)), '%d / %d' % (low, len(ppis))],
+        ['D03 도련', 'AI 중 사방 3mm 이상 그림이 있는 것(원본 그림으로 도련)', _pct(out_all3, len(ai_m)), '%d / %d' % (out_all3, len(ai_m))],
+        ['D06·D13-1 글자', 'AI 중 글자 0개(윤곽선 저장, 글자 편집 불가)', _pct(n0, len(ai_m)), '%d / %d' % (n0, len(ai_m))],
+        ['D13-1 글꼴', '상위 5개 글꼴이 차지하는 비율(글꼴 사용 건 기준)', _pct(top5, sum(fonts.values())), '%d종' % len(fonts)],
+        ['D11 AI 우선', '같은 이름 AI·PSD 짝의 비율 일치', _pct(same, comp), '짝 %d, 비교 %d' % (pairs, comp)],
+        ['D07 별색', 'AI 중 별색 사용', _pct(ns, len(ai_m)), '%d / %d' % (ns, len(ai_m))],
+        ['D01 X-1a', 'AI 중 투명도 사용 / RGB 포함', '%s / %s' % (_pct(nt, len(ai_m)), _pct(ng, len(ai_m))), '%d, %d / %d' % (nt, ng, len(ai_m))],
+        ['D11 래스터', 'AI 중 래스터 그림 포함', _pct(nr, len(ai_m)), '%d / %d' % (nr, len(ai_m))],
+    ]
+    F = {'files': len(files), 'psd': len(psd_all), 'ai': len(ai_all), 'psd_hdr': len(psd_h), 'psd_meta': len(psd_m), 'ai_meta': len(ai_m),
+         'psd_modes': dict(modes), 'ai_outlined': n0, 'ai_raster': nr, 'ai_spot': ns, 'ai_transparency': nt, 'ai_rgb': ng,
+         'ai_outside_any': out_any, 'ai_outside_all3': out_all3, 'pairs': pairs, 'pairs_compared': comp, 'pairs_same_ratio': same,
+         'done': n_done, 'bad': n_bad, 'fonts_top': fonts.most_common(50), 'status': {'%s/%s' % k: v for k, v in st.items()},
+         'old_rows_without_meta': sum(1 for f in files if f['status'] in ('ok', 'partial') and not f['meta'])}
+    return {'summary': S, 'tables': T, 'facts': F}
+
+
 # ---------------------------------------------------------------- 보고서
-def make_report(con, out):
+def make_report(con, out, ratio_tol=RATIO_TOL):
     tot = con.execute('SELECT COUNT(*) FROM files').fetchone()[0]
     by_status = dict(con.execute('SELECT status,COUNT(*) FROM files GROUP BY status').fetchall())
-    done = sum(by_status.get(k, 0) for k in ('ok', 'partial', 'fail'))
     rows = con.execute('SELECT ext,status,COUNT(*),AVG(secs),SUM(size) FROM files GROUP BY ext,status ORDER BY ext').fetchall()
     secs = [r[0] for r in con.execute("SELECT secs FROM files WHERE secs IS NOT NULL AND status!='skip'")]
     avg = sum(secs) / len(secs) if secs else 0
     pending = by_status.get('pending', 0)
-    fonts = Counter()
-    for (f,) in con.execute("SELECT fonts FROM files WHERE fonts IS NOT NULL AND fonts!='[]'"):
-        for n in json.loads(f): fonts[n] += 1
     fails = Counter(); partials = Counter()
     for st, note in con.execute("SELECT status,note FROM files WHERE status IN ('fail','partial','skip')"):
         key = (note or '').split(':')[0][:60] if st == 'fail' else (note or '')[:60]
         (fails if st != 'partial' else partials)[(st, key)] += 1
+    sv = survey(con, ratio_tol)
     e = html.escape
     def tbl(head, body): return '<table><tr>%s</tr>%s</table>' % (''.join('<th>%s</th>' % h for h in head), ''.join('<tr>%s</tr>' % ''.join('<td>%s</td>' % e(str(c)) for c in r) for r in body))
-    doc = ['<!doctype html><meta charset="utf-8"><title>디스 일괄 변환 보고서</title><style>body{font:14px/1.6 system-ui,"Malgun Gothic",sans-serif;max-width:900px;margin:30px auto;padding:0 16px;color:#222}table{border-collapse:collapse;margin:8px 0 24px}td,th{border:1px solid #ccc;padding:5px 10px;text-align:left}th{background:#f2f2f2}h2{margin-top:28px}</style>',
+    doc = ['<!doctype html><meta charset="utf-8"><title>디스 일괄 변환 보고서</title><style>body{font:14px/1.6 system-ui,"Malgun Gothic",sans-serif;max-width:900px;margin:30px auto;padding:0 16px;color:#222}table{border-collapse:collapse;margin:8px 0 24px}td,th{border:1px solid #ccc;padding:5px 10px;text-align:left}th{background:#f2f2f2}h2{margin-top:28px}h3{margin:22px 0 2px}.who{color:#666;font-size:12px;margin:0}</style>',
            '<h1>디스 일괄 변환 보고서</h1><p>생성: %s</p>' % time.strftime('%Y-%m-%d %H:%M'),
            '<h2>요약</h2>' + tbl(['항목', '값'], [['전체 파일', tot], ['변환 성공', by_status.get('ok', 0)], ['일부만 변환(래스터 등)', by_status.get('partial', 0)],
                                          ['실패', by_status.get('fail', 0)], ['건너뜀(CDR 등)', by_status.get('skip', 0)], ['대기', pending],
                                          ['파일당 평균 시간(초)', round(avg, 2)],
                                          ['남은 파일 예상(작업자 1개 기준, 시간)', round(pending * avg / 3600, 1)]]),
-           '<h2>확장자별</h2>' + tbl(['확장자', '상태', '개수', '평균 초', '용량(GB)'], [[r[0], r[1], r[2], round(r[3] or 0, 2), round((r[4] or 0) / 1e9, 2)] for r in rows]),
-           '<h2>실패·부분 변환 사유</h2>' + tbl(['상태', '사유', '개수'], [[k[0], k[1], v] for k, v in (fails + partials).most_common(40)]),
-           '<h2>사용된 글꼴 (한글 폰트 세트를 정하는 기준)</h2>' + tbl(['글꼴', '파일 수'], fonts.most_common(60))]
+           '<h2>결정 점검 요약 (DECISIONS의 가정을 숫자로)</h2><p class="who">PSD 색 모드·ppi는 scan으로 전체 파일을, 나머지는 run으로 변환한 파일(표본)을 셉니다. 표본이 작으면 비율이 흔들립니다.</p>'
+           + tbl(['결정', '질문', '비율', '근거 수'], sv['summary'])]
+    if sv['facts']['old_rows_without_meta']:
+        doc.append('<p><b>주의</b>: 이전 판으로 변환해 실태 정보가 없는 성공 건 %d개는 AI·PSD 세부 표에서 빠졌습니다. '
+                   '<code>run … --resurvey</code>로 다시 변환하면 채워집니다.</p>' % sv['facts']['old_rows_without_meta'])
+    doc += ['<h2>확장자별</h2>' + tbl(['확장자', '상태', '개수', '평균 초', '용량(GB)'], [[r[0], r[1], r[2], round(r[3] or 0, 2), round((r[4] or 0) / 1e9, 2)] for r in rows]),
+            '<h2>실패·부분 변환 사유</h2>' + tbl(['상태', '사유', '개수'], [[k[0], k[1], v] for k, v in (fails + partials).most_common(40)]),
+            '<h2>실태 조사 표</h2>']
+    for title, who, head, body in sv['tables']:
+        doc.append('<h3>%s</h3><p class="who">대상: %s</p>%s' % (e(title), e(who), tbl(head, body) if body else '<p>(자료 없음)</p>'))
     with open(os.path.join(out, 'report.html'), 'w', encoding='utf8') as f: f.write('\n'.join(doc))
+    with open(os.path.join(out, 'survey.json'), 'w', encoding='utf8') as f:
+        json.dump({'summary': sv['summary'], 'facts': sv['facts'],
+                   'tables': [{'title': t, 'who': w, 'head': h, 'rows': b} for t, w, h, b in sv['tables'] if not t.startswith('비율이 다른 짝')]},
+                  f, ensure_ascii=False, indent=1)
     with open(os.path.join(out, 'failures.csv'), 'w', encoding='utf-8-sig', newline='') as f:
         w = csv.writer(f); w.writerow(['상태', '경로', '확장자', '종류', '용량', '사유'])
         for r in con.execute("SELECT status,path,ext,kind,size,note FROM files WHERE status IN ('fail','partial','skip') ORDER BY status,ext"): w.writerow(r)
-    print('보고서:', os.path.join(out, 'report.html'), ' 실패 목록:', os.path.join(out, 'failures.csv'))
+    print('보고서:', os.path.join(out, 'report.html'), ' 실패 목록:', os.path.join(out, 'failures.csv'), ' 요약 숫자:', os.path.join(out, 'survey.json'))
 
 
 def cmd_report(a):
-    make_report(db_open(a.db), a.out)
+    os.makedirs(a.out, exist_ok=True)
+    make_report(db_open(a.db), a.out, getattr(a, 'ratio_tol', RATIO_TOL))
 
 
 def main():
@@ -390,8 +656,10 @@ def main():
     p.add_argument('--max-px', type=int, default=2000, help='PSD 레이어를 웹용으로 줄일 긴 변 크기(px)'); p.add_argument('--limit', type=int)
     p.add_argument('--pilot', type=int, help='확장자 비율대로 N개만 시험 변환'); p.add_argument('--ext', help='예: ai 또는 psd')
     p.add_argument('--scale', type=float, default=4.0); p.add_argument('--timeout', type=int, default=120)
-    p.add_argument('--retry-failed', action='store_true'); p.set_defaults(f=cmd_run)
-    p = sp.add_parser('report'); p.add_argument('out'); p.add_argument('--db', default='ds.sqlite'); p.set_defaults(f=cmd_report)
+    p.add_argument('--retry-failed', action='store_true')
+    p.add_argument('--resurvey', action='store_true', help='이전 판으로 변환해 실태 정보가 없는 성공 건도 다시 변환'); p.set_defaults(f=cmd_run)
+    p = sp.add_parser('report'); p.add_argument('out'); p.add_argument('--db', default='ds.sqlite')
+    p.add_argument('--ratio-tol', type=float, default=RATIO_TOL, help='AI·PSD 짝 비율 일치 허용 차이(기본 0.02 = 2%%)'); p.set_defaults(f=cmd_report)
     a = ap.parse_args(); a.f(a)
 
 
