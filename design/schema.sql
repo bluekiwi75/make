@@ -49,6 +49,7 @@ create table classes (
   capacity              int  not null check (capacity > 0),
   confirmed_count       int  not null default 0 check (confirmed_count >= 0),
   cancel_cutoff_minutes int  not null default 120 check (cancel_cutoff_minutes >= 0),
+  canceled_at           timestamptz,          -- 폐강. 수업은 지우지 않는다(예약·차감 기록 보존)
   created_at            timestamptz not null default now(),
   check (ends_at > starts_at)
 );
@@ -156,6 +157,7 @@ begin
   if not found then raise exception 'CLASS_NOT_FOUND'; end if;
 
   select * into m from members where id = p_member;
+  if c.canceled_at is not null then raise exception 'CLASS_CANCELED'; end if;
   if not found or m.studio_id <> c.studio_id then raise exception 'WRONG_STUDIO'; end if;
 
   -- 같은 요청이 이미 처리됐으면 그 결과를 다시 돌려준다.
@@ -266,6 +268,7 @@ declare
 begin
   select * into c from classes where id = p_class for update;
   if not found then raise exception 'CLASS_NOT_FOUND'; end if;
+  if c.canceled_at is not null then return 0; end if;
   for w in select * from reservations x
            where x.class_id = c.id and x.status = 'WAITLISTED' order by x.waitlist_seq
   loop
@@ -280,4 +283,30 @@ begin
   end loop;
   update classes set confirmed_count = confirmed_count + n where id = c.id;
   return n;
+end $$;
+
+-- 폐강. 확정·대기 예약을 모두 취소하고, 확정 예약은 횟수를 돌려준다(시간과 상관없이).
+-- 이미 폐강된 수업이면 아무것도 하지 않는다. 돌려준 인원과 취소한 대기 인원을 돌려준다.
+create function cancel_class(p_class uuid)
+returns table (refunded int, waitlist_canceled int)
+language plpgsql as $$
+declare
+  c classes%rowtype;
+  v_ref int := 0;
+  v_wait int := 0;
+begin
+  select * into c from classes where id = p_class for update;
+  if not found then raise exception 'CLASS_NOT_FOUND'; end if;
+  if c.canceled_at is not null then return query select 0, 0; return; end if;
+
+  insert into pass_ledger (pass_id, type, delta, reservation_id, note)
+    select r.pass_id, 'REFUND', 1, r.id, '폐강'
+    from reservations r where r.class_id = c.id and r.status = 'CONFIRMED';
+  get diagnostics v_ref = row_count;
+  select count(*) into v_wait from reservations r where r.class_id = c.id and r.status = 'WAITLISTED';
+
+  update reservations set status = 'CANCELED', waitlist_seq = null, canceled_at = now()
+    where class_id = c.id and status in ('CONFIRMED', 'WAITLISTED');
+  update classes set confirmed_count = 0, canceled_at = now() where id = c.id;
+  return query select v_ref, v_wait;
 end $$;

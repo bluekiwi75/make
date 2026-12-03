@@ -5,9 +5,9 @@
 <style id="css"></style></head>
 <body><div class="wrap" id="app"></div><nav class="nav" id="nav" hidden></nav>
 <script type="module">
-import { $, el, api, getToken, setToken, useKey, fmtTime, fmtDay, toast, baseCss } from './common.js';
+import { $, el, api, getToken, setToken, useKey, fmtTime, fmtDay, dayKey, toast, baseCss } from './common.js';
 useKey('studiomate.admin');
-$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.panel{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}';
+$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.panel{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}.acts{grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end}.edit,.confirm{grid-column:1/-1;border-top:1px dashed var(--line);padding-top:10px;display:flex;flex-direction:column;gap:10px}.confirm p{margin:0}.card.off{opacity:.65}.card.off .nm{text-decoration:line-through}.dayh{margin-top:8px;font-size:14px;color:var(--muted)}';
 const app = $('#app'), nav = $('#nav'); let tab = 'today';
 const local = (d) => { const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
 
@@ -23,27 +23,71 @@ function login() {
 }
 
 async function today() {
-  app.replaceChildren(el('h1', null, '오늘 수업 현황'));
-  const { classes } = await api('GET', '/admin/classes/today');
-  if (!classes.length) return app.append(el('p', 'empty', '오늘 수업이 없어요. "수업 등록"에서 추가하세요.'));
+  app.replaceChildren(el('h1', null, '수업 현황'), el('p', 'muted', '오늘부터 2주. 카드에서 명단 확인, 수정(정원 포함), 폐강을 할 수 있어요.'));
+  const d0 = new Date(); d0.setHours(0, 0, 0, 0);
+  const { classes } = await api('GET', `/admin/classes?from=${d0.toISOString()}&to=${new Date(+d0 + 14 * 864e5).toISOString()}`);
+  if (!classes.length) return app.append(el('p', 'empty', '2주 안에 수업이 없어요. "수업 등록"에서 추가하세요.'));
+  let day = '';
   for (const c of classes) {
-    const card = el('div', 'card'); card.append(el('span', 'time', fmtTime(c.startsAt)));
-    const mid = el('div'); mid.append(el('div', 'nm', c.name), el('div', 'sub', `${c.instructor} · ${c.confirmedCount} / ${c.capacity}명 · 대기 ${c.waitlistCount}`)); card.append(mid);
-    const free = c.capacity - c.confirmedCount; card.append(el('span', 'chip ' + (free === 0 ? 'warn' : ''), free === 0 ? '마감' : `여유 ${free}`));
-    const bar = el('div', 'bar'); const i = el('i'); i.style.width = Math.min(100, c.confirmedCount / c.capacity * 100) + '%'; bar.append(i); card.append(bar);
-    const open = el('button', 'ghost', '명단'); open.style.gridColumn = '1/-1'; open.onclick = () => roster(card, c, open); card.append(open);
-    app.append(card);
+    const k = fmtDay(c.startsAt); if (k !== day) { day = k; app.append(el('h2', 'dayh', dayKey(c.startsAt) === dayKey(new Date()) ? `오늘 · ${k}` : k)); }
+    app.append(classCard(c));
   }
 }
+function classCard(c) {
+  const card = el('div', 'card' + (c.canceled ? ' off' : '')); card.dataset.id = c.id;
+  card.append(el('span', 'time', fmtTime(c.startsAt)));
+  const mid = el('div'); mid.append(el('div', 'nm', c.name), el('div', 'sub', c.canceled ? `${c.instructor} · 폐강됨` : `${c.instructor} · ${c.confirmedCount} / ${c.capacity}명 · 대기 ${c.waitlistCount}`)); card.append(mid);
+  const free = c.capacity - c.confirmedCount;
+  card.append(c.canceled ? el('span', 'chip bad', '폐강') : el('span', 'chip ' + (free === 0 ? 'warn' : ''), free === 0 ? '마감' : `여유 ${free}`));
+  if (c.canceled) return card;
+  const bar = el('div', 'bar'); const i = el('i'); i.style.width = Math.min(100, c.confirmedCount / c.capacity * 100) + '%'; bar.append(i); card.append(bar);
+  const act = el('div', 'acts'); const ro = el('button', 'ghost', '명단'), ed = el('button', 'ghost', '수정'), cx = el('button', 'ghost', '폐강');
+  ro.onclick = () => roster(card, c, act); ed.onclick = () => editClass(card, c, act); cx.onclick = () => cancelClass(card, c, act);
+  act.append(ro, ed, cx); card.append(act);
+  return card;
+}
+const closePanels = (card) => card.querySelectorAll('.roster,.edit,.confirm').forEach((x) => x.remove());
+function editClass(card, c, act) {
+  const had = card.querySelector('.edit'); closePanels(card); if (had) return;
+  const f = el('form', 'f edit');
+  const mk = (label, cls, attrs) => { const l = el('label', null, label); const inp = Object.assign(el('input'), { required: true, ...attrs }); inp.className = cls; l.append(inp); f.append(l); return inp; };
+  const nm = mk('수업 이름', 'e-name', { value: c.name }), ins = mk('강사', 'e-ins', { value: c.instructor }),
+    st = mk('시작', 'e-start', { type: 'datetime-local', value: local(new Date(c.startsAt)) }), en = mk('끝', 'e-end', { type: 'datetime-local', value: local(new Date(c.endsAt)) }),
+    cap = mk(`정원 (지금 확정 ${c.confirmedCount}명보다 적게는 못 줄여요)`, 'e-cap', { type: 'number', min: Math.max(1, c.confirmedCount), value: c.capacity });
+  const moved = c.confirmedCount + c.waitlistCount > 0;
+  if (moved) f.append(el('p', 'muted note', '시간을 바꾸면 예약한 회원에게 따로 알려 주세요. 정원을 늘리면 대기자가 순서대로 확정돼요.'));
+  const row = el('div', 'row'); const save = el('button', null, '저장'); save.type = 'submit'; const no = el('button', 'ghost', '닫기'); no.type = 'button';
+  no.onclick = () => f.remove(); row.append(save, no); f.append(row);
+  f.onsubmit = async (e) => { e.preventDefault();
+    if (new Date(en.value) <= new Date(st.value)) return toast('끝 시간이 시작보다 늦어야 해요', 'bad');
+    save.disabled = true;
+    try { const r = await api('PATCH', `/admin/classes/${c.id}`, { name: nm.value, instructor: ins.value, startsAt: new Date(st.value).toISOString(), endsAt: new Date(en.value).toISOString(), capacity: +cap.value });
+      toast(r.promoted ? `저장했어요. 대기자 ${r.promoted}명이 확정됐어요` : '저장했어요'); today(); }
+    catch (err) { toast(err.message, 'bad'); save.disabled = false; } };
+  card.insertBefore(f, act);
+}
+function cancelClass(card, c, act) {
+  const had = card.querySelector('.confirm'); closePanels(card); if (had) return;
+  const box = el('div', 'confirm'); const n = c.confirmedCount + c.waitlistCount;
+  box.append(el('p', null, n ? `확정 ${c.confirmedCount}명, 대기 ${c.waitlistCount}명의 예약이 모두 취소되고 확정자에게는 횟수가 돌아가요. 회원에게는 따로 알려 주세요.` : '예약한 회원이 없어요. 폐강하면 회원 화면에서 사라져요.'),
+    el('p', 'muted', '폐강은 되돌릴 수 없어요.'));
+  const row = el('div', 'row'); const yes = el('button', 'bad', '폐강하기'), no = el('button', 'ghost', '그만두기');
+  no.onclick = () => box.remove();
+  yes.onclick = async () => { yes.disabled = true;
+    try { const r = await api('POST', `/admin/classes/${c.id}/cancel`, {});
+      toast(`폐강했어요. 횟수 반환 ${r.refunded}명, 대기 취소 ${r.waitlistCanceled}명`); today(); }
+    catch (err) { toast(err.message, 'bad'); yes.disabled = false; } };
+  row.append(yes, no); box.append(row); card.insertBefore(box, act);
+}
 async function roster(card, c, btn) {
-  const old = card.querySelector('.roster'); if (old) { old.remove(); return; }
+  const had = card.querySelector('.roster'); closePanels(card); if (had) return;
   const { reservations } = await api('GET', `/admin/classes/${c.id}/reservations`);
   const box = el('div', 'roster');
   if (!reservations.length) box.append(el('span', 'muted', '예약한 회원이 없어요.'));
   for (const r of reservations) {
     const row = el('div'); row.append(el('span', null, `${r.name}${r.status === 'WAITLISTED' ? ' (대기)' : ''}`));
     const x = el('button', 'ghost', '취소'); x.onclick = async () => { x.disabled = true;
-      try { const o = await api('DELETE', '/admin/reservations/' + r.id); toast(o.promotedReservationId ? '취소했고 대기자가 확정됐어요' : '취소했어요'); tab === 'today' && start(); } catch (e) { toast(e.message, 'bad'); x.disabled = false; } };
+      try { const o = await api('DELETE', '/admin/reservations/' + r.id); toast(o.promotedReservationId ? '취소했고 대기자가 확정됐어요' : '취소했어요'); tab === 'today' && today(); } catch (e) { toast(e.message, 'bad'); x.disabled = false; } };
     row.append(x); box.append(row);
   }
   card.insertBefore(box, btn);
@@ -126,7 +170,7 @@ async function members() {
 
 async function show() {
   nav.replaceChildren();
-  for (const [k, t] of [['today', '오늘'], ['add', '수업 등록'], ['members', '회원'], ['out', '로그아웃']]) {
+  for (const [k, t] of [['today', '수업'], ['add', '수업 등록'], ['members', '회원'], ['out', '로그아웃']]) {
     const b = el('button', null, t); if (k === tab) b.setAttribute('aria-current', 'page');
     b.onclick = () => { if (k === 'out') { setToken(null); return login(); } tab = k; show(); }; nav.append(b); }
   nav.hidden = false;

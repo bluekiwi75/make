@@ -7,6 +7,12 @@ join lateral (select count(*)::int n from reservations r where r.class_id = c.id
 where c.confirmed_count <> a.n or a.n > c.capacity
 
 union all
+select 'CANCELED_CLASS_ACTIVE', c.id::text, '폐강된 수업에 살아 있는 예약이 있음'
+from classes c
+where c.canceled_at is not null
+  and exists (select 1 from reservations r where r.class_id = c.id and r.status in ('CONFIRMED', 'WAITLISTED'))
+
+union all
 select 'NEGATIVE_BALANCE', pass_id::text, format('남은 횟수 %s', remaining)
 from pass_balance where remaining < 0
 
@@ -29,7 +35,7 @@ union all
 select 'OPEN_SEAT_WITH_WAITLIST', c.id::text,
        '빈자리가 있는데 수강권이 있는 대기자가 남아 있음(승급 누락)'
 from classes c
-where c.confirmed_count < c.capacity
+where c.confirmed_count < c.capacity and c.canceled_at is null
   and exists (select 1 from reservations w
               where w.class_id = c.id and w.status = 'WAITLISTED'
                 and exists (select 1 from pass_balance b where b.member_id = w.member_id

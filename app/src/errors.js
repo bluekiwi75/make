@@ -2,6 +2,7 @@
 export const ERRORS = {
   CLASS_NOT_FOUND:       [404, '수업을 찾을 수 없어요'],
   CLASS_STARTED:         [409, '이미 시작한 수업이에요'],
+  CLASS_CANCELED:        [409, '폐강된 수업이에요'],
   ALREADY_RESERVED:      [409, '이미 예약한 수업이에요'],
   NO_PASS:               [402, '사용할 수 있는 수강권이 없어요'],
   WRONG_STUDIO:          [403, '다른 스튜디오의 수업이에요'],

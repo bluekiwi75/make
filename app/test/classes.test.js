@@ -1,0 +1,114 @@
+// 관리자: 수업 목록, 수정, 정원 변경, 폐강
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import pg from 'pg';
+import { createServer } from '../src/server.js';
+
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 10 });
+const server = createServer(pool, { secret: 's', otpMode: 'dev' });
+let base, admin, studioId, otherAdmin;
+const hours = (h) => new Date(Date.now() + h * 3600e3).toISOString();
+async function call(method, path, { token, body, idem } = {}) {
+  const r = await fetch(base + path, { method, headers: { 'content-type': 'application/json',
+    ...(token ? { authorization: `Bearer ${token}` } : {}), ...(idem ? { 'idempotency-key': idem } : {}) },
+    body: body ? JSON.stringify(body) : undefined });
+  return { status: r.status, body: await r.json() };
+}
+async function adminOf(name, phone) {
+  const { rows: [s] } = await pool.query('insert into studios (name) values ($1) returning id', [name]);
+  await pool.query(`insert into members (studio_id, name, phone, role) values ($1, '관리자', $2, 'admin')`, [s.id, phone]);
+  return { id: s.id, token: (await call('POST', '/auth/login', { body: { phone, code: '000000' } })).body.token };
+}
+let n = 0;
+async function member(passes = 10) {
+  const phone = `0105${String(++n).padStart(7, '0')}`;
+  const t = (await call('POST', '/auth/signup', { body: { studioId, name: `회원${n}`, phone, code: '000000' } })).body.token;
+  const id = JSON.parse(Buffer.from(t.split('.')[0], 'base64url')).sub;
+  await pool.query('select grant_pass($1, $2, $3, $4)', [id, '10회권', passes, '2099-12-31']);
+  return t;
+}
+const newClass = async (capacity, h = 30) => (await call('POST', '/admin/classes', { token: admin, body: {
+  name: '매트', instructor: '지윤', startsAt: hours(h), endsAt: hours(h + 1), capacity } })).body.id;
+const reserve = (t, id) => call('POST', '/reservations', { token: t, body: { classId: id }, idem: randomUUID() });
+const left = async (t) => (await call('GET', '/me/pass', { token: t })).body.totalRemaining;
+
+before(async () => {
+  await new Promise((r) => server.listen(0, r)); base = `http://localhost:${server.address().port}`;
+  const a = await adminOf('수업점', '01077770001'); admin = a.token; studioId = a.id;
+  otherAdmin = (await adminOf('다른점', '01077770002')).token;
+});
+after(async () => { server.close(); await pool.end(); });
+
+test('끝 시간이 시작보다 빠르거나 같으면 400 (예전에는 500)', async () => {
+  const bad = await call('POST', '/admin/classes', { token: admin, body: { name: 'x', instructor: 'y', startsAt: hours(5), endsAt: hours(4), capacity: 3 } });
+  assert.equal(bad.status, 400);
+  const id = await newClass(3);
+  assert.equal((await call('PATCH', `/admin/classes/${id}`, { token: admin, body: { endsAt: hours(29) } })).status, 400);
+  assert.equal((await call('PATCH', `/admin/classes/${id}`, { token: admin, body: { name: '  ' } })).status, 400);
+});
+
+test('수업 수정: 이름, 강사, 시간이 바뀌고 회원 목록에 반영', async () => {
+  const id = await newClass(3);
+  const start = hours(31);
+  const r = await call('PATCH', `/admin/classes/${id}`, { token: admin, body: { name: '리포머', instructor: '하나', startsAt: start, endsAt: hours(32) } });
+  assert.equal(r.status, 200); assert.equal(r.body.name, '리포머'); assert.equal(r.body.instructor, '하나');
+  const t = await member();
+  const c = (await call('GET', `/classes?from=${hours(0)}&to=${hours(48)}`, { token: t })).body.classes.find((x) => x.id === id);
+  assert.equal(c.name, '리포머'); assert.equal(Date.parse(c.startsAt), Date.parse(start));
+});
+
+test('정원을 늘리면 대기자가 순서대로 확정, 줄일 때 확정 인원 아래는 거부', async () => {
+  const id = await newClass(1);
+  const [a, b, c] = [await member(), await member(), await member()];
+  await reserve(a, id); await reserve(b, id); await reserve(c, id);
+  const up = await call('PATCH', `/admin/classes/${id}`, { token: admin, body: { capacity: 2 } });
+  assert.equal(up.body.promoted, 1); assert.equal(await left(b), 9); assert.equal(await left(c), 10);
+  const down = await call('PATCH', `/admin/classes/${id}`, { token: admin, body: { capacity: 1 } });
+  assert.equal(down.status, 409); assert.equal(down.body.code, 'CAPACITY_BELOW_CONFIRMED');
+});
+
+test('폐강: 확정자 전원 환급, 대기 취소, 목록에서 사라지고 다시 예약 불가', async () => {
+  const id = await newClass(2, 1);   // 1시간 뒤 시작: 회원 취소였다면 환급 안 되는 시점
+  const [a, b, c] = [await member(), await member(), await member()];
+  await reserve(a, id); await reserve(b, id); await reserve(c, id);
+  assert.equal(await left(a), 9);
+  const r = await call('POST', `/admin/classes/${id}/cancel`, { token: admin });
+  assert.equal(r.status, 200); assert.deepEqual(r.body, { refunded: 2, waitlistCanceled: 1 });
+  assert.equal(await left(a), 10); assert.equal(await left(b), 10); assert.equal(await left(c), 10);
+  const list = (await call('GET', `/classes?from=${hours(0)}&to=${hours(48)}`, { token: a })).body.classes;
+  assert.ok(!list.some((x) => x.id === id), '회원 목록에서 빠져야 함');
+  const again = await reserve(await member(), id);
+  assert.equal(again.status, 409); assert.equal(again.body.code, 'CLASS_CANCELED');
+  const canceledTab = (await call('GET', '/me/reservations?tab=canceled', { token: a })).body.reservations;
+  assert.equal(canceledTab[0].classCanceled, true);
+  const adminList = (await call('GET', `/admin/classes?from=${hours(0)}&to=${hours(48)}`, { token: admin })).body.classes;
+  assert.equal(adminList.find((x) => x.id === id).canceled, true);
+  assert.equal((await call('PATCH', `/admin/classes/${id}`, { token: admin, body: { capacity: 5 } })).body.code, 'CLASS_CANCELED');
+  const twice = await call('POST', `/admin/classes/${id}/cancel`, { token: admin });
+  assert.deepEqual(twice.body, { refunded: 0, waitlistCanceled: 0 }, '두 번 눌러도 이중 환급 없음');
+  assert.equal(await left(a), 10);
+  const { rows } = await pool.query(`select count(*)::int n from pass_ledger where type = 'REFUND' and reservation_id in (select id from reservations where class_id = $1)`, [id]);
+  assert.equal(rows[0].n, 2);
+});
+
+test('권한: 다른 스튜디오 관리자와 회원은 폐강·수정·목록 불가', async () => {
+  const id = await newClass(3);
+  assert.equal((await call('POST', `/admin/classes/${id}/cancel`, { token: otherAdmin })).status, 404);
+  assert.equal((await call('PATCH', `/admin/classes/${id}`, { token: otherAdmin, body: { capacity: 9 } })).status, 404);
+  assert.ok(!(await call('GET', '/admin/classes', { token: otherAdmin })).body.classes.some((x) => x.id === id));
+  const t = await member();
+  assert.equal((await call('POST', `/admin/classes/${id}/cancel`, { token: t })).status, 403);
+});
+
+test('폐강과 예약이 동시에 들어와도 폐강된 수업에 살아 있는 예약이 남지 않는다', async () => {
+  const id = await newClass(5);
+  const ms = []; for (let i = 0; i < 15; i++) ms.push(await member());
+  await Promise.all([...ms.map((t) => reserve(t, id)), call('POST', `/admin/classes/${id}/cancel`, { token: admin })]);
+  const { rows: [c] } = await pool.query(`select confirmed_count,
+    (select count(*)::int from reservations where class_id = $1 and status in ('CONFIRMED','WAITLISTED')) as active from classes where id = $1`, [id]);
+  assert.equal(c.confirmed_count, 0); assert.equal(c.active, 0);
+  const { rows: bad } = await pool.query(`select 1 from members m join pass_balance b on b.member_id = m.id
+    where m.studio_id = $1 and b.remaining <> 10 - (select count(*) from reservations r where r.member_id = m.id and r.status = 'CONFIRMED')`, [studioId]);
+  assert.equal(bad.length, 0, '모든 회원의 횟수가 확정 예약 수와 맞아야 함');
+});

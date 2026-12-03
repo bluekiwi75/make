@@ -100,7 +100,7 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
              r.id as my_reservation_id, r.status as my_status
       from classes c
       left join reservations r on r.class_id = c.id and r.member_id = $1 and r.status in ('CONFIRMED','WAITLISTED')
-      where c.studio_id = $2 and c.starts_at >= $3 and c.starts_at < $4
+      where c.studio_id = $2 and c.starts_at >= $3 and c.starts_at < $4 and c.canceled_at is null
       order by c.starts_at`, [user.sub, user.studio, from, to]);
     return { body: { classes: rows.map(classDto) } };
   });
@@ -131,6 +131,7 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
     need(where);
     const rows = await q(`
       select r.id, r.status, r.canceled_at, c.id as class_id, c.name, c.instructor, c.starts_at, c.cancel_cutoff_minutes,
+        c.canceled_at is not null as class_canceled,
         case when r.status = 'WAITLISTED' then
           (select count(*)::int from reservations w where w.class_id = r.class_id
              and w.status = 'WAITLISTED' and w.waitlist_seq <= r.waitlist_seq) end as waitlist_position
@@ -141,7 +142,8 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       id: r.id, status: r.status, classId: r.class_id, name: r.name, instructor: r.instructor,
       startsAt: r.starts_at, cancelCutoffMinutes: r.cancel_cutoff_minutes,
       ...(r.waitlist_position ? { waitlistPosition: r.waitlist_position } : {}),
-      ...(r.canceled_at ? { canceledAt: r.canceled_at } : {}) })) } };
+      ...(r.canceled_at ? { canceledAt: r.canceled_at } : {}),
+      ...(r.class_canceled ? { classCanceled: true } : {}) })) } };
   });
 
   route('GET', '/me/pass', async ({ user }) => {
@@ -157,7 +159,7 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
 
   route('POST', '/admin/classes', async ({ user, body }) => {
     need(body.name?.trim() && body.instructor?.trim() && Number.isInteger(body.capacity) && body.capacity > 0);
-    need(!isNaN(Date.parse(body.startsAt)) && !isNaN(Date.parse(body.endsAt)));
+    need(Date.parse(body.endsAt) > Date.parse(body.startsAt));   // 둘 다 날짜이고 끝이 시작보다 뒤
     const cutoff = body.cancelCutoffMinutes ?? 120;
     need(Number.isInteger(cutoff) && cutoff >= 0);
     const [c] = await q(`insert into classes (studio_id, name, instructor, starts_at, ends_at, capacity, cancel_cutoff_minutes)
@@ -174,12 +176,16 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       const { rows: [c] } = await client.query('select * from classes where id = $1 and studio_id = $2 for update',
         [params.id, user.studio]);
       if (!c) throw new ApiError('NOT_FOUND');
+      if (c.canceled_at) throw new ApiError('CLASS_CANCELED');
       const next = {
         name: body.name ?? c.name, instructor: body.instructor ?? c.instructor,
         starts_at: body.startsAt ?? c.starts_at, ends_at: body.endsAt ?? c.ends_at,
         capacity: body.capacity ?? c.capacity,
       };
       need(Number.isInteger(next.capacity) && next.capacity > 0);
+      need(typeof next.name === 'string' && next.name.trim() && typeof next.instructor === 'string' && next.instructor.trim());
+      need(new Date(next.ends_at) > new Date(next.starts_at));
+      next.name = next.name.trim(); next.instructor = next.instructor.trim();
       if (next.capacity < c.confirmed_count) throw new ApiError('CAPACITY_BELOW_CONFIRMED');
       await client.query(`update classes set name=$2, instructor=$3, starts_at=$4, ends_at=$5, capacity=$6 where id=$1`,
         [c.id, next.name, next.instructor, next.starts_at, next.ends_at, next.capacity]);
@@ -189,6 +195,28 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       return { body: { ...classDto(out), promoted: f.n } };
     } catch (e) { await client.query('rollback').catch(() => {}); throw e; }
     finally { client.release(); }
+  }, A);
+
+  // 기간 안의 수업(폐강 포함). 기본: 오늘 0시부터 14일
+  route('GET', '/admin/classes', async ({ user, query }) => {
+    const d0 = new Date(); d0.setHours(0, 0, 0, 0);
+    const from = query.get('from') || d0.toISOString();
+    const to = query.get('to') || new Date(+d0 + 14 * 864e5).toISOString();
+    need(!isNaN(Date.parse(from)) && !isNaN(Date.parse(to)));
+    const rows = await q(`
+      select c.*, (select count(*)::int from reservations w where w.class_id = c.id and w.status = 'WAITLISTED') as waitlist_count
+      from classes c where c.studio_id = $1 and c.starts_at >= $2 and c.starts_at < $3
+      order by c.starts_at limit 500`, [user.studio, from, to]);
+    return { body: { classes: rows.map(classDto) } };
+  }, A);
+
+  // 폐강: 예약을 모두 취소하고 확정자에게 횟수를 돌려준다.
+  route('POST', '/admin/classes/:id/cancel', async ({ user, params }) => {
+    need(isUuid(params.id));
+    const own = await q('select 1 from classes where id = $1 and studio_id = $2', [params.id, user.studio]);
+    if (!own.length) throw new ApiError('NOT_FOUND');
+    const [r] = await q('select * from cancel_class($1)', [params.id]);
+    return { body: { refunded: r.refunded, waitlistCanceled: r.waitlist_canceled } };
   }, A);
 
   route('GET', '/admin/classes/today', async ({ user }) => {
@@ -327,6 +355,7 @@ function classDto(c) {
     id: c.id, name: c.name, instructor: c.instructor,
     startsAt: c.starts_at, endsAt: c.ends_at, capacity: c.capacity,
     confirmedCount: c.confirmed_count, cancelCutoffMinutes: c.cancel_cutoff_minutes,
+    ...(c.canceled_at ? { canceled: true } : {}),
     ...(c.waitlist_count != null ? { waitlistCount: c.waitlist_count } : {}),
     ...('my_status' in c ? { myStatus: c.my_status ?? null, myReservationId: c.my_reservation_id ?? null } : {}),
   };

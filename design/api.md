@@ -60,7 +60,9 @@
 | 메서드 | 경로 | 설명 |
 |---|---|---|
 | POST | `/admin/classes` | 수업 등록 |
-| PATCH | `/admin/classes/{id}` | 수업 수정(시간, 정원) |
+| PATCH | `/admin/classes/{id}` | 수업 수정 `{name?, instructor?, startsAt?, endsAt?, capacity?}` → 수업 + `promoted`(확정된 대기자 수). 폐강된 수업은 `CLASS_CANCELED` |
+| GET | `/admin/classes?from&to` | 기간 안의 수업, 폐강 포함(`canceled: true`). 기본 오늘 0시부터 14일, 최대 500개 |
+| POST | `/admin/classes/{id}/cancel` | 폐강 (`cancel_class`) → `{refunded, waitlistCanceled}`. 다시 눌러도 `{0, 0}`, 이중 환급 없음 |
 | GET | `/admin/classes/today` | 오늘 수업 현황: 확정 인원, 대기 인원 |
 | POST | `/admin/members/{id}/passes` | `{name, count, expiresOn}` 수강권 지급 (`grant_pass`) |
 | DELETE | `/admin/reservations/{id}` | 관리자 취소. 항상 환급 (`p_force = true`) |
@@ -69,7 +71,9 @@
 | POST | `/admin/members` | `{name, phone}` 회원 등록 → `{member, code, expiresAt}`. 코드는 이 응답에만 나간다 |
 | POST | `/admin/members/{id}/login-code` | 인증번호 재발급 → `{code, expiresAt}`. 기본으로 기존 로그인을 끊는다(`revokeSessions:false`로 유지). 관리자 계정은 403, CLI로만 |
 
-정원을 늘리면(`PATCH`) `fill_open_seats()`가 대기자를 순서대로 승급한다. 확정 인원보다 줄이면 `CAPACITY_BELOW_CONFIRMED`(409).
+정원을 늘리면(`PATCH`) `fill_open_seats()`가 대기자를 순서대로 승급한다. 확정 인원보다 줄이면 `CAPACITY_BELOW_CONFIRMED`(409). 끝 시간이 시작보다 빠르거나 같으면 400.
+
+수업은 지우지 않고 **폐강**한다. `cancel_class()`가 수업 행을 잠근 뒤 확정 예약마다 `REFUND`를 남기고 확정·대기 예약을 모두 `CANCELED`로 바꾼다. 취소 마감 시간과 상관없이 환급한다. 폐강된 수업은 회원 `GET /classes`에서 빠지고, 예약하면 `CLASS_CANCELED`(409), `GET /me/reservations`에서는 `classCanceled: true`로 표시된다.
 
 ## 오류
 HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른다.
@@ -78,6 +82,7 @@ HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른�
 |---|---|---|
 | `CLASS_NOT_FOUND` | 404 | 수업을 찾을 수 없어요 |
 | `CLASS_STARTED` | 409 | 이미 시작한 수업이에요 |
+| `CLASS_CANCELED` | 409 | 폐강된 수업이에요 |
 | `ALREADY_RESERVED` | 409 | 이미 예약한 수업이에요 |
 | `NO_PASS` | 402 | 사용할 수 있는 수강권이 없어요 |
 | `WRONG_STUDIO` | 403 | 다른 스튜디오의 수업이에요 |
