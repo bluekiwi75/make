@@ -73,6 +73,7 @@ function validData(data) {
     (o.cancelNote===undefined||string(o.cancelNote)) &&
     (o.returnGrade===undefined||flowReturnGrades.includes(o.returnGrade)) &&
     (o.customer===undefined||string(o.customer)) &&
+    (o.receiver===undefined||(o.receiver&&typeof o.receiver==="object"&&!Array.isArray(o.receiver)&&Object.keys(o.receiver).every(k=>["name","phone","zip","addr1","addr2","memo"].includes(k))&&Object.values(o.receiver).every(v=>typeof v==="string"&&v.length<=200))) &&
     ["settlement","shippingPaid"].every(k=>o[k]===undefined||amount(o[k])) &&
     available.includes(o.channel) && statuses.includes(o.status) &&
     amount(o.qty, 1, 100000) &&

@@ -54,6 +54,17 @@ function elevenRows(xml){
   if(!rows.length&&code!=="0"&&!/order|ord|list/i.test(root||""))throw new MarketError("11번가 주문 응답을 확인할 수 없습니다.",502);
   return rows;
 }
+// 11번가 취소 신청 목록(발송 전 구매자 취소 요청). 실제 키로 아직 확인하지 못한 주소라, 실패해도 수집은 계속하고 "확인 필요"로 센다.
+async function elevenCancelRequests(credentials,stamp){
+  try{
+    const res=await fetch("https://api.11st.co.kr/rest/claimservice/cancelorders/"+stamp+"0000/"+stamp+"2359",{headers:{openapikey:credentials.secret,Accept:"application/xml"},redirect:"error",signal:AbortSignal.timeout(15000)});
+    if(!res.ok)throw new Error(String(res.status));
+    const bytes=await res.arrayBuffer();
+    const prefix=new TextDecoder().decode(bytes.slice(0,200));
+    const rows=elevenRows(new TextDecoder(/euc-kr|ks_c_5601|cp949/i.test(prefix)?"euc-kr":"utf-8").decode(bytes));
+    return rows.filter(o=>o.ordNo&&o.ordPrdSeq).map(o=>({statusOnly:true,market:"eleven",channel:marketProviders.eleven,number:marketText(o.ordNo),line:marketText(o.ordPrdSeq),status:"취소"}));
+  }catch{return [{claimError:true}];}
+}
 async function collectEleven(credentials,date,test){
   const stamp=date.replaceAll("-","");
   const result=[];
@@ -73,5 +84,6 @@ async function collectEleven(credentials,date,test){
       result.push(importedItem("eleven",{number:o.ordNo,line:o.ordPrdSeq,date:marketOrderDate(o.ordDt,date),name:o.prdNm,sku:o.sellerStockCd||o.sellerPrdCd,qty,price:price??Math.round(gross/qty),gross,status}));
     }
   }
+  if(!test)result.push(...await elevenCancelRequests(credentials,stamp));
   return result;
 }

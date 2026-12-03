@@ -64,13 +64,31 @@ async function marketFetch(market, url, options={}) {
   catch{throw new MarketError(marketProviders[market]+" API 응답 형식을 확인할 수 없습니다.",502);}
 }
 
-async function coupangSigned(credentials, path, query, now=new Date()) {
+async function coupangSigned(credentials, path, query, now=new Date(), method="GET") {
   const date=now.toISOString().slice(2,19).replace(/[-:]/g,"")+"Z";
   const hmac=await crypto.subtle.importKey("raw",marketEncoder.encode(credentials.secret),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
-  const signature=marketHex(await crypto.subtle.sign("HMAC",hmac,marketEncoder.encode(date+"GET"+path+query)));
+  const signature=marketHex(await crypto.subtle.sign("HMAC",hmac,marketEncoder.encode(date+method+path+query)));
   return "CEA algorithm=HmacSHA256, access-key="+credentials.access+", signed-date="+date+", signature="+signature;
 }
 
+// 쿠팡 송장 업로드: 결제완료(ACCEPT)면 먼저 상품준비중 처리 후 송장 등록. 주소·형식은 쿠팡 Open API 문서 기준이며 실제 키로는 아직 확인하지 못함.
+async function coupangDispatch(credentials,order,code){
+  const [shipmentBoxId,vendorItemId]=String(order.line).split("/");
+  if(!/^\d+$/.test(shipmentBoxId||"")||!/^\d+$/.test(vendorItemId||""))throw new MarketError("쿠팡 주문의 묶음배송번호를 확인할 수 없습니다. 다시 수집해 주세요.");
+  if(![shipmentBoxId,vendorItemId,order.number].every(v=>Number.isSafeInteger(Number(v))))throw new MarketError("쿠팡 주문번호가 너무 깁니다. 판매자센터에서 송장을 등록해 주세요.");
+  const vendor=encodeURIComponent(credentials.id);
+  const call=async(method,path,body)=>{
+    const headers={Authorization:await coupangSigned(credentials,path,"",new Date(),method),"Content-Type":"application/json;charset=UTF-8",Accept:"application/json"};
+    return marketFetch("coupang","https://api-gateway.coupang.com"+path,{method,headers,body:JSON.stringify(body)});
+  };
+  if(order.status==="신규"){
+    const ack=await call("PATCH","/v2/providers/openapi/apis/api/v4/vendors/"+vendor+"/ordersheets/acknowledgement",{vendorId:credentials.id,shipmentBoxIds:[Number(shipmentBoxId)]});
+    if(String(ack.code)!=="200")throw new MarketError("쿠팡 상품준비중 처리에 실패했습니다: "+(ack.message||ack.code),422);
+  }
+  const r=await call("POST","/v2/providers/openapi/apis/api/v4/vendors/"+vendor+"/orders/invoices",{vendorId:credentials.id,orderSheetInvoiceApplyDtos:[{shipmentBoxId:Number(shipmentBoxId),orderId:Number(order.number),vendorItemId:Number(vendorItemId),deliveryCompanyCode:code,invoiceNumber:order.tracking,splitShipping:false,preSplitShipped:false,estimatedShippingDate:""}]});
+  const result=r.data?.responseList?.[0];
+  if(String(r.code)!=="200"||result?.succeed!==true)throw new MarketError("쿠팡 송장 등록 실패: "+(result?.resultMessage||r.message||"판매자센터에서 확인해 주세요."),422);
+}
 async function coupangPage(credentials, date, status, nextToken) {
   const path="/v2/providers/openapi/apis/api/v5/vendors/"+encodeURIComponent(credentials.id)+"/ordersheets";
   const query=new URLSearchParams({createdAtFrom:date+"+09:00",createdAtTo:date+"+09:00",status,maxPerPage:"50"});
@@ -128,9 +146,16 @@ function importedItem(market, item) {
     name:marketText(item.name), marketSku:marketText(item.sku),sku:"",
     qty:item.qty, price:item.price, marketGross:item.gross, cost:0, costsReviewed:false,
     fee:item.fee??0, shipping:0, pack:0, discount:item.discount??0,
-    status:item.status, carrier:marketText(item.carrier), tracking:marketText(item.tracking)
+    status:item.status, carrier:marketText(item.carrier), tracking:marketText(item.tracking),
+    ...(item.receiver?{receiver:item.receiver}:{})
   };
 }
+// 수령인(이름·연락처·주소·배송메모). 저장은 flowSettings.collectRecipient 가 켜진 사업자만 한다(기본 꺼짐).
+const receiverOf = r => {
+  const out={};
+  for(const [k,v] of Object.entries(r||{})){const s=typeof v==="number"||typeof v==="string"?String(v).trim().slice(0,200):"";if(s)out[k]=s;}
+  return Object.keys(out).length?out:undefined;
+};
 
 function coupangItem(sheet,item,date) {
   if(item.salesPrice?.currencyCode&&item.salesPrice.currencyCode!=="KRW")return null;
@@ -146,7 +171,8 @@ function coupangItem(sheet,item,date) {
     date:marketOrderDate(sheet.paidAt||sheet.orderedAt,date), name:item.vendorItemName||item.sellerProductName,
     sku:item.externalVendorSkuCode??item.externalVendorSku,
     qty,price,gross:qty*price,status,carrier:sheet.deliveryCompanyName??sheet.deliveryCompanyCode,
-    tracking:sheet.invoiceNumber
+    tracking:sheet.invoiceNumber,
+    receiver:receiverOf({name:sheet.receiver?.name,phone:sheet.receiver?.safeNumber||sheet.receiver?.receiverNumber,zip:sheet.receiver?.postCode,addr1:sheet.receiver?.addr1,addr2:sheet.receiver?.addr2,memo:sheet.parcelPrintMessage})
   });
 }
 
@@ -173,7 +199,8 @@ function naverItem(detail,date) {
     number:order.orderId, line:p.productOrderId,shipDate:marketOrderDate(delivery?.sendDate,""),exchanged:p.productOrderStatus==="EXCHANGED",
     date:marketOrderDate(order.orderDate||order.paymentDate,date), name:p.productName, sku, qty, price, gross, fee,
     discount:wonNumber(p.remainSellerBurdenDiscountAmount)??wonNumber(p.sellerBurdenDiscountAmount),
-    status,carrier:delivery?.deliveryCompany,tracking:delivery?.trackingNumber
+    status,carrier:delivery?.deliveryCompany,tracking:delivery?.trackingNumber,
+    receiver:receiverOf({name:p.shippingAddress?.name,phone:p.shippingAddress?.tel1,zip:p.shippingAddress?.zipCode,addr1:p.shippingAddress?.baseAddress,addr2:p.shippingAddress?.detailedAddress,memo:p.shippingMemo})
   });
 }
 
@@ -223,13 +250,19 @@ const marketLineKey = o => JSON.stringify([o.channel,o.number,o.line]);
 
 function mergeMarketOrders(data, imported, now) {
   const flowOn=data.flowVersion===2; // 지비 새 주문 흐름: 출고 이후 주문을 마켓 상태로 되돌리지 않는다
+  const keepReceiver=data.flowSettings?.collectRecipient===true;
+  const keepDays=Number.isInteger(data.flowSettings?.recipientKeepDays)?data.flowSettings.recipientKeepDays:30;
   const orders=new Map(data.orders.map(o=>[marketLineKey(o),o]));
   const products=new Map(data.products.map(p=>[p.sku,p]));
   const matches=new Map((data.officeRecords||[]).filter(row=>row.type==="matches"&&products.has(row.detail)).map(row=>[row.name,row.detail]));
   let added=0,updated=0,skipped=0;
   const incoming=new Map();
+  const claims=[];
   for(const item of imported){
     if(!item)continue;
+    // 취소 신청 목록처럼 상태만 알려 주는 항목: 이미 있는 주문의 상태만 바꾸고 새 주문은 만들지 않는다. claimError 는 조회 실패 표시.
+    if(item.claimError){skipped++;continue;}
+    if(item.statusOnly){if(item.number&&item.line&&item.status==="취소")claims.push(item);continue;}
     if(!item.number||!item.line||!item.name||!amount(item.qty,1,100000)||!amount(item.price)||!amount(item.marketGross)){
       skipped++;continue;
     }
@@ -252,13 +285,24 @@ function mergeMarketOrders(data, imported, now) {
         next.fee=fee;
         next.discount=discount;
       }
+      if(keepReceiver&&item.receiver)next.receiver=item.receiver;
       if(flowOn)Object.assign(next,flowApplyMarket(previous,item.status,now??new Date().toISOString()));
       if(JSON.stringify(previous)!==JSON.stringify(next)){orders.set(key,next);updated++;}
     }else{
-      const created={...item,sku,cost:products.get(sku)?.cost??0};
+      const {receiver,...fresh}=item;
+      const created={...fresh,...(keepReceiver&&receiver?{receiver}:{}),sku,cost:products.get(sku)?.cost??0};
       orders.set(key,flowOn?{...created,...flowNewFromMarket(item)}:created);
       added++;
     }
+  }
+  // 수령인 자동 폐기: 끝난 주문(발송완료·취소·반품)은 주문일로부터 keepDays 가 지나면 수령인을 지운다.
+  const cutoff=new Date(Date.parse(now??new Date().toISOString())-keepDays*86400000).toISOString().slice(0,10);
+  for(const [key,o] of orders)if(o.receiver&&["발송완료","취소","반품"].includes(o.status)&&o.date<cutoff){const {receiver,...rest}=o;orders.set(key,rest);updated++;}
+  for(const item of claims){
+    const key=marketLineKey(item), previous=orders.get(key);
+    if(!previous||incoming.has(key)||!["신규","포장중"].includes(previous.status))continue;
+    const next=flowOn?{...previous,...flowApplyMarket(previous,"취소",now??new Date().toISOString())}:{...previous,status:"취소"};
+    if(JSON.stringify(previous)!==JSON.stringify(next)){orders.set(key,next);updated++;}
   }
   return {data:{...data,orders:[...orders.values()]},added,updated,skipped};
 }
@@ -328,7 +372,7 @@ async function marketRoute(request,env,url) {
     if(!saved.meta.changes)throw new MarketError("삭제된 판매처입니다. 판매처를 다시 추가해 주세요.",409);
     return json({saved:true});
   }
-  if(!["test","sync","dispatch"].includes(action)||action==="dispatch"&&market!=="naver")throw new MarketError("지원하지 않는 작업입니다.");
+  if(!["test","sync","dispatch"].includes(action)||action==="dispatch"&&!["naver","coupang"].includes(market))throw new MarketError("지원하지 않는 작업입니다.");
   const saved=await env.DB.prepare("SELECT sealed FROM "+newMarketTable(market)+" WHERE owner_id = ? AND business = ? AND market = ?").bind(owner,business,market).first();
   if(!saved)throw new MarketError("이 사업자의 API 키를 먼저 저장해 주세요.",409);
   const date=action==="sync"?input.date:today;
@@ -338,22 +382,26 @@ async function marketRoute(request,env,url) {
     const ownerKey=businessKey(owner,business);
     const row=await env.DB.prepare("SELECT revision,payload FROM market_state WHERE owner_id = ?").bind(ownerKey).first();
     if(!row||row.revision!==input.rev)throw new MarketError("주문 목록을 새로고침해 주세요.",409);
-    const {orders,officeRecords=[],flowVersion}=JSON.parse(row.payload);
+    const {orders,officeRecords=[],flowVersion,flowSettings}=JSON.parse(row.payload);
     const index=orders.findIndex(o=>o.id===input.id);
     const order=orders[index];
-    if(order?.market!=="naver"||!["신규","포장중"].includes(order.status)||!order.line||!order.tracking||!order.carrier)throw new MarketError("전송할 주문과 송장 정보를 확인해 주세요.");
+    if(market==="coupang"&&flowSettings?.coupangDispatch!==true)throw new MarketError("쿠팡 송장 전송이 꺼져 있습니다. 설정에서 켠 뒤 사용해 주세요.",409);
+    if(order?.market!==market||!["신규","포장중"].includes(order.status)||!order.line||!order.tracking||!order.carrier)throw new MarketError("전송할 주문과 송장 정보를 확인해 주세요.");
     const codes={"CJ대한통운":"CJGLS","대한통운":"CJGLS","우체국택배":"EPOST","한진택배":"HANJIN","롯데택배":"HYUNDAI","로젠택배":"KGB"};
     const carrier=order.carrier.replace(/\s/g,"");
     const configured=officeRecords.find(item=>
       item.type==="carriers"&&item.name.replace(/\s/g,"")===carrier);
     const code=(configured?.detail||codes[carrier]||carrier).toUpperCase();
-    if(!/^[A-Z0-9_]+$/.test(code))throw new MarketError("택배사에 네이버 택배사 코드를 입력해 주세요.");
+    if(!/^[A-Z0-9_]+$/.test(code))throw new MarketError("택배사에 "+marketProviders[market]+" 택배사 코드를 입력해 주세요.");
+    if(market==="coupang")await coupangDispatch(credentials,order,code);
+    else{
     const headers={...await naverToken(credentials),"Content-Type":"application/json"};
     const r=await marketFetch("naver",naverOrdersUrl+"/dispatch",{method:"POST",headers,body:JSON.stringify({dispatchProductOrders:[{productOrderId:order.line,deliveryMethod:"DELIVERY",deliveryCompanyCode:code,trackingNumber:order.tracking,dispatchDate:new Date().toISOString()}]})});
     if(!r.data?.successProductOrderIds?.map(String).includes(order.line))throw new MarketError(r.data?.failProductOrderInfos?.[0]?.message||"전송 결과를 판매자센터에서 확인해 주세요.",422);
+    }
     const w=dispatchWrite({index,order,today,ownerKey,revision:row.revision,flowOn:flowVersion===2,at:new Date().toISOString()});
     const changed=await env.DB.prepare(w.sql).bind(...w.args).run();
-    if(!changed.meta.changes)throw new MarketError("네이버 전송 완료. 목록이 변경되어 주문 상태를 다시 수집해 주세요.",409);
+    if(!changed.meta.changes)throw new MarketError(marketProviders[market]+" 전송 완료. 목록이 변경되어 주문 상태를 다시 수집해 주세요.",409);
     return json({sent:true});
   }
   const items=await collectors[market](credentials,date,action==="test",market);

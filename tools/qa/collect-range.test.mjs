@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 
 const read = f => readFileSync(new URL("../../" + f, import.meta.url), "utf8");
 const src = 'const assets={};const scannerHash="";\n' + ["public/raw-stock.js","public/order-flow.js","worker.mjs","markets.mjs","additional-markets.mjs"].map(read).join("\n") +
-  "\nexport { mergeMarketOrders, storeMarketOrders, naverItem };\n";
+  "\nexport { mergeMarketOrders, storeMarketOrders, naverItem, validData, coupangDispatch };\n";
 const lib = await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
 const { recentDays } = createRequire(import.meta.url)("../../public/order-flow.js");
 
@@ -68,4 +68,53 @@ test("네이버 클레임: 취소요청·반품요청은 취소·반품으로, �
   const shipped = lib.naverItem(detail("DELIVERED", "RETURN", "RETURN_REQUEST"), "2026-12-04");
   const s2 = {flowVersion: 2, orders: [{...shipped, id: "b", status: "발송완료", flow: "전송완료", marketStatus: "발송완료", tracking: "T"}], products: []};
   assert.equal(lib.mergeMarketOrders(s2, [shipped], now).data.orders[0].flow, "출고후취소");
+});
+
+test("상태만 알려 주는 취소 신청: 있는 주문만 바꾸고 새로 만들지 않으며, 조회 실패는 확인 필요로 센다", () => {
+  const cancel = n => ({statusOnly: true, market: "eleven", channel: "11번가", number: "E" + n, line: "1", status: "취소"});
+  const e = (n, over = {}) => item(n, {channel: "11번가", market: "eleven", number: "E" + n, line: "1", ...over});
+  const legacy = lib.mergeMarketOrders({orders: [e(1), e(2, {status: "발송완료", tracking: "T"})], products: []}, [cancel(1), cancel(2), cancel(3), {claimError: true}], now);
+  assert.deepEqual(legacy.data.orders.map(o => o.status), ["취소", "발송완료"]);
+  assert.equal(legacy.added, 0); assert.equal(legacy.updated, 1); assert.equal(legacy.skipped, 1);
+  const flow = lib.mergeMarketOrders({flowVersion: 2, orders: [e(1, {status: "포장중", flow: "확인", marketStatus: "포장중"})], products: []}, [cancel(1)], now);
+  assert.equal(flow.data.orders[0].flow, "취소요청");
+  const same = lib.mergeMarketOrders({orders: [e(1)], products: []}, [e(1, {status: "포장중"}), cancel(1)], now);
+  assert.equal(same.data.orders[0].status, "포장중");
+});
+
+test("수령인: 설정이 꺼져 있으면 저장하지 않고, 켜면 저장·끝난 주문은 기간 뒤 자동 폐기, 형식 검사", () => {
+  const receiver = {name: "홍길동", phone: "050-0000-0000", zip: "12345", addr1: "서울시 어딘가", addr2: "101호", memo: "문 앞"};
+  const parsed = lib.naverItem({order: {orderId: "O9", orderDate: "2026-12-04T10:00:00+09:00"}, productOrder: {productOrderId: "P9", productOrderStatus: "PAYED", placeOrderStatus: "OK", quantity: 1, unitPrice: 1000, totalProductAmount: 1000, productName: "상품",
+    shippingAddress: {name: "홍길동", tel1: "050-0000-0000", zipCode: "12345", baseAddress: "서울시 어딘가", detailedAddress: "101호"}, shippingMemo: "문 앞"}, delivery: {}}, "2026-12-04");
+  assert.deepEqual(parsed.receiver, receiver);
+  const off = lib.mergeMarketOrders({orders: [], products: []}, [parsed], now);
+  assert.equal(off.data.orders[0].receiver, undefined);
+  const on = lib.mergeMarketOrders({orders: [], products: [], flowSettings: {collectRecipient: true}}, [parsed], now);
+  assert.deepEqual(on.data.orders[0].receiver, receiver);
+  const old = {...on.data.orders[0], status: "발송완료", date: "2026-10-01"};
+  const purged = lib.mergeMarketOrders({orders: [old], products: [], flowSettings: {collectRecipient: true}}, [], now);
+  assert.equal(purged.data.orders[0].receiver, undefined);
+  assert.ok(lib.validData({orders: [on.data.orders[0]], products: []}));
+  assert.ok(!lib.validData({orders: [{...on.data.orders[0], receiver: {name: 1}}], products: []}));
+  assert.ok(!lib.validData({orders: [{...on.data.orders[0], receiver: {ssn: "x"}}], products: []}));
+});
+
+test("쿠팡 송장 전송: 결제완료면 상품준비중 처리 후 송장 등록, 실패는 오류(가짜 응답)", async () => {
+  const real = globalThis.fetch, calls = [];
+  const reply = body => new Response(JSON.stringify(body), {status: 200});
+  try {
+    globalThis.fetch = async (url, opt) => { calls.push([opt.method, new URL(url).pathname, JSON.parse(opt.body)]);
+      return url.includes("acknowledgement") ? reply({code: 200}) : reply({code: 200, data: {responseList: [{succeed: true}]}}); };
+    const credentials = {id: "A00012345", access: "ak", secret: "sk"};
+    const order = {market: "coupang", number: "9100041863244", line: "642538970006401/70010573125", tracking: "123456789012", carrier: "CJ대한통운", status: "신규"};
+    await lib.coupangDispatch(credentials, order, "CJGLS");
+    assert.deepEqual(calls.map(c => c[0] + " " + c[1].split("/").slice(-2).join("/")), ["PATCH ordersheets/acknowledgement", "POST orders/invoices"]);
+    assert.deepEqual(calls[1][2].orderSheetInvoiceApplyDtos[0], {shipmentBoxId: 642538970006401, orderId: 9100041863244, vendorItemId: 70010573125, deliveryCompanyCode: "CJGLS", invoiceNumber: "123456789012", splitShipping: false, preSplitShipped: false, estimatedShippingDate: ""});
+    calls.length = 0;
+    await lib.coupangDispatch(credentials, {...order, status: "포장중"}, "CJGLS");
+    assert.equal(calls.length, 1);
+    globalThis.fetch = async () => reply({code: 200, data: {responseList: [{succeed: false, resultMessage: "송장번호 오류"}]}});
+    await assert.rejects(lib.coupangDispatch(credentials, {...order, status: "포장중"}, "CJGLS"), /송장번호 오류/);
+    await assert.rejects(lib.coupangDispatch(credentials, {...order, line: "x"}, "CJGLS"), /묶음배송번호/);
+  } finally { globalThis.fetch = real; }
 });

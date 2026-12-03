@@ -300,7 +300,7 @@ async function sendRegisteredInvoices(invoices) {
       continue;
     }
     try{
-      await marketCall({market:"naver",action:"dispatch",id:current.id,rev});
+      await marketCall({market:current.market,action:"dispatch",id:current.id,rev});
       sent++;
     }catch(error){
       failures.push(error.message);
@@ -314,7 +314,7 @@ async function sendRegisteredInvoices(invoices) {
     (failures.length ? " · "+failures.length+"건 미확인: "+failures[0]+" 송장번호 전송 화면에서 상태를 확인해 주세요." : "");
 }
 function canSendInvoice(o) {
-  return !demo&&o?.market==="naver"&&o.line&&o.carrier&&o.tracking&&["신규","포장중"].includes(o.status);
+  return !demo&&(o?.market==="naver"||o?.market==="coupang"&&store.flowSettings?.coupangDispatch===true)&&o.line&&o.carrier&&o.tracking&&["신규","포장중"].includes(o.status);
 }
 let orderRowLimit=500,orderLimitPage="";
 function orderTable(rows, shipping=false) {
@@ -2517,7 +2517,7 @@ document.addEventListener("click",async event=>{
       formDialog("네이버 송장 전송",'<p class="wide">상품주문 '+esc(order.line)+' · '+esc(order.carrier)+' · '+esc(order.tracking)+'</p>',async ()=>{
         if(busy||switching)throw Error("진행 중인 작업이 있습니다.");
         busy=true;renderBusiness();
-        try{await marketCall({market:"naver",action:"dispatch",id:order.id,rev});await load();}
+        try{await marketCall({market:order.market,action:"dispatch",id:order.id,rev});await load();}
         finally{busy=false;renderBusiness();}
       },"네이버에 전송","송장을 전송했습니다.");
     }
@@ -4202,7 +4202,7 @@ async function officeAction(action,item) {
         if(values.confirm!=="폐기")throw Error("확인 문구를 입력해 주세요.");
         await commit({...store,orders:store.orders.map(o=>{
           if(o.date>values.end||!["발송완료","취소","반품"].includes(o.status)||(store.flowVersion===2&&o.flow==="취소요청"))return o;
-          const {customer,deliveryMemo,...order}=o;
+          const {customer,deliveryMemo,receiver,...order}=o;
           return order;
         })});
       },"폐기","선택 기간의 고객명과 배송메모를 폐기했습니다.");
