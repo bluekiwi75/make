@@ -1,22 +1,22 @@
 """편집기 <-> 실제 대기열 서버(tools/ds_queue.py, A22 디자인 API) 통합 시험.
 편집기 정적 파일과 템플릿(가짜, A24 서버 API는 아직 없음)은 test_editor_stub이 주고, /api/me·/api/designs는 실제 ds_queue.py로 넘긴다."""
-import json, os, sys
+import json, os, re, sys
 
 import pytest
 
-from test_editor_stub import Ctx, Stub, browser, fill_field, status, wait_state, CSRF  # noqa: F401
+from test_editor_stub import Ctx, Stub, browser, fill_field, status, wait_state, png_bytes, shot, CSRF  # noqa: F401
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
-@pytest.fixture
-def real(tmp_path):
+def start_queue(tmp_path, **env):
+    """실제 ds_queue.py를 띄운다. 작업 사본이 시작되지 않으면(다른 담당이 고치는 중) 마지막 커밋 판으로 띄우고 그 사실을 출력한다."""
     try:
         import test_queue_lib as ql
     except Exception as e:  # pragma: no cover
         pytest.skip('대기열 시험 도우미를 불러오지 못함: %s' % e)
     try:
-        q = ql.QServer(tmp_path)
+        return ql.QServer(tmp_path, **env)
     except RuntimeError as e:
         # 다른 담당이 ds_queue.py를 고치는 중이면 시작이 안 될 수 있다 -> 마지막 커밋 판으로 시험(사실을 출력에 남김)
         import subprocess
@@ -33,15 +33,20 @@ def real(tmp_path):
                 (src / rel).write_bytes(subprocess.run(['git', '-C', repo, 'show', 'HEAD:' + n], capture_output=True).stdout)
         print('작업 사본 ds_queue.py가 시작되지 않아 HEAD 판으로 시험:', str(e).splitlines()[-1][:120])
         ql.QUEUE = src / 'ds_queue.py'
-        q = ql.QServer(tmp_path)
+        return ql.QServer(tmp_path, **env)
+
+
+@pytest.fixture
+def real(tmp_path):
+    q = start_queue(tmp_path)
     m = q.login('2002', 'premium')
     st = Stub(api=True, upstream=q.port)
     yield q, m, st
     st.close(); q.stop()
 
 
-def member_ctx(browser, st, m):
-    c = Ctx(browser, st, login=False)
+def member_ctx(browser, st, m, config=None):
+    c = Ctx(browser, st, login=False, config=config)
     sess = m.cookie.split('=', 1)[1]
     c.ctx.add_cookies([{'name': 'ds_session', 'value': sess, 'url': st.url, 'httpOnly': True},
                        {'name': 'ds_csrf', 'value': m.csrf, 'url': st.url}])
@@ -112,3 +117,147 @@ def test_editor_with_real_design_api(browser, real):
         assert len(m.jreq('GET', '/api/designs').json()['designs']) == 2
     finally:
         c.close()
+
+
+# ------------------------------------------------------------------ A27·A28: 그림 업로드와 발급을 실제 대기열로
+FAST = {'pollMs': 250}
+PID = '30004063_2'
+
+
+def pick_image(pg, name, data, rights):
+    pg.locator('#tpl-fields li[data-name="Layer 4"] button.pick').click()
+    if rights:
+        pg.wait_for_selector('#dlg-rights[open]')
+        pg.check('#rights-check'); pg.click('#rights-yes')
+    pg.set_input_files('#tpl-img', files=[{'name': name, 'mimeType': 'image/png', 'buffer': data}])
+
+
+def slot_msg(pg):
+    return pg.locator('#tpl-fields li[data-name="Layer 4"] .msg:not(.ppi)').inner_text()
+
+
+def open_issue(pg):
+    pg.click('#issue')
+    pg.wait_for_function("document.getElementById('iss-form').dataset.ready === '1' || !document.getElementById('iss-stop').hidden", timeout=8000)
+
+
+def test_real_upload_issue_download(browser, tmp_path):
+    """실제 ds_queue.py(DS_IMAGE_EDITS=1): 그림 업로드 -> 발급 요청 -> 작업기 처리 -> 완료 -> 다운로드 확인 화면"""
+    import test_queue_lib as ql
+    q = start_queue(tmp_path, DS_IMAGE_EDITS=1)
+    m = q.login('2003', 'premium')
+    st = Stub(api=True, upstream=q.port)
+    c = member_ctx(browser, st, m, FAST)
+    try:
+        pg = c.page('?product=' + PID)
+        assert pg.evaluate('window.__ds.server().on') is True
+        # 깨진 PNG(머리는 정상): 실제 서버가 거부한 사유가 보인다
+        good = png_bytes(300, 300)
+        pick_image(pg, 'broken.png', good[:60] + bytes(200), rights=True)
+        pg.wait_for_function("document.querySelector('#tpl-fields li[data-name=\"Layer 4\"] .msg.err')", timeout=8000)
+        assert '서버가 그림을 받지 않았습니다' in slot_msg(pg) and '(400)' in slot_msg(pg)
+        # 정상 PNG
+        pick_image(pg, 'ok.png', png_bytes(900, 1400, (20, 140, 90)), rights=False)
+        pg.wait_for_function('window.__ds.getEdits().images.length === 1', timeout=10000)
+        aid = pg.evaluate('window.__ds.getEdits()')['images'][0]['asset_id']
+        assert re.fullmatch(r'A[0-9A-F]{24}', aid)
+        assert m.jreq('GET', '/api/assets/' + aid).json()['w'] == 900               # 실제 서버에 있는 그림
+        assert any(x[2] == '/api/assets/%s/preview' % aid for x in st.calls('GET'))   # 캔버스는 서버 미리보기로
+        assert '900×1400px' in slot_msg(pg)
+        fill_field(pg, 'summer', 'REAL')
+        open_issue(pg)
+        did = pg.evaluate('window.__ds.server().designId')
+        doc = m.jreq('GET', '/api/designs/' + did).json()['doc']                   # 발급 전에 저장됨, data: 없음
+        assert doc['edits']['images'] == [{'name': 'Layer 4', 'asset_id': aid}] and 'data:' not in json.dumps(doc)
+        assert '이번 달 남은 발급' in pg.inner_text('#iss-quota')                    # 실제 /api/me의 quota
+        pg.check('#iss-agree'); pg.click('#iss-submit')
+        pg.wait_for_function("document.getElementById('job-state').textContent.startsWith('대기 중')", timeout=8000)
+        assert '앞에 0건' in pg.inner_text('#job-state')
+        jid = pg.inner_text('#job-id')
+        job = q.claim()
+        assert job['id'] == jid
+        assert job['edits']['images'] == [{'name': 'Layer 4', 'asset_id': aid}]
+        assert job['edits']['texts'] == [{'name': 'summer', 'text': 'REAL'}]
+        assert job['print'] == {'bleed_mm': 2, 'marks': False} and job['size'] == {'w_mm': 254} and job['terms_version'] == 'draft-0'
+        assert job.get('design_id') == did
+        pg.wait_for_function("document.getElementById('job-state').textContent === '만드는 중'", timeout=8000)
+        assert q.upload(jid, ql.fake_pdf()).status == 200
+        pg.wait_for_function("document.getElementById('job-state').textContent === '완료'", timeout=8000)
+        shot(pg, 'real-ready')
+        href = pg.get_attribute('#job-actions a', 'href')
+        assert re.fullmatch(r'/d/[A-Za-z0-9_.-]+', href)
+        with c.ctx.expect_page() as newp:
+            pg.click('#job-actions a')
+        dp = newp.value
+        dp.wait_for_load_state()
+        body = dp.inner_text('body')
+        assert jid in body and '단추를 눌러야 횟수가 줄어듭니다' in body                 # 실제 확인 화면(A16), 횟수 불변
+        shot(dp, 'real-download-page')
+        assert m.status(jid).json()['downloads'] == 0
+        # 내 작업함에서 실제 상태
+        pg.click('#iss-close'); pg.click('#my-jobs')
+        pg.wait_for_function("(id) => (document.querySelector('#jobs-list li[data-id=\"' + id + '\"]') || {}).dataset?.status === 'ready'", arg=jid, timeout=8000)
+        assert not pg.errors
+    finally:
+        c.close(); st.close(); q.stop()
+
+
+def test_real_issue_rejections(browser, tmp_path):
+    """실제 ds_queue.py 기본 설정(그림 발급 닫힘) + 한도·중복 켬: 400 image_edits_closed, 200 중복, 429 월 한도, 발급 불가 등급"""
+    q = start_queue(tmp_path, relax=False, DS_RATE_IP_PER_MIN=0, DS_RATE_MEMBER_PER_MIN=0, DS_RATE_ISSUE_PER_MIN=0,
+                    DS_LIMIT_PREMIUM_MONTH=2)
+    st = Stub(api=True, upstream=q.port)
+    try:
+        m = q.login('2004', 'premium')
+        c = member_ctx(browser, st, m, FAST)
+        pg = c.page('?product=' + PID)
+        pick_image(pg, 'ok.png', png_bytes(900, 1400), rights=True)
+        pg.wait_for_function('window.__ds.getEdits().images.length === 1', timeout=10000)
+        fill_field(pg, 'dream', 'ONE')
+        open_issue(pg)
+        assert '남은 발급 2건' in pg.inner_text('#iss-quota')
+        pg.check('#iss-agree'); pg.click('#iss-submit')
+        pg.wait_for_selector('#iss-stop:not([hidden])', timeout=8000)
+        assert pg.inner_text('#stop-title') == '그림을 바꾼 인쇄 파일은 아직 만들 수 없습니다'
+        shot(pg, 'real-image-closed')
+        pg.locator('#stop-actions button', has_text='원래대로').click()
+        pg.wait_for_function("document.getElementById('iss-form').dataset.ready === '1'")
+        pg.check('#iss-agree'); pg.click('#iss-submit')
+        pg.wait_for_function("document.getElementById('job-state').textContent.startsWith('대기 중')", timeout=8000)
+        first = pg.inner_text('#job-id')
+        pg.click('#iss-close')
+        # 같은 내용 다시 -> 실제 서버가 200 duplicate -> 기존 작업
+        open_issue(pg)
+        assert '남은 발급 1건' in pg.inner_text('#iss-quota')
+        pg.check('#iss-agree'); pg.click('#iss-submit')
+        pg.wait_for_function("document.getElementById('job-note').textContent.includes('이미 요청한 작업')", timeout=8000)
+        assert pg.inner_text('#job-id') == first
+        pg.click('#iss-close')
+        # 창을 연 뒤(남은 1건) 다른 곳에서 한 건을 더 접수 -> 편집기 요청은 실제 429 month_limit + Retry-After
+        fill_field(pg, 'dream', 'TWO')
+        open_issue(pg); pg.check('#iss-agree')
+        assert '남은 발급 1건' in pg.inner_text('#iss-quota') and pg.is_enabled('#iss-submit')
+        other = {'spec_version': 1, 'product_id': PID, 'edits': {'texts': [{'name': 'dream', 'text': 'OTHER'}]}}
+        assert m.jreq('POST', '/api/jobs', other).status == 201
+        pg.click('#iss-submit')
+        pg.wait_for_selector('#iss-stop:not([hidden])', timeout=8000)
+        assert pg.inner_text('#stop-title') == '이번 달 발급 한도를 모두 썼습니다'
+        assert '(429)' in pg.inner_text('#stop-text') and '다시 만들 수 있는 때' in pg.inner_text('#stop-text')   # Retry-After 반영
+        shot(pg, 'real-month-limit')
+        pg.click('#iss-close')
+        # 다시 열면 편집기가 미리 막음(남은 0건)
+        open_issue(pg); pg.check('#iss-agree')
+        assert pg.is_disabled('#iss-submit') and '이번 달 발급 한도' in pg.inner_text('#iss-tier')
+        pg.click('#iss-close')
+        assert not pg.errors
+        c.close()
+        # 발급 불가 등급: 단추 대신 안내
+        n = q.login('2005', 'none')
+        c2 = member_ctx(browser, st, n, FAST)
+        p2 = c2.page('?product=' + PID)
+        open_issue(p2)
+        assert p2.is_hidden('#iss-submit') and '만들 수 없습니다' in p2.inner_text('#iss-tier')
+        shot(p2, 'real-tier-none')
+        c2.close()
+    finally:
+        st.close(); q.stop()

@@ -167,4 +167,8 @@ python3 -I tools/render_job.py job.json --out endprintfile [--work 임시폴더]
 2. x1a 평탄화로 벡터가 그림이 되는 문제: x1a 유지 / x4 기본 / 투명도 있는 원본만 x4.
 
 ## 실행 기록
-- `PYTHONDONTWRITEBYTECODE=1 DS_CHROMIUM=/opt/pw-browsers/chromium python3 -m pytest tools/tests/test_render_*.py tools/tests/test_spec_*.py tools/tests/test_config_*.py` — 결과는 최종 보고 참조.
+- `PYTHONDONTWRITEBYTECODE=1 DS_CHROMIUM=/opt/pw-browsers/chromium python3 -m pytest tools/tests/test_render_*.py tools/tests/test_spec_*.py tools/tests/test_config_*.py`
+  → 167 통과, 건너뜀 0, 실패 0 (87초). 새 시험 71개(black 3, pdfx 11, bleed 5, marks 3, size 11, isolation 18, text 7, config_render 13).
+- 전체 `python3 -m pytest` → 603 통과, 3 실패. 실패 3개는 `test_editor_issue.py`(다른 담당이 고치는 중인 편집기 시험, render_job·DS_ICC를 쓰지 않음).
+  다른 담당 파일이 바뀌는 중이라 실행마다 queue·worker 쪽 결과가 흔들렸습니다(한 번은 32 실패/172 오류, 다시 돌리면 통과). 작업기 시험(`test_worker_*.py`, 실제 render_job 끝까지 포함)은 116개 모두 통과.
+- 실제 샘플(로컬 확인만): 677252W.ai 1800mm·도련 3 → ready, 281ppi 평탄화, 거울 도련. 30004063_2.psd 도련 3 → ready, 600ppi 평탄화, 유효 305ppi.

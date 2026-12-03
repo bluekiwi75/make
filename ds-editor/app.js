@@ -1943,6 +1943,7 @@
       x.setRequestHeader('Content-Type', /^image\/(png|jpeg)$/.test(file.type) ? file.type : 'application/octet-stream');
       x.setRequestHeader('X-CSRF-Token', srv.csrf || cookie('ds_csrf'));
       x.upload.onprogress = function (e) { if (e.lengthComputable && e.total) onProgress(e.loaded / e.total); };
+      x.upload.onload = function () { onProgress(1); };
       x.onload = function () {
         var j = null;
         try { j = x.responseText ? JSON.parse(x.responseText) : null; } catch (e) { j = null; }
@@ -2025,7 +2026,7 @@
     $('stop-text').textContent = text || '';
     var box = $('stop-actions'); box.textContent = '';
     (actions || []).forEach(function (a) { if (a) box.appendChild(a); });
-    box.appendChild(btn('닫기', closeIssue));
+    box.hidden = !box.children.length;
     pane('iss-stop');
     var d = $('dlg-issue'); if (!d.open) d.showModal();
   }
@@ -2178,6 +2179,7 @@
     renderSummary(); renderNotes();
     formState = renderQuota();
     refreshSubmit();
+    $('iss-form').setAttribute('data-ready', '1');
   }
   function openIssue() {
     if (mode !== 'template' || !tpl) return;
@@ -2189,6 +2191,7 @@
       return;
     }
     iss.keepOpts = false;
+    $('iss-form').removeAttribute('data-ready');
     pane('iss-form');
     $('iss-msg').className = 'iss-msg'; $('iss-msg').textContent = '확인 중…';
     $('iss-submit').disabled = true;

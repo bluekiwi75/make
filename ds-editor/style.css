@@ -185,3 +185,4 @@ body.tpl .modelabel{background:#1f7a4d}
 .job-state{font-size:16px;font-weight:700;margin:6px 0 4px}
 .job-detail{margin:0;line-height:1.6;white-space:pre-line}
 #dlg-jobs .designs li[data-status=failed] .info span,#dlg-jobs .designs li[data-status=hold] .info span{color:var(--danger)}
+.dlg button:disabled{opacity:.45;cursor:default}

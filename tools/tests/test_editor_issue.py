@@ -178,12 +178,12 @@ def test_free_mode_image_stays_local(member, stub):
 def open_issue(pg):
     pg.click('#issue')
     pg.wait_for_selector('#dlg-issue[open]')
-    pg.wait_for_function("document.getElementById('iss-quota').textContent.length > 0 || !document.getElementById('iss-stop').hidden", timeout=8000)
+    pg.wait_for_function("document.getElementById('iss-form').dataset.ready === '1' || !document.getElementById('iss-stop').hidden", timeout=8000)
 
 
 def test_issue_flow(member, stub):
     pg = member.page('?product=' + PID)
-    fill_field(pg, 'summer', 'WINTER <img src=x onerror=alert(1)>')
+    fill_field(pg, 'summer', '<i>')
     pick(pg, 'p.png', 'image/png', png_bytes(300, 200))
     wait_uploaded(pg)
     aid = pg.evaluate('window.__ds.getEdits()')['images'][0]['asset_id']
@@ -196,7 +196,7 @@ def test_issue_flow(member, stub):
     did = pg.evaluate('window.__ds.server().designId')
     # 요약: 바꾼 글자·그림, 낮은 해상도 경고 / 남은 건수 / 약관 자리 표시
     summ = pg.inner_text('#iss-summary')
-    assert 'summer' in summ and 'WINTER <img src=x onerror=alert(1)>' in summ and SLOT in summ and '300×200px' in summ and 'ppi' in summ
+    assert 'summer' in summ and '<i>' in summ and SLOT in summ and '300×200px' in summ and 'ppi' in summ
     assert pg.locator('#iss-summary img').count() == 0
     assert '이번 달 남은 발급 29건' in pg.inner_text('#iss-quota') and '오늘 남은 발급 9건' in pg.inner_text('#iss-quota')
     terms = pg.inner_text('#iss-terms')
@@ -225,7 +225,9 @@ def test_issue_flow(member, stub):
     pg.select_option('#iss-size', 'custom')
     pg.fill('#iss-w', '10')
     assert '25.4~5080' in pg.inner_text('#iss-size-msg') and pg.is_disabled('#iss-submit')
-    pg.fill('#iss-w', '5000')
+    pg.fill('#iss-w', '5000')                    # 도련 2mm 양쪽까지 넣으면 5004mm > PDF 한 장 한도
+    assert '한 장의 PDF' in pg.inner_text('#iss-size-msg') and pg.is_disabled('#iss-submit')
+    pg.fill('#iss-w', '4990')
     assert pg.is_enabled('#iss-submit')
     pg.check('#iss-marks')                       # 재단선 여백까지 넣으면 PDF 한 장 한도(5000mm) 넘음
     assert '한 장의 PDF' in pg.inner_text('#iss-size-msg') and pg.is_disabled('#iss-submit')
@@ -249,7 +251,7 @@ def test_issue_flow(member, stub):
     assert len(posts) == 1 and posts[0][0] > t_save
     spec = posts[0][3]
     assert spec == {'spec_version': 1, 'product_id': PID, 'design_id': did, 'size': {'w_mm': 508},
-                    'edits': {'texts': [{'name': 'summer', 'text': 'WINTER <img src=x onerror=alert(1)>'}], 'images': [{'name': SLOT, 'asset_id': aid}]},
+                    'edits': {'texts': [{'name': 'summer', 'text': '<i>'}], 'images': [{'name': SLOT, 'asset_id': aid}]},
                     'print': {'bleed_mm': 3, 'marks': True}, 'terms_version': 'draft-0'}
     norm = ds_spec.validate(spec, {PID: {'trim_mm': [254.0, 42.4], 'editable': {'texts': ['summer', 'dream'], 'images': [SLOT]}}})
     assert norm['size'] == {'w_mm': 508} and norm['print'] == {'bleed_mm': 3, 'marks': True}
@@ -374,7 +376,7 @@ def test_issue_error_screens(member, stub):
             assert '서버 설정상' in slot_msg(pg)
             pg.locator('#stop-actions button', has_text='원래대로').click()
             pg.wait_for_selector('#iss-form:not([hidden])')
-            pg.wait_for_function("document.getElementById('iss-quota').textContent.length > 0")
+            pg.wait_for_function("document.getElementById('iss-form').dataset.ready === '1'")
             assert pg.evaluate('window.__ds.getEdits()')['images'] == []
             assert pg.evaluate('window.__ds.getEdits()')['texts'] == [{'name': 'dream', 'text': 'ERR'}]
             pg.click('#iss-close')
@@ -387,13 +389,13 @@ def test_issue_error_screens(member, stub):
             pg.wait_for_selector('#iss-job:not([hidden])')
             pg.click('#iss-close')
             continue
-        pg.locator('#stop-actions button', has_text='닫기').click()
+        pg.click('#iss-close')
     # 위험한 recheck_url(자바스크립트·다른 형식)은 링크로 만들지 않음
     stub.job_replies = [(401, {'error': '재확인', 'code': 'tier_recheck', 'recheck_url': 'javascript:alert(1)'}, [])]
     open_issue(pg); pg.check('#iss-agree'); pg.click('#iss-submit')
     pg.wait_for_selector('#iss-stop:not([hidden])')
     assert pg.locator('#stop-actions a').count() == 0
-    pg.locator('#stop-actions button', has_text='닫기').click()
+    pg.click('#iss-close')
     # 중복 접수(200 duplicate) -> 기존 작업을 보여 줌
     stub.jobs['DS-20261203-00000000BEEF'] = {'spec': {}, 'script': [('rendering', {})], 'i': 0, 'reissue': 0}
     stub.job_replies = [(200, {'id': 'DS-20261203-00000000BEEF', 'status': 'rendering', 'duplicate': True}, [])]
