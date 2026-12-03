@@ -17,7 +17,7 @@ const TOKEN_DAYS = 180;
 // authMode: 'off'(로그인 막음) | 'dev'(000000, 개발용) | 'admin_code'(관리자가 발급한 코드) | 'sms'(업체 연동 후)
 // otpMode 는 예전 이름. otpMode:'dev' 는 authMode:'dev' 와 같다.
 export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'Asia/Seoul',
-  loginLimit = { max: 10, windowMs: 15 * 60e3 }, trustProxy = false, opsToken = '', info = {}, alertWebhook = '', alertIntervalMs } = {}) {
+  loginLimit = { max: 10, windowMs: 15 * 60e3 }, trustProxy = false, opsToken = '', info = {}, alertWebhook = '', alertIntervalMs, sender = null, smsCooldownMs = 60e3 } = {}) {
   const latency = latencyRing(1000);
   const alert = alerter(alertWebhook, alertIntervalMs ? { intervalMs: alertIntervalMs } : {});
   // trustProxy: 앞단 프록시 개수. X-Forwarded-For 오른쪽에서 이 번째 값을 회원 IP로 본다(nginx 하나면 1).
@@ -132,6 +132,27 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
     const [m] = await q(`insert into members (studio_id, name, phone) values ($1, $2, $3)
                          returning id, studio_id, role, name, token_epoch`, [body.studioId, body.name.trim(), phone]);
     return { status: 201, body: { token: issue(m), name: m.name, role: m.role } };
+  }, { auth: false });
+
+  // 문자 인증번호 요청(sms 모드). 번호가 있든 없든 같은 응답이라 가입 여부가 드러나지 않는다.
+  // 제한: 번호당 60초 1회(메모리, 없는 번호도 동일), 하루 5회(DB), IP당 로그인 실패와 같은 창.
+  const lastReq = new Map();
+  route('POST', '/auth/code/request', async ({ body, ip }) => {
+    if (mode !== 'sms' || !sender || sender.name === 'none') throw new ApiError('OTP_NOT_CONFIGURED');
+    const phone = normalizePhone(body.phone); need(phone.length >= 9 && phone.length <= 15);
+    if (tooMany(ip)) throw new ApiError('TOO_MANY_ATTEMPTS');
+    const prev = lastReq.get(phone);
+    if (prev && Date.now() - prev < smsCooldownMs) throw new ApiError('TOO_MANY_ATTEMPTS');
+    lastReq.set(phone, Date.now()); if (lastReq.size > 10000) lastReq.clear();
+    failed(ip);   // 요청도 IP 창에 센다(번호 훑기 방지)
+    const [m] = await q(`select id from members where phone = $1 and deactivated_at is null order by created_at limit 1`, [phone]);
+    if (!m) return { body: { ok: true } };
+    const [{ n }] = await q(`select count(*)::int n from login_codes where member_id = $1 and channel = 'sms' and created_at > now() - interval '1 day'`, [m.id]);
+    if (n >= 5) throw new ApiError('TOO_MANY_ATTEMPTS');
+    const issued = await tx((c) => issueCode(c, secret, { memberId: m.id, channel: 'sms', kinds: ['code'], ttlHours: 5 / 60, revokeSessions: false }));
+    try { await sender.send({ to: phone, text: `[스튜디오메이트] 인증번호 ${issued.code} (5분 안에 입력)`, kind: 'code' }); }
+    catch (e) { console.error('sms send failed', e.message); }
+    return { body: { ok: true } };
   }, { auth: false });
 
   route('POST', '/auth/login', async ({ body, ip }) => {

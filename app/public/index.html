@@ -28,7 +28,19 @@ async function renderLogin() {
   const go = el('button', null, '로그인'); go.type = 'submit';
   const sw = el('button', 'ghost', '처음이세요? 가입하기'); sw.type = 'button'; sw.hidden = !(studio && cfg.signup);
   sw.onclick = () => { signup = !signup; wrapName.hidden = !signup; go.textContent = signup ? '가입하기' : '로그인'; sw.textContent = signup ? '이미 가입했어요' : '처음이세요? 가입하기'; };
-  form.append(l1, wrapName, l2, go, sw);
+  // sms 모드에서만: 인증번호 받기 + 60초 재전송 타이머
+  const ask = el('button', 'ghost', '인증번호 받기'); ask.type = 'button'; ask.hidden = cfg.mode !== 'sms';
+  let timer = null;
+  ask.onclick = async () => {
+    if (phone.value.replace(/\D/g, '').length < 9) return toast('휴대폰 번호를 먼저 넣어 주세요', 'bad');
+    ask.disabled = true;
+    try {
+      await api('POST', '/auth/code/request', { phone: phone.value }); toast('문자로 인증번호를 보냈어요(가입된 번호일 때). 5분 안에 넣어 주세요.'); code.focus();
+      let left = 60; ask.textContent = `다시 받기 (${left}초)`; clearInterval(timer);
+      timer = setInterval(() => { left--; if (left <= 0 || !ask.isConnected) { clearInterval(timer); ask.disabled = false; ask.textContent = '인증번호 다시 받기'; } else ask.textContent = `다시 받기 (${left}초)`; }, 1000);
+    } catch (err) { toast(err.message, 'bad'); ask.disabled = false; }
+  };
+  form.append(l1, ask, wrapName, l2, go, sw);
   form.onsubmit = async (e) => {
     e.preventDefault(); go.disabled = true;
     try {
@@ -38,7 +50,7 @@ async function renderLogin() {
     } catch (err) { toast(err.message, 'bad'); } finally { go.disabled = false; }
   };
   app.append(form);
-  app.append(el('p', 'muted', cfg.signup ? (studio ? '' : '스튜디오에서 받은 링크로 들어와야 가입할 수 있어요.')
+  app.append(el('p', 'muted', cfg.mode === 'sms' ? '휴대폰 번호를 넣고 "인증번호 받기"를 누르세요. 스튜디오에서 받은 링크가 있으면 그 링크를 눌러도 돼요.' : cfg.signup ? (studio ? '' : '스튜디오에서 받은 링크로 들어와야 가입할 수 있어요.')
     : '스튜디오에서 카톡으로 받은 링크를 누르면 바로 로그인돼요. 인증번호 6자리를 받았으면 여기에 넣으세요. 링크나 번호를 잃어버렸으면 스튜디오에 다시 요청하세요.'));
   const pv = el('p', 'muted'); const pa = el('a', null, '개인정보 안내'); pa.href = '/privacy.html';
   pv.append('로그인하면 ', pa, '에 동의한 것으로 봐요.'); app.append(pv);

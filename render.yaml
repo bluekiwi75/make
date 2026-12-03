@@ -17,6 +17,8 @@ services:
         value: production
       - key: AUTH_MODE
         value: admin_code
+      - key: SMS_PROVIDER       # none(기본) | console | 업체 이름. 업체 계약 후 AUTH_MODE=sms 와 함께 바꾼다
+        value: none
       - key: STUDIO_TZ
         value: Asia/Seoul
       - key: TRUST_PROXY        # 앞단 프록시 개수. 배포 후 /ops/health 의 seenIp 로 확인

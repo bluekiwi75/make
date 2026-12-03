@@ -13,22 +13,32 @@ export const hashCode = (secret, memberId, code) =>
 export const linkPath = (phone, token, role = 'member') => `${role === 'admin' ? '/admin.html' : '/'}#p=${encodeURIComponent(phone)}&t=${token}`;
 
 // client: 트랜잭션 안의 pg 클라이언트. 이전 번호·링크를 폐기하고 새로 만든다. 평문은 반환값으로만 나간다.
-export async function issueCode(client, secret, { memberId, issuedBy = null, channel = 'admin', revokeSessions = true }) {
-  const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
-  const token = randomBytes(24).toString('base64url');   // 32자
+// kinds: 발급할 종류. 기본은 번호+링크(관리자 발급). 문자 로그인은 ['code']만(링크는 그대로 둔다).
+// ttlHours: 번호 유효 시간(기본 CODE_TTL_HOURS).
+export async function issueCode(client, secret, { memberId, issuedBy = null, channel = 'admin', revokeSessions = true,
+  kinds = ['code', 'link'], ttlHours = CODE_TTL_HOURS }) {
   await client.query(`update login_codes set revoked_at = now()
-                      where member_id = $1 and used_at is null and revoked_at is null`, [memberId]);
+                      where member_id = $1 and used_at is null and revoked_at is null and kind = any($2)`, [memberId, kinds]);
   if (revokeSessions) await client.query('update members set token_epoch = token_epoch + 1 where id = $1', [memberId]);
-  const { rows: [r] } = await client.query(
-    `insert into login_codes (member_id, code_hash, channel, issued_by, kind, expires_at)
-     values ($1, $2, $3, $4, 'code', now() + make_interval(hours => $5)) returning expires_at`,
-    [memberId, hashCode(secret, memberId, code), channel, issuedBy, CODE_TTL_HOURS]);
-  const { rows: [l] } = await client.query(
-    `insert into login_codes (member_id, code_hash, channel, issued_by, kind, expires_at)
-     values ($1, $2, $3, $4, 'link', now() + make_interval(days => $5)) returning expires_at`,
-    [memberId, hashCode(secret, memberId, token), channel, issuedBy, LINK_TTL_DAYS]);
-  const { rows: [m] } = await client.query('select phone, role from members where id = $1', [memberId]);
-  return { code, expiresAt: r.expires_at, link: linkPath(m.phone, token, m.role), linkExpiresAt: l.expires_at };
+  const out = {};
+  if (kinds.includes('code')) {
+    const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
+    const { rows: [r] } = await client.query(
+      `insert into login_codes (member_id, code_hash, channel, issued_by, kind, expires_at)
+       values ($1, $2, $3, $4, 'code', now() + make_interval(mins => $5)) returning expires_at`,
+      [memberId, hashCode(secret, memberId, code), channel, issuedBy, Math.round(ttlHours * 60)]);
+    Object.assign(out, { code, expiresAt: r.expires_at });
+  }
+  if (kinds.includes('link')) {
+    const token = randomBytes(24).toString('base64url');   // 32자
+    const { rows: [l] } = await client.query(
+      `insert into login_codes (member_id, code_hash, channel, issued_by, kind, expires_at)
+       values ($1, $2, $3, $4, 'link', now() + make_interval(days => $5)) returning expires_at`,
+      [memberId, hashCode(secret, memberId, token), channel, issuedBy, LINK_TTL_DAYS]);
+    const { rows: [m] } = await client.query('select phone, role from members where id = $1', [memberId]);
+    Object.assign(out, { link: linkPath(m.phone, token, m.role), linkExpiresAt: l.expires_at });
+  }
+  return out;
 }
 
 // 전화번호와 번호(또는 링크 토큰)로 회원을 찾는다. 맞으면 회원 행, 틀리면 null.

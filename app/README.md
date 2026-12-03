@@ -24,7 +24,7 @@ AUTH_MODE=admin_code npm start                            # http://localhost:300
 
 ## 테스트
 ```bash
-npm test     # 임시 PostgreSQL 16을 띄워 테스트 83개(예약, 부하·보안, 인증번호·링크 로그인, 수업 수정·폐강, 수강권 내역, 운영 경로, 지표, 일괄 등록, 캘린더, 알림, 마이그레이션) 실행. root 권한 필요(postgres 계정 사용)
+npm test     # 임시 PostgreSQL 16을 띄워 테스트 88개(예약, 부하·보안, 인증번호·링크 로그인, 수업 수정·폐강, 수강권 내역, 운영 경로, 지표, 일괄 등록, 캘린더, 문자 발송, 알림, 마이그레이션) 실행. root 권한 필요(postgres 계정 사용)
 ```
 
 ## 구조
@@ -33,4 +33,7 @@ npm test     # 임시 PostgreSQL 16을 띄워 테스트 83개(예약, 부하·�
 - `public/index.html` 회원 화면, `public/admin.html` 관리자 화면
 
 ## 아직 없는 것
-문자 인증 업체 연동(`src/codes.js`의 발급 경로를 그대로 쓰고 `POST /auth/code/request`만 추가), 푸시·문자 알림, 결제, 캘린더 연동.
+문자 업체 구현 파일만 남음: `src/sender.js` 주석대로 `src/senders/<업체>.js` 하나를 추가하고 `SMS_PROVIDER=<업체>`, `AUTH_MODE=sms`로 바꾸면
+문자 인증번호 로그인(`POST /auth/code/request`)과 알림 문자(발송함, 30초 간격)가 같이 켜진다. 시험은 `SMS_PROVIDER=console`(서버 로그에 가려서 출력).
+같은 번호가 여러 스튜디오에 있으면 문자 인증은 가장 먼저 등록된 회원으로 간다(개인 링크는 스튜디오별로 동작).
+그 밖에: 푸시, 결제, 캘린더 자동 동기화(지금은 일회성 .ics).

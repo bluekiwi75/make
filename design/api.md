@@ -196,3 +196,13 @@ HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른�
 
 일회성 추가라 이후 시간 변경·취소는 캘린더에 반영되지 않는다(알림 탭으로 전달).
 
+## 문자 인증(sms 모드)과 발송함
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| POST | `/auth/code/request` | `{phone}` → 항상 200 `{ok:true}`(가입 여부 비노출). 번호당 60초 1회, 하루 5회, IP 창 공유. sms 모드가 아니거나 발송기가 없으면 501 |
+
+- 문자 번호는 5분 유효, 한 번만. 개인 링크는 건드리지 않는다(`issueCode(kinds:['code'])`).
+- 발송기: `SMS_PROVIDER` = `none`(기본) | `console` | 업체. `AUTH_MODE=sms`인데 `none`이면 서버가 뜨지 않는다.
+- 발송함(`src/outbox.js`): 발송기가 있으면 30초마다 `notifications.sent_at is null`이고 1시간 안의 알림을 20건씩 문자로 보낸다(`skip locked`, 실패는 다음 주기, 1시간 지나면 포기).
+
