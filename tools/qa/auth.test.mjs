@@ -85,3 +85,20 @@ test("같은 아이디로 5번 틀리면 잠시 잠금(맞는 비밀번호도 �
   const locked = await login("t-two", "pw-t-two");
   assert.equal(locked.r.status, 429);
 });
+
+// t-two 는 위 잠금 시험으로 잠겨 있으므로 t-one(사업자 1)으로 시험한다.
+test("변경 확인(revOnly): 번호만 돌려주고, 저장하면 오르고, 남의 사업자·로그인 없음은 막힌다", async () => {
+  const { cookie } = await login("t-one", "pw-t-one");
+  const revOnly = async (business = "1", headers = { cookie }) => fetch(base + "/api/state?business=" + business + "&revOnly=1", { headers });
+  const before = await (await revOnly()).json();
+  assert.deepEqual(Object.keys(before), ["rev"]);
+  const put = (rev) => fetch(base + "/api/state?business=1", { method: "PUT", headers: { "Content-Type": "application/json", Origin: base, cookie },
+    body: JSON.stringify({ rev, data: { orders: [], products: [], businessName: "B" + rev } }) });
+  assert.equal((await put(before.rev)).status, 200);
+  const after = await (await revOnly()).json();
+  assert.equal(after.rev, before.rev + 1);
+  assert.equal((await put(before.rev)).status, 409);
+  assert.equal((await (await revOnly()).json()).rev, after.rev);
+  assert.equal((await revOnly("2")).status, 403);
+  assert.equal((await revOnly("1", {})).status, 401);
+});

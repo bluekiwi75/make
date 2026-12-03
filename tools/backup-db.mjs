@@ -26,10 +26,12 @@ if (integrity !== "ok") { unlinkSync(target); throw new Error("백업 검증 실
 
 const env = join(dirname(source), "server.env");
 if (existsSync(env)) { const envTarget = join(folder, "server-" + stamp + ".env"); copyFileSync(env, envTarget); chmodSync(envTarget, 0o600); }
+const accounts = join(dirname(source), "accounts.json");
+if (existsSync(accounts)) { const accTarget = join(folder, "accounts-" + stamp + ".json"); copyFileSync(accounts, accTarget); chmodSync(accTarget, 0o600); }
 
 const limit = Date.now() - keepDays * 86400000;
 for (const name of readdirSync(folder)) {
-  if (!/^(marketdesk-.*\.sqlite3|server-.*\.env)$/.test(name)) continue;
+  if (!/^(marketdesk-.*\.sqlite3|server-.*\.env|accounts-.*\.json)$/.test(name)) continue;
   const path = join(folder, name);
   if (statSync(path).mtimeMs < limit) unlinkSync(path);
 }

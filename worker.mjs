@@ -129,6 +129,11 @@ async function state(request, env, url) {
   const currentKey = keys[business];
   const readCurrent = () => env.DB.prepare("SELECT revision, payload FROM market_state WHERE owner_id = ?").bind(currentKey).first();
   if (request.method === "GET") {
+    // 다른 사람이 바꿨는지 확인용: 번호(revision)만 돌려준다.
+    if (url.searchParams.get("revOnly") === "1") {
+      const current = await env.DB.prepare("SELECT revision FROM market_state WHERE owner_id = ?").bind(currentKey).first();
+      return json({ rev: current?.revision ?? 0 });
+    }
     const others = Object.keys(businessDefaults).filter(slot => slot !== business);
     const [row, ...otherRows] = await Promise.all([
       readCurrent(),

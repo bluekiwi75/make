@@ -158,6 +158,24 @@ function notify(message) {
   clearTimeout(toastTimer);
   toastTimer=setTimeout(()=>$("toast").textContent="",4500);
 }
+// 다른 사람(또는 마켓 수집)이 내용을 바꿨는지 30초마다 번호만 확인하고, 바뀌었으면 안내만 띄운다(자동으로 다시 불러오지 않음).
+async function checkRev(){
+  if(demo||!ready||busy||switching||document.hidden)return;
+  const target=business,known=rev;
+  try{
+    const response=await fetch("./api/state?business="+target+"&revOnly=1",{cache:"no-store"});
+    if(!response.ok)return;
+    const remote=await response.json();
+    if(busy||switching||target!==business||known!==rev)return;
+    if(Number.isInteger(remote.rev)&&remote.rev!==rev)$("stale").hidden=false;
+  }catch{}
+}
+setInterval(checkRev,30000);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)void checkRev();});
+$("stale-reload").addEventListener("click",async()=>{
+  if(busy||switching){notify("진행 중인 작업이 끝난 뒤 다시 눌러 주세요.");return;}
+  try{await load();notify("최신 내용을 불러왔습니다.");}catch(error){notify(error.message);}
+});
 async function load(target = business) {
   if(demo){
     store=demoStores[target];
@@ -169,6 +187,7 @@ async function load(target = business) {
     const payload=await response.json();
     store=payload.data;
     rev=payload.rev;
+    $("stale").hidden=true;
     names=payload.names;
   }
   if(target!==business){marketConnections={};marketLoaded=false;marketError="";}
@@ -260,9 +279,10 @@ async function commit(next, deletion, login, sendNewInvoices = false) {
       demoStores[business]=next;
     }else{
       const response=await fetch("./api/state?business="+business,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({rev,data:next,deletion,login})});
-      if(response.status===409){await load();throw Error("다른 기기에서 내용이 바뀌었습니다. 새로 불러온 목록을 확인한 뒤 다시 저장해 주세요.");}
+      if(response.status===409){await load();throw Error("다른 사람이 먼저 저장했습니다. 최신 내용을 불러왔으니 확인 후 저장을 한 번 더 눌러 주세요.");}
       if(!response.ok){const body=await response.json().catch(()=>({}));throw Error(body.error||"저장에 실패했습니다.");}
       rev=(await response.json()).rev;
+      $("stale").hidden=true;
     }
     store=next;
     if(next.businessName)names[business]=next.businessName;
