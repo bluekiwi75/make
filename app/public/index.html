@@ -13,19 +13,20 @@ const studio = new URLSearchParams(location.search).get('studio') || (() => { tr
 if (studio) try { localStorage.setItem('studiomate.studio', studio); } catch {}
 
 /* ---------- 로그인 / 가입 ---------- */
-function renderLogin() {
+async function renderLogin() {
+  let cfg = { signup: false }; try { cfg = await api('GET', '/auth/config'); } catch {}
   nav.hidden = true; app.replaceChildren();
   app.appendChild(el('h1', null, '스튜디오메이트'));
   const form = el('form'); form.style.cssText = 'display:flex;flex-direction:column;gap:12px';
   let signup = false;
   const phone = Object.assign(el('input'), { type: 'tel', id: 'phone', autocomplete: 'tel', placeholder: '010-0000-0000' });
   const name = Object.assign(el('input'), { id: 'name', autocomplete: 'name', placeholder: '이름' });
-  const code = Object.assign(el('input'), { id: 'code', inputMode: 'numeric', placeholder: '인증번호 6자리' });
+  const code = Object.assign(el('input'), { id: 'code', inputMode: 'numeric', maxLength: 6, autocomplete: 'one-time-code', placeholder: '인증번호 6자리' });
   const wrapName = el('label', null, '이름'); wrapName.append(name); wrapName.hidden = true;
   const l1 = el('label', null, '휴대폰 번호'); l1.append(phone);
   const l2 = el('label', null, '인증번호'); l2.append(code);
   const go = el('button', null, '로그인'); go.type = 'submit';
-  const sw = el('button', 'ghost', studio ? '처음이세요? 가입하기' : ''); sw.type = 'button'; sw.hidden = !studio;
+  const sw = el('button', 'ghost', '처음이세요? 가입하기'); sw.type = 'button'; sw.hidden = !(studio && cfg.signup);
   sw.onclick = () => { signup = !signup; wrapName.hidden = !signup; go.textContent = signup ? '가입하기' : '로그인'; sw.textContent = signup ? '이미 가입했어요' : '처음이세요? 가입하기'; };
   form.append(l1, wrapName, l2, go, sw);
   form.onsubmit = async (e) => {
@@ -37,7 +38,8 @@ function renderLogin() {
     } catch (err) { toast(err.message, 'bad'); } finally { go.disabled = false; }
   };
   app.append(form);
-  if (!studio) app.append(el('p', 'muted', '스튜디오에서 받은 링크로 들어와야 가입할 수 있어요.'));
+  app.append(el('p', 'muted', cfg.signup ? (studio ? '' : '스튜디오에서 받은 링크로 들어와야 가입할 수 있어요.')
+    : '스튜디오에서 받은 인증번호 6자리로 로그인하세요. 번호를 잃어버렸으면 스튜디오에 다시 요청하세요.'));
 }
 
 /* ---------- 수업 ---------- */

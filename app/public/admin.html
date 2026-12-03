@@ -7,13 +7,13 @@
 <script type="module">
 import { $, el, api, getToken, setToken, useKey, fmtTime, fmtDay, toast, baseCss } from './common.js';
 useKey('studiomate.admin');
-$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}';
+$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.panel{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}';
 const app = $('#app'), nav = $('#nav'); let tab = 'today';
 const local = (d) => { const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
 
 function login() {
   nav.hidden = true; app.replaceChildren(el('h1', null, '관리자 로그인'));
-  const f = el('form', 'f'); const phone = Object.assign(el('input'), { id: 'phone', type: 'tel' }), code = Object.assign(el('input'), { id: 'code', inputMode: 'numeric' });
+  const f = el('form', 'f'); const phone = Object.assign(el('input'), { id: 'phone', type: 'tel' }), code = Object.assign(el('input'), { id: 'code', inputMode: 'numeric', maxLength: 6, autocomplete: 'one-time-code' });
   const a = el('label', null, '휴대폰 번호'); a.append(phone); const b = el('label', null, '인증번호'); b.append(code);
   const go = el('button', null, '로그인'); go.type = 'submit'; f.append(a, b, go);
   f.onsubmit = async (e) => { e.preventDefault();
@@ -63,13 +63,35 @@ function addClass() {
   app.append(f);
 }
 
+function codeCard(name, code, expiresAt) {
+  const box = el('div', 'codecard'); box.setAttribute('role', 'status');
+  box.append(el('div', 'muted', `${name}님 로그인 인증번호`), el('div', 'code', code),
+    el('div', 'muted', `${new Date(expiresAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}까지 · 한 번만 사용 · 이 화면을 닫으면 다시 볼 수 없어요`));
+  const text = `[스튜디오메이트] 접속: ${location.origin}/  인증번호: ${code} (한 번만 사용)`;
+  const row = el('div', 'row'); const cp = el('button', 'ghost', '안내 문구 복사'); const ok = el('button', null, '전달했어요');
+  cp.onclick = async () => { try { await navigator.clipboard.writeText(text); toast('복사했어요'); } catch { toast(text); } };
+  ok.onclick = () => members(); row.append(cp, ok); box.append(row);
+  return box;
+}
+
 async function members() {
   app.replaceChildren(el('h1', null, '회원과 수강권'));
+  const reg = el('form', 'f panel'); reg.append(el('h2', null, '회원 등록'));
+  const rn = Object.assign(el('input'), { id: 'rname', required: true, autocomplete: 'off' });
+  const rp = Object.assign(el('input'), { id: 'rphone', type: 'tel', required: true, autocomplete: 'off', placeholder: '010-0000-0000' });
+  const l1 = el('label', null, '이름'); l1.append(rn); const l2 = el('label', null, '휴대폰 번호'); l2.append(rp);
+  const rg = el('button', null, '등록하고 인증번호 받기'); rg.type = 'submit'; reg.append(l1, l2, rg);
+  reg.onsubmit = async (e) => { e.preventDefault(); rg.disabled = true;
+    try { const r = await api('POST', '/admin/members', { name: rn.value, phone: rp.value });
+      app.replaceChildren(el('h1', null, '회원 등록 완료'), codeCard(r.member.name, r.code, r.expiresAt)); }
+    catch (err) { toast(err.message, 'bad'); rg.disabled = false; } };
+  app.append(reg);
+
   const { members: ms } = await api('GET', '/admin/members');
-  const link = el('p', 'muted', '가입 링크: '); const code = el('code', null, `${location.origin}/?studio=<스튜디오 ID>`); link.append(code); app.append(link);
-  if (!ms.length) return;
-  const f = el('form', 'f'); f.style.cssText = 'background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px';
-  const sel = el('select'); sel.id = 'gm'; for (const m of ms) sel.append(Object.assign(el('option', null, `${m.name} (${m.remaining}회)`), { value: m.id }));
+  const plain = ms.filter((m) => m.role === 'member');
+  if (!plain.length) return app.append(el('p', 'empty', '아직 등록한 회원이 없어요.'));
+  const f = el('form', 'f panel'); f.append(el('h2', null, '수강권 지급'));
+  const sel = el('select'); sel.id = 'gm'; for (const m of plain) sel.append(Object.assign(el('option', null, `${m.name} (${m.remaining}회)`), { value: m.id }));
   const mkl = (t, c) => { const l = el('label', null, t); l.append(c); f.append(l); return c; };
   mkl('회원', sel); const nm = mkl('수강권 이름', Object.assign(el('input'), { id: 'pname', value: '10회권', required: true }));
   const cnt = mkl('횟수', Object.assign(el('input'), { id: 'pcnt', type: 'number', min: 1, value: 10, required: true }));
@@ -79,8 +101,26 @@ async function members() {
     try { await api('POST', `/admin/members/${sel.value}/passes`, { name: nm.value, count: +cnt.value, expiresOn: ex.value }); toast('지급했어요'); members(); }
     catch (err) { toast(err.message, 'bad'); go.disabled = false; } };
   app.append(f);
-  for (const m of ms) { const c = el('div', 'card'); const mid = el('div'); mid.style.gridColumn = '1/3'; mid.append(el('div', 'nm', m.name), el('div', 'sub', m.phone));
-    c.append(mid, el('span', 'chip ' + (m.remaining ? '' : 'gray'), `${m.remaining}회`)); app.append(c); }
+
+  const STATUS = { pending: ['코드 대기', 'warn'], expired: ['코드 만료', 'bad'], none: ['', ''] };
+  for (const m of plain) {
+    const c = el('div', 'card'); const mid = el('div'); mid.style.gridColumn = '1/3';
+    const [label, cls] = m.codeStatus === 'none' && !m.lastLoginAt ? ['로그인 전', 'gray'] : STATUS[m.codeStatus];
+    mid.append(el('div', 'nm', m.name), el('div', 'sub', `${m.phone} · ${m.remaining}회`));
+    c.append(mid, label ? el('span', 'chip ' + cls, label) : el('span'));
+    const act = el('div', 'full'); act.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap';
+    const re = el('button', 'ghost', '인증번호 재발급'); act.append(re);
+    re.onclick = () => {
+      const yes = el('button', 'warn', '재발급'), no = el('button', 'ghost', '취소');
+      act.replaceChildren(el('span', 'muted', '이 회원의 기존 기기는 로그아웃돼요.'), yes, no);
+      no.onclick = () => members();
+      yes.onclick = async () => { yes.disabled = true;
+        try { const r = await api('POST', `/admin/members/${m.id}/login-code`, {});
+          app.replaceChildren(el('h1', null, '인증번호 재발급'), codeCard(m.name, r.code, r.expiresAt)); }
+        catch (err) { toast(err.message, 'bad'); yes.disabled = false; } };
+    };
+    c.append(act); app.append(c);
+  }
 }
 
 async function show() {

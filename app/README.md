@@ -7,17 +7,19 @@
 createdb studiomate && psql studiomate -f ../design/schema.sql
 npm install
 export DATABASE_URL=postgres://localhost/studiomate
-node src/seed.js "서교점" "관리자 이름" 010-1234-5678     # 스튜디오와 관리자 만들기, studioId 출력
-SECRET=$(openssl rand -hex 32) OTP_MODE=dev npm start    # http://localhost:3000
+export SECRET=$(openssl rand -hex 32)                     # 서버와 CLI가 같은 값을 써야 한다. 바꾸면 발급한 인증번호가 무효
+node src/seed.js "서교점" "관리자 이름" 010-1234-5678     # 스튜디오, 관리자, 관리자 첫 인증번호 출력
+AUTH_MODE=admin_code npm start                            # http://localhost:3000
 ```
-- 회원: `http://localhost:3000/?studio=<studioId>` 링크로 들어와 가입. 관리자: `/admin.html`.
-- `OTP_MODE=dev`이면 인증번호 `000000`을 받는다. **운영에 쓰면 안 된다.** 문자 발송 업체를 연동하기 전에는
-  `OTP_MODE`를 비워 두면 가입과 로그인이 `501`로 막힌다(`src/server.js`의 `checkCode`에 연동).
-- 운영에서는 `NODE_ENV=production`과 `SECRET`이 필요하다. HTTPS 뒤에서 실행할 것.
+- 관리자: `/admin.html`에서 전화번호와 출력된 인증번호로 로그인 → "회원" 탭에서 회원 등록 → 화면에 뜬 6자리를 회원에게 전달.
+- 회원: `/`에서 전화번호와 받은 인증번호로 로그인. 번호를 잃어버리면 관리자가 "인증번호 재발급"(기존 기기는 로그아웃).
+- 관리자 인증번호를 잃어버리면 서버에서 `node src/issue-code.js 010-1234-5678` (기존 로그인은 끊김).
+- `AUTH_MODE`: `off`(기본, 로그인 막힘) · `admin_code`(파일럿) · `sms`(업체 연동 후) · `dev`(개발용 `000000`, 운영에서는 시작 거부).
+- 운영에서는 `NODE_ENV=production`, `SECRET`, HTTPS가 필요하다. 프록시 뒤라면 `TRUST_PROXY=1`.
 
 ## 테스트
 ```bash
-npm test     # 임시 PostgreSQL 16을 띄워 API 11개 시나리오(동시 예약 포함) 실행. root 권한 필요(postgres 계정 사용)
+npm test     # 임시 PostgreSQL 16을 띄워 테스트 36개(예약, 부하·보안, 인증번호 로그인) 실행. root 권한 필요(postgres 계정 사용)
 ```
 
 ## 구조
@@ -26,4 +28,4 @@ npm test     # 임시 PostgreSQL 16을 띄워 API 11개 시나리오(동시 예�
 - `public/index.html` 회원 화면, `public/admin.html` 관리자 화면
 
 ## 아직 없는 것
-문자 인증 업체 연동, 푸시·문자 알림, 결제, 수강권 기록 화면, 캘린더 연동, 출석 체크.
+문자 인증 업체 연동(`src/codes.js`의 발급 경로를 그대로 쓰고 `POST /auth/code/request`만 추가), 푸시·문자 알림, 결제, 수강권 기록 화면, 캘린더 연동, 출석 체크.

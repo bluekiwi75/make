@@ -14,9 +14,30 @@ create table members (
   name       text not null,
   phone      text not null,
   role       text not null default 'member' check (role in ('member', 'admin')),
+  token_epoch   int not null default 0,      -- 올리면 이 회원의 기존 로그인(토큰)이 모두 끊긴다
+  last_login_at timestamptz,
   created_at timestamptz not null default now(),
   unique (studio_id, phone)
 );
+
+-- 로그인 인증번호. 관리자가 발급(channel='admin')하거나, 나중에 문자 업체로 발송(channel='sms').
+-- 평문은 저장하지 않는다: code_hash = HMAC-SHA256(SECRET, member_id || ':' || code)
+-- 행은 지우지 않아 발급·사용 이력이 된다.
+create table login_codes (
+  id              uuid primary key default gen_random_uuid(),
+  member_id       uuid not null references members(id),
+  code_hash       text not null,
+  channel         text not null check (channel in ('admin', 'sms')),
+  issued_by       uuid references members(id),
+  expires_at      timestamptz not null,
+  failed_attempts int not null default 0,
+  used_at         timestamptz,
+  revoked_at      timestamptz,
+  created_at      timestamptz not null default now()
+);
+-- 회원당 살아 있는 코드는 하나
+create unique index login_codes_one_active on login_codes (member_id)
+  where used_at is null and revoked_at is null;
 
 create table classes (
   id                    uuid primary key default gen_random_uuid(),

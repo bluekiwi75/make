@@ -4,33 +4,58 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { sign, verify, normalizePhone } from './auth.js';
 import { ApiError, toResponse } from './errors.js';
+import { issueCode, verifyCode } from './codes.js';
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css' };
 const TOKEN_DAYS = 30;
 
-export function createServer(pool, { secret, otpMode = 'off', tz = 'Asia/Seoul' } = {}) {
+// authMode: 'off'(로그인 막음) | 'dev'(000000, 개발용) | 'admin_code'(관리자가 발급한 코드) | 'sms'(업체 연동 후)
+// otpMode 는 예전 이름. otpMode:'dev' 는 authMode:'dev' 와 같다.
+export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'Asia/Seoul',
+  loginLimit = { max: 10, windowMs: 15 * 60e3 }, trustProxy = false } = {}) {
   if (!secret) throw new Error('secret is required');
+  const mode = authMode ?? (otpMode === 'dev' ? 'dev' : 'off');
+  if (!['off', 'dev', 'admin_code', 'sms'].includes(mode)) throw new Error(`unknown authMode ${mode}`);
+  const signupOpen = mode === 'dev';   // sms 연동 때 다시 연다
   const routes = [];
   const route = (method, pattern, handler, { auth = true, admin = false } = {}) =>
     routes.push({ method, re: new RegExp(`^${pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`), handler, auth, admin });
 
   const q = (sql, params) => pool.query(sql, params).then((r) => r.rows);
+  const tx = async (fn) => {
+    const c = await pool.connect();
+    try { await c.query('begin'); const r = await fn(c); await c.query('commit'); return r; }
+    catch (e) { await c.query('rollback').catch(() => {}); throw e; }
+    finally { c.release(); }
+  };
   const need = (cond) => { if (!cond) throw new ApiError('BAD_REQUEST'); };
   const isUuid = (s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s ?? '');
 
-  // 문자 인증: 업체 연동 전에는 otpMode='dev'에서만 000000 을 받는다.
-  function checkCode(code) {
-    if (otpMode !== 'dev') throw new ApiError('OTP_NOT_CONFIGURED');
-    if (code !== '000000') throw new ApiError('BAD_CODE');
-  }
-  const issue = (m) => sign({ sub: m.id, studio: m.studio_id, role: m.role,
+  const issue = (m) => sign({ sub: m.id, v: m.token_epoch ?? 0,
     exp: Math.floor(Date.now() / 1000) + TOKEN_DAYS * 86400 }, secret);
 
+  // IP별 로그인 실패 제한(프로세스 메모리). 서버 1대 기준.
+  const fails = new Map();
+  const tooMany = (ip) => {
+    const f = fails.get(ip); if (!f) return false;
+    if (Date.now() - f.since > loginLimit.windowMs) { fails.delete(ip); return false; }
+    return f.n >= loginLimit.max;
+  };
+  const failed = (ip) => {
+    const f = fails.get(ip);
+    if (!f || Date.now() - f.since > loginLimit.windowMs) fails.set(ip, { n: 1, since: Date.now() }); else f.n++;
+    if (fails.size > 10000) fails.clear();
+  };
+
   /* ---------- 인증 ---------- */
+  route('GET', '/auth/config', async () => ({ body: { mode, signup: signupOpen } }), { auth: false });
+
   route('POST', '/auth/signup', async ({ body }) => {
+    if (mode === 'off') throw new ApiError('OTP_NOT_CONFIGURED');
+    if (!signupOpen) throw new ApiError('SIGNUP_DISABLED');
     need(isUuid(body.studioId) && body.name?.trim() && body.phone);
-    checkCode(body.code);
+    if (body.code !== '000000') throw new ApiError('BAD_CODE');
     const phone = normalizePhone(body.phone);
     need(phone.length >= 9);
     const studio = await q('select id from studios where id = $1', [body.studioId]);
@@ -38,17 +63,29 @@ export function createServer(pool, { secret, otpMode = 'off', tz = 'Asia/Seoul' 
     const dup = await q('select 1 from members where studio_id = $1 and phone = $2', [body.studioId, phone]);
     if (dup.length) throw new ApiError('PHONE_TAKEN');
     const [m] = await q(`insert into members (studio_id, name, phone) values ($1, $2, $3)
-                         returning id, studio_id, role, name`, [body.studioId, body.name.trim(), phone]);
+                         returning id, studio_id, role, name, token_epoch`, [body.studioId, body.name.trim(), phone]);
     return { status: 201, body: { token: issue(m), name: m.name, role: m.role } };
   }, { auth: false });
 
-  route('POST', '/auth/login', async ({ body }) => {
+  route('POST', '/auth/login', async ({ body, ip }) => {
+    if (mode === 'off') throw new ApiError('OTP_NOT_CONFIGURED');
     need(body.phone);
-    checkCode(body.code);
-    const rows = await q('select id, studio_id, role, name from members where phone = $1 order by created_at limit 2',
-      [normalizePhone(body.phone)]);
-    if (!rows.length) throw new ApiError('NO_MEMBER');
-    return { body: { token: issue(rows[0]), name: rows[0].name, role: rows[0].role } };
+    const phone = normalizePhone(body.phone);
+    if (mode === 'dev') {
+      if (body.code !== '000000') throw new ApiError('BAD_CODE');
+      const rows = await q('select id, studio_id, role, name, token_epoch from members where phone = $1 order by created_at limit 1', [phone]);
+      if (!rows.length) throw new ApiError('NO_MEMBER');
+      return { body: { token: issue(rows[0]), name: rows[0].name, role: rows[0].role } };
+    }
+    // admin_code, sms: 없는 번호, 틀림, 만료, 사용됨을 모두 같은 응답으로
+    if (tooMany(ip)) throw new ApiError('TOO_MANY_ATTEMPTS');
+    const m = await verifyCode(pool, secret, { phone, code: String(body.code ?? '') });
+    if (!m) {
+      failed(ip);
+      console.warn(`login failed phone=*${phone.slice(-4)} ip=${ip}`);
+      throw new ApiError('BAD_CODE');
+    }
+    return { body: { token: issue(m), name: m.name, role: m.role } };
   }, { auth: false });
 
   /* ---------- 회원 ---------- */
@@ -175,10 +212,45 @@ export function createServer(pool, { secret, otpMode = 'off', tz = 'Asia/Seoul' 
   }, A);
 
   route('GET', '/admin/members', async ({ user }) => {
-    const rows = await q(`select m.id, m.name, m.phone, m.role, coalesce(sum(b.remaining), 0)::int as remaining
-                          from members m left join pass_balance b on b.member_id = m.id and b.expires_on >= current_date
-                          where m.studio_id = $1 group by m.id order by m.name`, [user.studio]);
-    return { body: { members: rows } };
+    const rows = await q(`
+      select m.id, m.name, m.phone, m.role, m.last_login_at,
+             coalesce((select sum(b.remaining) from pass_balance b where b.member_id = m.id and b.expires_on >= current_date), 0)::int as remaining,
+             (select case when lc.used_at is not null then 'none'
+                          when lc.revoked_at is null and lc.expires_at > now() then 'pending'
+                          else 'expired' end
+              from login_codes lc where lc.member_id = m.id order by lc.created_at desc limit 1) as code_status
+      from members m where m.studio_id = $1 order by m.name`, [user.studio]);
+    return { body: { members: rows.map((r) => ({ id: r.id, name: r.name, phone: r.phone, role: r.role,
+      remaining: r.remaining, codeStatus: r.code_status ?? 'none', lastLoginAt: r.last_login_at })) } };
+  }, A);
+
+  // 회원 등록과 첫 인증번호 발급. 코드는 이 응답에만 나간다.
+  route('POST', '/admin/members', async ({ user, body }) => {
+    need(body.name?.trim() && body.phone);
+    const phone = normalizePhone(body.phone);
+    need(phone.length >= 9 && phone.length <= 15);
+    return tx(async (c) => {
+      const dup = await c.query('select 1 from members where studio_id = $1 and phone = $2', [user.studio, phone]);
+      if (dup.rowCount) throw new ApiError('PHONE_TAKEN');
+      const { rows: [m] } = await c.query(`insert into members (studio_id, name, phone) values ($1, $2, $3)
+                                           returning id, name, phone`, [user.studio, body.name.trim(), phone]);
+      const { code, expiresAt } = await issueCode(c, secret, { memberId: m.id, issuedBy: user.sub, revokeSessions: false });
+      return { status: 201, body: { member: m, code, expiresAt } };
+    });
+  }, A);
+
+  // 인증번호 재발급. 기본으로 이 회원의 기존 로그인도 끊는다(폰 분실 대비).
+  route('POST', '/admin/members/:id/login-code', async ({ user, params, body }) => {
+    need(isUuid(params.id));
+    return tx(async (c) => {
+      const { rows: [m] } = await c.query('select id, role from members where id = $1 and studio_id = $2 for update',
+        [params.id, user.studio]);
+      if (!m) throw new ApiError('NOT_FOUND');
+      if (m.role !== 'member') throw new ApiError('ADMIN_CODE_VIA_CLI');
+      const { code, expiresAt } = await issueCode(c, secret, { memberId: m.id, issuedBy: user.sub,
+        revokeSessions: body.revokeSessions !== false });
+      return { status: 201, body: { code, expiresAt } };
+    });
   }, A);
 
   route('POST', '/admin/members/:id/passes', async ({ user, params, body }) => {
@@ -223,8 +295,11 @@ export function createServer(pool, { secret, otpMode = 'off', tz = 'Asia/Seoul' 
       }
       let user = null;
       if (rt.auth) {
-        user = verify((req.headers.authorization || '').replace(/^Bearer /, ''), secret);
-        if (!user) throw new ApiError('UNAUTHORIZED');
+        const t = verify((req.headers.authorization || '').replace(/^Bearer /, ''), secret);
+        if (!t || !isUuid(t.sub)) throw new ApiError('UNAUTHORIZED');
+        const [m] = await q('select studio_id, role, token_epoch from members where id = $1', [t.sub]);
+        if (!m || m.token_epoch !== (t.v ?? 0)) throw new ApiError('UNAUTHORIZED');
+        user = { sub: t.sub, studio: m.studio_id, role: m.role };
         if (rt.admin && user.role !== 'admin') throw new ApiError('FORBIDDEN');
       }
       let body = {};
@@ -233,8 +308,10 @@ export function createServer(pool, { secret, otpMode = 'off', tz = 'Asia/Seoul' 
         try { body = raw ? JSON.parse(raw) : {}; } catch { throw new ApiError('BAD_REQUEST'); }
         if (body === null || typeof body !== 'object') throw new ApiError('BAD_REQUEST');
       }
+      const ip = (trustProxy && String(req.headers['x-forwarded-for'] || '').split(',').pop().trim())
+        || req.socket.remoteAddress || '';
       const out = await rt.handler({ user, body, params: rt.re.exec(url.pathname).groups ?? {},
-        query: url.searchParams, headers: req.headers });
+        query: url.searchParams, headers: req.headers, ip });
       send(out.status ?? 200, out.body);
     } catch (e) {
       const r = toResponse(e);

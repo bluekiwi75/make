@@ -34,6 +34,7 @@ export const baseCss = `
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0c1514;--surface:#142120;--fg:#e4f0ee;--muted:#9bb2af;--line:#25403d;--accent:#4fd1c0;--accent-soft:#12403b;--warn:#f0b35c;--warn-soft:#3b2a10;--bad:#ff8d85;--bad-soft:#42201d;color-scheme:dark}}
 :root[data-theme="dark"]{--bg:#0c1514;--surface:#142120;--fg:#e4f0ee;--muted:#9bb2af;--line:#25403d;--accent:#4fd1c0;--accent-soft:#12403b;--warn:#f0b35c;--warn-soft:#3b2a10;--bad:#ff8d85;--bad-soft:#42201d;color-scheme:dark}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--fg);font:400 15px/1.55 "Noto Sans KR",system-ui,sans-serif;padding-bottom:84px}
 .wrap{max-width:520px;margin:0 auto;padding:16px max(16px,env(safe-area-inset-right)) 16px max(16px,env(safe-area-inset-left));display:flex;flex-direction:column;gap:12px}
 h1{font-size:20px;margin:0}h2{font-size:16px;margin:0}

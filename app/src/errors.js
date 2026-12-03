@@ -13,7 +13,10 @@ export const ERRORS = {
   NOT_FOUND:             [404, '찾을 수 없어요'],
   CAPACITY_BELOW_CONFIRMED: [409, '확정된 인원보다 정원을 줄일 수 없어요'],
   OTP_NOT_CONFIGURED:    [501, '문자 인증이 아직 설정되지 않았어요'],
-  BAD_CODE:              [401, '인증번호가 맞지 않아요'],
+  BAD_CODE:              [401, '인증번호가 맞지 않거나 만료됐어요. 스튜디오에 다시 요청해 주세요'],
+  SIGNUP_DISABLED:       [403, '스튜디오에서 등록한 뒤 받은 인증번호로 로그인해 주세요'],
+  TOO_MANY_ATTEMPTS:     [429, '시도가 너무 많아요. 잠시 후 다시 해 주세요'],
+  ADMIN_CODE_VIA_CLI:    [403, '관리자 인증번호는 운영자에게 요청해 주세요'],
   PHONE_TAKEN:           [409, '이미 가입된 번호예요'],
   NO_MEMBER:             [404, '가입된 번호가 아니에요'],
 };
@@ -23,7 +26,7 @@ export class ApiError extends Error {
 }
 
 export function toResponse(err) {
-  const code = ERRORS[err?.message] ? err.message : (ERRORS[err?.code] ? err.code : null);
+  const code = ERRORS[err?.message] ? err.message : null;
   if (code) return { status: ERRORS[code][0], body: { code, message: ERRORS[code][1], ...(err.extra || {}) } };
   return { status: 500, body: { code: 'INTERNAL', message: '잠시 후 다시 시도해 주세요' } };
 }

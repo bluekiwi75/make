@@ -9,10 +9,26 @@
 - 정원 판정은 수업 행 잠금(`SELECT ... FOR UPDATE`)으로 한 줄로 세운다. MVP 규모(스튜디오 1~10곳)에서는 Redis 캐시 없이 DB만으로 충분하다. 스튜디오가 늘어 오픈 시각 응답이 느려지면 그때 캐시를 붙인다.
 
 ## 인증
+`AUTH_MODE`로 방식을 고른다.
+
+| 모드 | 로그인 | 가입 | 용도 |
+|---|---|---|---|
+| `off` | 501 | 501 | 기본값. 점검 중 로그인 막기 |
+| `admin_code` | 관리자가 발급한 6자리 코드 | 막힘(관리자가 등록) | **파일럿.** 문자 업체 없이 운영 |
+| `sms` | 문자로 받은 코드 | 다시 열 예정 | 업체 연동 후 |
+| `dev` | `000000` | 열림 | 개발 전용. 운영(`NODE_ENV=production`)에서는 서버가 시작을 거부 |
+
 | 메서드 | 경로 | 설명 |
 |---|---|---|
-| POST | `/auth/signup` | `{studioId, name, phone, code}` 휴대폰 인증 후 가입 |
-| POST | `/auth/login` | `{phone, code}` → `{token}` |
+| GET | `/auth/config` | `{mode, signup}` 로그인 화면이 가입 링크를 보일지 정함 |
+| POST | `/auth/login` | `{phone, code}` → `{token, name, role}` |
+| POST | `/auth/signup` | `dev`에서만. `admin_code`에서는 403 `SIGNUP_DISABLED` |
+
+- 코드: 숫자 6자리, 24시간 유효, 1회용, 5번 틀리면 폐기. DB에는 `HMAC(SECRET, member_id:code)`만 저장한다(`login_codes`).
+- 없는 번호, 틀림, 만료, 사용됨은 모두 같은 응답(401 `BAD_CODE`)이다. 가입 여부를 알아낼 수 없게 하기 위해서다.
+- IP별로 15분에 10번 실패하면 429 `TOO_MANY_ATTEMPTS`. 프록시 뒤에서는 `TRUST_PROXY=1`.
+- 같은 번호가 여러 스튜디오에 있으면 코드가 맞는 쪽 회원으로 로그인된다.
+- 토큰(30일)에는 `token_epoch`가 들어 있다. 요청마다 DB의 역할·스튜디오·epoch를 확인하므로, 재발급(epoch+1)하면 기존 기기는 바로 로그아웃되고 역할 변경도 즉시 반영된다.
 
 이후 모든 요청은 `Authorization: Bearer <token>`. `role`이 `admin`인 회원만 `/admin/*` 사용.
 
@@ -49,7 +65,9 @@
 | POST | `/admin/members/{id}/passes` | `{name, count, expiresOn}` 수강권 지급 (`grant_pass`) |
 | DELETE | `/admin/reservations/{id}` | 관리자 취소. 항상 환급 (`p_force = true`) |
 | GET | `/admin/classes/{id}/reservations` | 수업 명단(확정, 대기) |
-| GET | `/admin/members` | 회원 목록과 남은 횟수 |
+| GET | `/admin/members` | 회원 목록, 남은 횟수, `codeStatus`(none·pending·expired), `lastLoginAt` |
+| POST | `/admin/members` | `{name, phone}` 회원 등록 → `{member, code, expiresAt}`. 코드는 이 응답에만 나간다 |
+| POST | `/admin/members/{id}/login-code` | 인증번호 재발급 → `{code, expiresAt}`. 기본으로 기존 로그인을 끊는다(`revokeSessions:false`로 유지). 관리자 계정은 403, CLI로만 |
 
 정원을 늘리면(`PATCH`) `fill_open_seats()`가 대기자를 순서대로 승급한다. 확정 인원보다 줄이면 `CAPACITY_BELOW_CONFIRMED`(409).
 
