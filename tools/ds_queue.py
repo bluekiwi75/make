@@ -1448,7 +1448,7 @@ class H(BaseHTTPRequestHandler):
         if wait:
             self._limit = key.split(':', 1)[0]      # 요청 기록 한 줄에 통 종류만(ip·ipm·m·pvip…). IP·회원 번호는 남기지 않음(D43)
             raise HTTPErr(429, '%s이 너무 잦습니다. %d초 뒤에 다시 시도하세요' % (what, wait), headers=[('Retry-After', str(wait))],
-                          code='rate_limited', retry_after=wait)
+                          code='rate_limited', retry_after=wait, bucket=self._limit)
 
     def recheck_extra(self):
         return {'recheck_url': CFG['recheck_url']} if CFG['recheck_url'] else {}
