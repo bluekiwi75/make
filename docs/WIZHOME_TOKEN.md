@@ -143,4 +143,16 @@ def ds_token(member_no, tier, tier_exp=None):
 - 다운로드 확인 화면·다운로드·화면의 재발급 단추(`/d/…`, 로그인 회원): 회원별 `DS_RATE_DOWNLOAD_PER_MIN`(30) + IP 상한 `DS_RATE_DOWNLOAD_IP_PER_MIN`(600). 비로그인은 일반 IP 한도.
 - 틀린 다운로드 링크(서명 틀림·남의 작업 링크): IP별 `DS_RATE_DOWNLOAD_FAIL_IP_PER_MIN`(10), 회원별 `DS_RATE_DOWNLOAD_FAIL_PER_MIN`(5). 넘으면 그 IP(또는 회원)의 `/d/` 요청을 링크를 보기 전에 잠시 429. 서명·로그인·본인 확인·횟수 제한은 그대로.
 - 작업 상태·미리보기 상태·미리보기 그림·내 작업 목록(로그인 회원): IP 상한 `DS_RATE_STATUS_IP_PER_MIN`(600) + 회원별 한도(`DS_RATE_STATUS_PER_MIN` 120, 목록 `DS_RATE_JOBS_LIST_PER_MIN` 30).
-- 그 밖(로그인 넘겨받기, `/api/me`, 미리보기 요청, 발급 접수, 저장 등)은 일반 IP 한도 `DS_RATE_IP_PER_MIN`(60)을 나눠 씁니다. 회원이 많은 사무실이 있으면 이 값을 올리는 것을 검토하세요(숫자는 `docs/notes/wave7-Q.md`).
+- 그 밖의 일반 요청은 **로그인 여부로 두 통**을 씁니다(D43, wave8):
+
+  | 누가 | 통 | 설정(기본값 = 첫 공개 운영 값) |
+  |---|---|---|
+  | 비로그인(유효한 세션 없음: 로그인 넘겨받기, `/api/config`, 서명이 틀리거나 만료된 쿠키, 작업기 인증 실패 등) | IP별 `ip:` | `DS_RATE_IP_PER_MIN` **60** |
+  | 로그인 회원의 일반 요청(`/api/me`, 미리보기 요청, 발급 접수, 저장, 템플릿 JSON, 알림 등) | IP별 회원용 상한 `ipm:` + 회원별 `m:` | `DS_RATE_IP_MEMBER_PER_MIN` **600**, `DS_RATE_MEMBER_PER_MIN` 60 |
+  | 관리자 세션(`ds_admin`)만 있는 `/admin` 화면 | IP별 `admip:` | `DS_RATE_ADMIN_IP_PER_MIN` 120 (관리자 로그인 시도는 따로 `DS_ADMIN_LOGIN_PER_MIN` 5) |
+  | 미리보기 요청(위에 더해) | IP별 `pvip:`, 회원별 `pv:` | `DS_RATE_PREVIEW_IP_PER_MIN` 30, `DS_RATE_PREVIEW_PER_MIN` 10 |
+
+  로그인 회원의 요청은 비로그인 통을 줄이지 않고, 비로그인 요청은 회원용 통을 쓰지 않습니다. 넓은 통(600)은 서명된 세션 쿠키가 있어야 쓰므로 로그인 토큰·다운로드 링크·작업기 토큰 대입은 전부 비로그인 통(60) 또는 더 좁은 실패 통에 남습니다. 발급·미리보기·템플릿 등 종류별 회원 한도는 그대로입니다.
+- 429가 나면 대기열의 요청 기록 한 줄 끝에 통 종류가 붙습니다(예: `"GET /api/me" 429 limit=ipm`). IP·회원 번호는 새로 남기지 않습니다. 운영에서 `limit=ipm`이 같은 날 되풀이되면 그 사무실의 인원을 보고 `DS_RATE_IP_MEMBER_PER_MIN`을 올리세요(D43 5번: 1,200까지 `[추측]`).
+- 측정(가짜 렌더, 같은 IP, `--preview --editor-calls`): 회원 20명 접수 100%, 429는 미리보기 요청 6건(1.2%)뿐 / 회원 50명 접수 100%, 429는 미리보기 요청 64건뿐(`docs/notes/wave8-Q.md`).
+- **이 표의 IP 한도는 모두 `DS_TRUST_PROXY`가 배포 구조에 맞을 때만 뜻이 있습니다.** nginx 뒤인데 0이면 600도 사이트 전체가 나눠 씁니다.

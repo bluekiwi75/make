@@ -30,6 +30,11 @@ editable.json 형식
   - align: 렌더가 원래 글자 상자의 왼쪽 끝/가운데/오른쪽 끝을 고정점으로 새 글자를 놓는다(render_job source.text_align).
   - max_chars: 칸별 글자 수 한도(줄바꿈 제외). 접수 검증(ds_spec.validate)이 카탈로그 text_fields로 막는다.
   - 승인(approve)은 check 오류가 없을 때만 되고, 승인 뒤 칸 설정이나 변환기 목록이 바뀌면 승인이 무효가 된다(approved_fp).
+  - font: 원본 글꼴 이름(변환기가 채움). check(D39·A48): 편집으로 연 칸이 대응표(ds-editor/fonts.json)에 없거나 서버에 없어
+    대체 글꼴로 그려지면 언제나 오류, 라이선스 미확인(license_checked=false) 글꼴이면 DS_FONT_LICENSE_STRICT=1(운영)에서 오류·0(개발)에서
+    경고, 확인된 글꼴인데 대응표에 license_checked_at·license_source가 없으면 경고. 승인·공개(make_catalog)도 같은 판정을 따른다.
+  - preview --original(A46): 원래 글자를 그대로 다시 넣은 렌더와 편집 없는 렌더를 비교(칸 상자·페이지의 다른 화소, DS_COMPARE_*).
+  - snapshot(A46): 승인 템플릿의 시험 그림을 일괄로 만들고 이전 폴더와 비교(렌더 수정 뒤 재승인할 것만 고르기, D36 재승인 수동 2).
 
 원본 파일은 읽기만 한다(add, preview는 원본을 열고, init은 결과폴더의 layers JSON만 읽는다).
 """

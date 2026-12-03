@@ -53,6 +53,10 @@ catalog.json: 상품 번호 -> 원본 파일. 웹에서 온 요청은 파일 경
   작업기는 시작할 때 ds_config로 같은 설정을 읽어 DS_ICC가 없거나, 파일이 없거나 읽을 수 없거나, CMYK 프로파일이
   아니면 작업을 하나도 가져오지 않고 그 이유를 알리며 끝난다(회원 작업을 실패로 만들지 않게).
   시험용 DS_ALLOW_NO_ICC=1이면 경고만 한다.
+  D39(A48): 글꼴 대응표의 라이선스 미확인 글꼴 수와 DS_FONT_LICENSE_STRICT 값을 한 줄로 남긴다(시작을 막지는 않음).
+  D34(A43): DS_OVERLAP_ACTION이 warn(또는 off)이면 run 시작 때 GET /api/config의 preview.required를 읽어, 참이 아니면
+  (거짓, 404·키 없음 등 값을 알려 주지 않는 옛 서버 포함) 작업을 하나도 가져오지 않고 끝난다. 서버에 닿지 못하면 3번 묻고 끝낸다.
+  쉬는 동안 한 시간마다 다시 확인해 서버가 필수를 끄면 끝난다(systemd가 다시 띄우면 시작 점검에서 다시 멈춤).
 """
 import argparse, datetime, hashlib, http.client, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request

@@ -432,11 +432,13 @@ def read_list(path):
     -> 고유 항목 목록(순서 유지)"""
     out, seen = [], set()
     with open(path, encoding='utf-8-sig') as f:
-        for i, line in enumerate(f):
+        first = True
+        for line in f:
             v = line.strip()
             if not v or v.startswith('#'): continue
             if ',' in v and not os.path.exists(v): v = next(csv.reader([v]))[0].strip()
-            if i == 0 and v.lower() in ('상품번호', '상품 번호', 'product_id', 'path', '경로'): continue
+            head, first = first, False
+            if head and v.lower() in ('상품번호', '상품 번호', 'product_id', 'path', '경로'): continue
             v = unicodedata.normalize('NFC', v)
             if v and v not in seen:
                 seen.add(v); out.append(v)

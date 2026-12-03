@@ -171,7 +171,7 @@ def targets(a):
         with open(p, 'rb') as f:
             job = ds_spec.parse_json(f.read())
         if not isinstance(job, dict) or 'source' not in job:
-            raise SystemExit('작업 명세 형식 오류: %s' % p)
+            raise ValueError('작업 명세 형식 오류: %s' % p)
         job = dict(job, source={k: v for k, v in job['source'].items() if k != 'pdfx'})
         out.append((os.path.splitext(os.path.basename(p))[0], job))
     if a.catalog:
@@ -180,9 +180,12 @@ def targets(a):
         pids = list(a.products or [])
         if a.approved:
             if not a.editable:
-                raise SystemExit('--approved에는 --editable editable.json이 필요합니다')
+                raise ValueError('--approved에는 --editable editable.json이 필요합니다')
             import ds_editable
-            d = ds_editable.load(a.editable, must_exist=True)
+            try:
+                d = ds_editable.load(a.editable, must_exist=True)
+            except ds_editable.EditableError as e:
+                raise ValueError('편집 칸 파일: %s' % e)
             pids += [pid for pid, p in sorted(d['products'].items()) if ds_editable.published(p) is not None and pid not in pids]
         for pid in pids:
             if pid not in cat:
