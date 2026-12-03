@@ -14,7 +14,7 @@
 import hashlib, json, math, os, re, sys
 
 # 렌더 결과가 바뀌는 수정을 하면 올립니다. meta.json에 기록되어 어떤 코드로 만든 파일인지 추적합니다.
-RENDER_VERSION = '2026.12.5'
+RENDER_VERSION = '2026.12.6'
 
 # (기본값, 설명) — 설명은 README 표와 `ds_config.py` 출력에 씁니다.
 DEFAULTS = {

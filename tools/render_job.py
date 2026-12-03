@@ -1319,6 +1319,36 @@ def to_cmyk(src, dst, icc=None, outline=True, compat='1.6', timeout=300, flatten
     sh(cmd + ['-sOutputFile=' + dst, src], timeout=timeout)
 
 
+def set_page_blend_cmyk(pdf):
+    """투명도를 유지한 결과 PDF의 페이지 투명 그룹에 혼합 색공간 DeviceCMYK를 적는다(wave10).
+    PDF 규약상 그룹에 /CS가 없으면 혼합 색공간은 그리는 장치의 것이어서, 화면 렌더러(RGB)는 RGB에서 겹침을 계산하고
+    CMYK 장치(평탄화·출력)는 CMYK에서 계산한다. 원본 AI의 페이지 그룹(/CS /DeviceCMYK)은 Ghostscript pdfwrite가 지운다.
+    안쪽 그룹(/CS 없음)은 페이지 그룹의 혼합 색공간을 물려받는다. 이미 /CS가 있으면 그대로 둔다.
+    -> 기록용 문자열('DeviceCMYK(추가)' | '그대로: …')"""
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import BooleanObject, DictionaryObject, NameObject
+    r = PdfReader(pdf)
+    p = r.pages[0]
+    g = p.get('/Group')
+    g = g.get_object() if g is not None else None
+    if g is not None and g.get('/CS') is not None:
+        cs = g.get('/CS')
+        return '그대로: %s' % (str(cs) if not isinstance(cs, list) else str(cs[0]))
+    w = PdfWriter(clone_from=r)
+    wp = w.pages[0]
+    ng = DictionaryObject({NameObject('/Type'): NameObject('/Group'), NameObject('/S'): NameObject('/Transparency'),
+                           NameObject('/I'): BooleanObject(False), NameObject('/K'): BooleanObject(False)})
+    if g is not None:
+        for k, v in g.items(): ng[NameObject(k)] = v
+    ng[NameObject('/CS')] = NameObject('/DeviceCMYK')
+    wp[NameObject('/Group')] = w._add_object(ng)
+    w.pdf_header = r.pdf_header             # Ghostscript가 쓴 판 그대로
+    tmp = pdf + '.tmp'
+    with open(tmp, 'wb') as f: w.write(f)
+    os.replace(tmp, pdf)
+    return 'DeviceCMYK(추가)'
+
+
 def _walk_images(pdf_writer_or_page):
     """페이지 자원(몇 겹의 Form 안까지)의 그림 XObject 목록 -> [(자원 사전, 이름, 그림 객체)]"""
     out, seen = [], set()
@@ -1964,6 +1994,10 @@ def main():
             else:
                 flat = None             # 쓰이지 않는 투명도 자원만 있었던 경우: Ghostscript가 평탄화하지 않음
             transp = 'flattened' if flat else ('kept' if ff['trans'] else 'none')
+            if transp == 'kept':
+                # wave10: Ghostscript pdfwrite는 투명 그룹의 혼합 색공간(/CS)을 지우고 페이지 그룹도 쓰지 않는다 -> 화면(RGB) 렌더러가
+                # RGB에서 겹침을 계산해 평탄화본(CMYK에서 계산)보다 어둡게 보인다. 출력이 CMYK이므로 페이지 그룹에 CMYK를 적는다.
+                extra['blend_cs'] = set_page_blend_cmyk(final)
             extra.update({'pdfx_setting': plan['setting'], 'pdfx_mode': plan['mode'], 'pdfx_why': plan['why'],
                           'pdf_version': ff['version'], 'transparency': transp, 'vector_kept': not flat})
             large_out = max(out_mm) >= cfg['large_long_mm']

@@ -11,7 +11,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # 편집기 실서버 시험은 서버 기본값대로 그림 권리 확인을 켠다(test_queue_lib.QServer는 다른 시험을 위해 끔: wave5-Q).
 # 상태 조회 간격 힌트는 시험 시간을 줄이려고 1초로.
-EDITOR_ENV = {'DS_REQUIRE_RIGHTS_ACK': 1, 'DS_POLL_RENDERING_SEC': 1, 'DS_POLL_QUEUED_SEC': 1, 'DS_POLL_PER_AHEAD_SEC': 0}
+# wave9: 약관 판이 비어 있으면 서버가 terms.ready=false를 알려 편집기가 "약관 준비 중"으로 발급을 막으므로(D40),
+# 발급까지 가는 시험은 확정 형식의 판(시험용 이름)을 준다. 편집기는 config.js의 draft-0 대신 이 판을 보내야 한다.
+TERMS_V, RIGHTS_V = 'T-2027-01', 'R-2027-01'
+EDITOR_ENV = {'DS_REQUIRE_RIGHTS_ACK': 1, 'DS_POLL_RENDERING_SEC': 1, 'DS_POLL_QUEUED_SEC': 1, 'DS_POLL_PER_AHEAD_SEC': 0,
+              'DS_TERMS_VERSION': TERMS_V, 'DS_RIGHTS_TERMS_VERSION': RIGHTS_V}
 
 
 def start_queue(tmp_path, **env):
@@ -187,7 +191,7 @@ def test_real_upload_issue_download(browser, tmp_path):
         pg.wait_for_function("document.querySelector('#tpl-fields li[data-name=\"Layer 4\"] .msg.err')", timeout=8000)
         assert '서버가 그림을 받지 않았습니다' in slot_msg(pg) and '(400)' in slot_msg(pg)
         rs = m.jreq('GET', '/api/rights').json()                                  # 권리 확인이 실제 서버에 기록됨(POST /api/rights)
-        assert rs['required'] is True and rs['acked'] is True and rs['acked_version'] == 'draft-0'
+        assert rs['required'] is True and rs['acked'] is True and rs['acked_version'] == RIGHTS_V
         # 정상 PNG
         pick_image(pg, 'ok.png', png_bytes(900, 1400, (20, 140, 90)), rights=False)
         pg.wait_for_function('window.__ds.getEdits().images.length === 1', timeout=10000)
@@ -210,7 +214,7 @@ def test_real_upload_issue_download(browser, tmp_path):
         assert job['id'] == jid
         assert job['edits']['images'] == [{'name': 'Layer 4', 'asset_id': aid}]
         assert job['edits']['texts'] == [{'name': 'summer', 'text': 'REAL'}]
-        assert job['print'] == {'bleed_mm': 2, 'marks': False} and job['size'] == {'w_mm': 254} and job['terms_version'] == 'draft-0'
+        assert job['print'] == {'bleed_mm': 2, 'marks': False} and job['size'] == {'w_mm': 254} and job['terms_version'] == TERMS_V
         assert job.get('design_id') == did
         pg.wait_for_function("document.getElementById('job-state').textContent === '만드는 중'", timeout=8000)
         assert q.upload(jid, ql.fake_pdf()).status == 200
@@ -363,3 +367,43 @@ def test_real_preview_overlaps_ack(browser, tmp_path):
         assert not pg.errors
     finally:
         c.close(); st.close(); q.stop()
+
+
+def test_real_terms_not_ready_preview_left_and_429(browser, tmp_path):
+    """wave9(D40·D43): 약관 판이 빈 실제 서버 -> terms.ready=false -> "약관 준비 중"(발급 단추 없음), 미리보기는 그대로.
+    me.preview.day_left·day_limit 표시, 미리보기 IP 한도(분당 1) 429 -> Retry-After 초 표시, 자동 재시도 없음"""
+    q = start_queue(tmp_path, DS_TERMS_VERSION='', DS_RIGHTS_TERMS_VERSION='', DS_PREVIEW_DAY_MAX=5, DS_RATE_PREVIEW_IP_PER_MIN=1)
+    st = Stub(api=True, upstream=q.port)
+    try:
+        m = q.login('2006', 'premium')
+        me = m.jreq('GET', '/api/me').json()
+        assert me['terms']['ready'] is False and me['preview']['day_left'] == 5 and me['preview']['day_limit'] == 5
+        c = member_ctx(browser, st, m, FAST)
+        pg = c.page('?product=' + PID)
+        assert pg.is_hidden('#issue') and pg.is_visible('#terms-wait')
+        pg.click('#terms-wait')
+        pg.wait_for_function("document.getElementById('iss-form').dataset.ready === '1'", timeout=8000)
+        assert pg.is_hidden('#iss-submit') and '약관 준비 중' in pg.inner_text('#iss-tier')
+        assert '오늘 남은 미리보기 5회 / 하루 5회' in pg.inner_text('#pv-status')
+        pg.click('#pv-start')
+        pg.wait_for_function("document.getElementById('iss-pv').dataset.state !== 'requesting'", timeout=8000)
+        fulfill_preview(q)
+        pg.wait_for_function("document.getElementById('iss-pv').dataset.state === 'ready'", timeout=10000)
+        assert '오늘 남은 미리보기 4회 / 하루 5회' in pg.inner_text('#pv-status')
+        pg.click('#iss-close')
+        fill_field(pg, 'dream', 'RATE')
+        pg.click('#terms-wait')
+        pg.wait_for_function("document.getElementById('iss-form').dataset.ready === '1'", timeout=8000)
+        pg.click('#pv-start')
+        pg.wait_for_function("document.getElementById('iss-pv').dataset.state === 'limited'", timeout=8000)
+        t = pg.inner_text('#pv-status')
+        assert '(429)' in t and ('초 뒤에 다시 시도할 수 있습니다' in t or '무렵' in t), t
+        assert pg.is_disabled('#pv-start') and pg.locator('#pv-actions button').is_disabled()
+        shot(pg, 'real-preview-429')
+        pg.wait_for_timeout(1500)
+        assert len([x for x in st.calls('POST') if x[2] == '/api/previews']) == 2      # 자동 재시도 없음
+        assert not [x for x in st.calls('POST') if x[2] == '/api/jobs']
+        assert not pg.errors
+        c.close()
+    finally:
+        st.close(); q.stop()

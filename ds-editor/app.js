@@ -2676,6 +2676,7 @@
     if (!pv) return;
     clearTimeout(pv.timer); pv.timer = null;
     clearInterval(pv.tick); pv.tick = null;
+    clearInterval(pv.rtick); pv.rtick = null;
   }
   function pvReset() {
     pvStop();
@@ -2701,7 +2702,22 @@
   }
   function pvDayLeft() {
     var mp = srv.me && srv.me.preview;
-    return mp && typeof mp === 'object' && typeof mp.day_left === 'number' && isFinite(mp.day_left) ? mp.day_left : null;
+    return mp && typeof mp === 'object' && typeof mp.day_left === 'number' && isFinite(mp.day_left) ? Math.max(0, mp.day_left) : null;
+  }
+  /* 이 회원의 하루 미리보기 한도(wave8-Q: /api/me preview.day_limit, 등급별). 없으면(옛 서버·한도 없음) null */
+  function pvDayLimit() {
+    var mp = srv.me && srv.me.preview;
+    return mp && typeof mp === 'object' && typeof mp.day_limit === 'number' && isFinite(mp.day_limit) && mp.day_limit > 0 ? mp.day_limit : null;
+  }
+  function pvDayText() {
+    var left = pvDayLeft(), lim = pvDayLimit();
+    return left == null ? '' : '오늘 남은 미리보기 ' + left + '회' + (lim != null ? ' / 하루 ' + lim + '회' : '');
+  }
+  /* 오늘 미리보기를 다 씀(서버가 알려 준 남은 수 0): 미리보기 단추를 끄고 안내. 429 preview_day_limit과 같은 문구 */
+  function pvDayOut() { return pvDayLeft() === 0; }
+  /* 429 뒤 Retry-After가 아직 지나지 않았으면 남은 초(자동으로 다시 보내지 않고 회원이 누르게) */
+  function pvWaitLeft() {
+    return pv && pv.state === 'limited' && pv.retryAt ? Math.max(0, Math.ceil((pv.retryAt - Date.now()) / 1000)) : 0;
   }
   function pvOk() {
     if (!pv) return false;
@@ -2714,6 +2730,8 @@
     if (!sizeCheck().ok) return '출력 크기를 먼저 바르게 정해 주세요.';
     if (getEditIssues().some(function (i) { return i.code === 'overflow' || i.code === 'uploading'; }))
       return '넘치는 글자나 아직 올리는 중인 그림이 있어 미리보기를 만들 수 없습니다. 먼저 고쳐 주세요.';
+    if (pvDayOut()) return '오늘 만들 수 있는 미리보기 수를 모두 썼습니다' + (pvDayLimit() != null ? '(하루 ' + pvDayLimit() + '회)' : '') +
+      '. 내일 다시 만들 수 있습니다. 이미 만든 미리보기가 지금 내용과 같으면 그대로 인쇄 파일을 만들 수 있습니다.';
     return '';
   }
   function pvElapsed() { return Math.max(0, Math.round((Date.now() - pv.t0) / 1000)); }
@@ -2724,12 +2742,13 @@
   }
   function pvStart() {
     if (mode !== 'template' || !tpl || !pv) return;
-    if (pvBlockedReason()) { pvRender(); return; }
+    if (pvBlockedReason() || pvWaitLeft() > 0) { pvRender(); return; }
     var ns = pvNoService();
     if (ns) { pvStop(); pv.state = ns; pvRender(); refreshSubmit(); return; }
     var spec = issueSpec();
     pvStop();
     var gen = ++pv.gen;
+    pv.retryAt = 0; pv.bucket = '';
     pv.state = 'requesting'; pv.key = pvKey(spec); pv.id = null; pv.data = null; pv.err = ''; pv.t0 = Date.now(); pv.phase = null; pv.expiresAt = null;
     $('pv-ack-overlap').checked = false; $('pv-ack-color').checked = false;
     pvRender(); refreshSubmit();
@@ -2745,11 +2764,7 @@
         return;
       }
       if (r.status === 401) { loggedOut(); pvFail('failed', '로그인이 만료되었습니다. 다시 로그인한 뒤 미리보기를 만들 수 있습니다.'); return; }
-      if (r.status === 429) {
-        pvFail('limited', (code === 'preview_day_limit' || code === 'day_limit' ? '오늘 만들 수 있는 미리보기 수를 모두 썼습니다' : '미리보기 요청이 너무 많습니다') +
-          (d.error ? ' (' + serverMsg(r, '') + ')' : '') + '.' + retryAt(r));
-        return;
-      }
+      if (r.status === 429) { pvLimited(r, d, code); return; }
       if (r.status === 404 || r.status === 405 || r.status === 501 || (r.status === 503 && code === 'preview_unavailable')) {
         pvStop(); pv.state = 'unsupported'; pvRender(); refreshSubmit(); return;
       }
@@ -2762,6 +2777,39 @@
       if (gen !== pv.gen) return;
       pvFail('failed', '서버에 연결하지 못해 미리보기를 요청하지 못했습니다. 연결을 확인하고 다시 시도해 주세요.');
     });
+  }
+  /* 미리보기 요청 429(wave8-Q D43): 하루 한도면 남은 수 0으로 두고 단추를 끈다. 요청 속도 한도면 Retry-After 초를 세어 보이고
+     그 뒤에 회원이 "다시 시도"를 누르게 한다(자동 재시도 없음). 서버가 통 종류(bucket 또는 문자열 limit: pvip·pv…)를 주면 문구를 나눈다. */
+  var PV_BUCKET = {
+    pvip: '같은 인터넷 연결(사무실 등)에서 미리보기 요청이 몰려 잠시 받지 않습니다',
+    pv: '미리보기를 짧은 시간에 너무 자주 요청했습니다',
+    ipm: '같은 인터넷 연결(사무실 등)에서 요청이 몰려 잠시 받지 않습니다',
+    m: '짧은 시간에 요청이 너무 많았습니다'
+  };
+  function pvLimited(r, d, code) {
+    var secs = parseInt(r.retryAfter || d.retry_after || '', 10);
+    secs = secs > 0 ? Math.min(secs, 7 * 86400) : 0;
+    var bucket = typeof d.bucket === 'string' ? d.bucket : typeof d.limit === 'string' ? d.limit : '';
+    var day = code === 'preview_day_limit' || code === 'day_limit', mp = srv.me && srv.me.preview, head;
+    if (day) {
+      head = '오늘 만들 수 있는 미리보기 수를 모두 썼습니다';
+      if (mp && typeof mp === 'object') mp.day_left = 0;           // 남은 수 0 -> 단추 끔(새로 고친 /api/me가 다시 알려 줌)
+    } else if (code === 'preview_active_limit') head = '만들고 있는 미리보기가 많습니다. 앞의 미리보기가 끝난 뒤 다시 요청해 주세요';
+    else head = PV_BUCKET[bucket] || '미리보기 요청이 너무 많습니다';
+    /* 요청 속도 한도의 서버 문구는 "N초 뒤에"가 고정이라 아래의 세는 초와 겹친다 -> 그때는 상태 번호만 */
+    var counted = !day && secs > 0 && code === 'rate_limited';
+    pvFail('limited', head + (d.error && !counted ? ' (' + serverMsg(r, '') + ')' : ' (' + r.status + ')') + '.' + (day ? retryAt(r) : ''));
+    pv.retryAt = !day && secs ? Date.now() + secs * 1000 : 0;
+    pv.bucket = PV_BUCKET[bucket] ? bucket : '';
+    if (pv.retryAt) {
+      var gen = pv.gen, tid = setInterval(function () {
+        if (!pv || gen !== pv.gen || pv.state !== 'limited') { clearInterval(tid); return; }
+        pvRender();
+        if (!pvWaitLeft()) { clearInterval(tid); if (pv.rtick === tid) pv.rtick = null; }
+      }, 1000);
+      pv.rtick = tid;
+    }
+    pvRender();
   }
   function pvTimedOut() { return Date.now() - pv.t0 > Math.max(1, Number(CFG.previewTimeoutSec) || 180) * 1000; }
   function pvTimeout() {
@@ -2876,8 +2924,8 @@
     var busyOld = busy && specNow !== pv.key;      // 요청한 뒤 내용이 바뀜 -> 새로 요청할 수 있게
     sec.setAttribute('data-state', stale ? 'stale' : st);
     var why = pvBlockedReason();
-    var b = $('pv-start');
-    b.disabled = !!why || (busy && !busyOld);
+    var b = $('pv-start'), wait = pvWaitLeft();
+    b.disabled = !!why || (busy && !busyOld) || wait > 0;
     b.textContent = busy && !busyOld ? '미리보기 만드는 중…' : st === 'none' || st === 'unsupported' || st === 'notallowed' ? '인쇄 결과 미리보기' : '미리보기 다시 만들기';
     if (st === 'notallowed' || st === 'unsupported') b.disabled = true;
     b.classList.toggle('primary', st === 'none' || stale || busyOld || st === 'failed' || st === 'timeout');
@@ -2908,14 +2956,23 @@
       text = '지금 회원 등급으로는 인쇄 결과 미리보기를 쓸 수 없습니다. 서버 자동 검사에서 글자 겹침·넘침이 보이면 보류됩니다.';
       cls = 'warn';
     } else { text = pv.err; cls = 'err'; }
-    var left = pvDayLeft();
-    if (left != null && (st === 'none' || st === 'ready' || stale || st === 'failed' || st === 'limited')) text += ' (오늘 남은 미리보기 ' + left + '회)';
+    if (st === 'limited' && pv.retryAt) {
+      text += wait > 0 ? (wait < 120 ? ' ' + wait + '초 뒤에 다시 시도할 수 있습니다.' : ' 다시 시도할 수 있는 때: ' + fmtTime(pv.retryAt) + ' 무렵.') :
+        ' 이제 다시 시도할 수 있습니다.';
+    }
+    if (why && pvDayOut() && (st === 'limited' || stale || st === 'failed' || st === 'timeout')) text += ' ' + why;
+    var dayTxt = pvDayText();
+    if (dayTxt && (st === 'none' || st === 'ready' || stale || st === 'failed' || st === 'limited' || st === 'timeout')) text += ' (' + dayTxt + ')';
     if (busyOld && !why) { text += ' (요청한 뒤 내용이 바뀌었습니다. 다시 만들어야 합니다.)'; cls = 'warn'; }
     msg.className = 'msg' + (cls ? ' ' + cls : '');
     msg.textContent = text;
     var acts = $('pv-actions'); acts.textContent = '';
     if ((st === 'waiting' && pvElapsed() >= (Number(CFG.previewSlowSec) || 20)) || st === 'failed' || st === 'timeout' || st === 'limited') {
-      if (!why) acts.appendChild(btn(st === 'waiting' ? '새로 요청하기' : '다시 시도', pvStart));
+      if (!why) {
+        var rb = btn(st === 'waiting' ? '새로 요청하기' : wait > 0 ? wait + '초 뒤 다시 시도' : '다시 시도', pvStart);
+        rb.disabled = wait > 0;
+        acts.appendChild(rb);
+      }
     }
     var show = (st === 'ready') && pv.data;
     $('pv-fig').hidden = !show;
@@ -3042,6 +3099,9 @@
       } else if (srv.dirty || srv.conflict) {
         m.className = 'iss-msg warn';
         m.textContent = '디자인을 서버에 저장하지 못했습니다(' + (STATUS[$('save-status').dataset.state] || '') + '). 인쇄 파일은 지금 화면의 내용으로 만들어집니다.';
+      } else if (termsWait()) {
+        m.className = 'iss-msg warn';
+        m.textContent = '약관 준비 중이라 인쇄 파일은 아직 만들 수 없습니다. 인쇄 결과 미리보기는 볼 수 있습니다.';
       } else { m.className = 'iss-msg'; m.textContent = srv.designId ? '디자인이 저장되었습니다. 미리보기를 확인하고 만들기를 누르세요.' : ''; }
       /* 창을 닫는 동안 멈춘 미리보기 조회를 잇고, 미리보기 단추로 열었으면 바로 요청 */
       if (pv.state === 'waiting') pvPoll();

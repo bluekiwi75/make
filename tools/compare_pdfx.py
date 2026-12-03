@@ -10,8 +10,14 @@ PDF 버전·투명도·벡터 유지·파일 크기·렌더 시간·화소 차�
 - 작업 명세(job.json)는 render_job.py와 같은 형식(로컬 경로 포함, 로컬 전용). 카탈로그로 고르면 편집 없는 원본 그대로를 렌더한다.
   상품별 규격 덮어쓰기(카탈로그 pdfx)는 넘기지 않는다(두 규격이 같아지지 않게).
 - 규격은 DS_PDFX 환경변수로만 바꾼다(그 밖의 설정은 지금 환경 그대로). 결과 PDF는 --out/<규격>/… 에 남는다(사람이 열어 보기용).
-- 화소 차이: 두 PDF를 Ghostscript로 같은 해상도(--dpi) RGB 그림으로 그려, 채널 차이가 DS_COMPARE_TOL(기본 24)을 넘는 화소의 %.
-  첫 규격(기본 x1a)이 기준. DS_COMPARE_MAX_PCT(기본 1%, D38 단계 1의 추측 기준) 이하면 "같음".
+- 화소 차이(wave10): 두 PDF를 Ghostscript로 같은 해상도(--dpi), 앤티에일리어싱 없이 두 번 그린다.
+  · 판 차이 %: CMYK 장치(tiff32nc)로 그린 잉크 값 비교 — 겹침도 CMYK에서 계산된다(출력 장치와 같은 쪽). 판정 기준.
+  · 화면 차이 %: RGB 장치(png16m)로 그린 비교 — 혼합 색공간(/CS)이 없는 투명 그룹은 RGB에서 겹침을 계산하므로
+    평탄화본(이미 CMYK에서 계산된 그림)과 다르게 보일 수 있다. 참고용.
+  둘 다 채널 차이가 DS_COMPARE_TOL(기본 24)을 넘는 화소의 %이며, 1화소 이웃 안에 같은 값이 있으면 같은 것으로 본다
+  (평탄화 그림과 벡터의 가장자리·가는 선 위치가 반 화소씩 어긋나는 것을 빼기 위해). 첫 규격(기본 x1a)이 기준.
+  판정: 판·화면 모두 DS_COMPARE_MAX_PCT(기본 1%, D38 단계 1의 추측 기준) 이하면 "같음", 판은 같고 화면만 넘으면
+  "판 같음(화면만 다름)"(혼합 색공간·화면 계산 차이로 설명되는 범위, 종료 코드는 같음으로 셈), 판이 넘으면 "다름(판 차이)"(버그 의심).
   자체 검사 통과·화소 같음은 인쇄소가 받는다는 뜻이 아닙니다(D38 2·3단계는 사람이 함).
 - 종료 코드: 모든 작업이 모든 규격에서 ready이고 화소 차이가 기준 이하면 0, 아니면 1, 사용법 오류 2.
 원본 파일은 읽기만 한다.
@@ -25,7 +31,8 @@ import ds_config  # noqa: E402
 import ds_spec    # noqa: E402
 
 MODES = ('x1a', 'x4', 'auto')
-COLS = ['작업', '규격', '상태', '실제 모드', 'PDF 버전', '투명도', '벡터 유지', '크기 MB', '시간 초', '다른 화소 %', '판정', '비고']
+COLS = ['작업', '규격', '상태', '실제 모드', 'PDF 버전', '투명도', '벡터 유지', '크기 MB', '시간 초', '판 차이 %', '화면 차이 %', '판정', '비고']
+SAME = ('같음', '판 같음(화면만 다름)')
 
 
 # ------------------------------------------------------------ 그림 비교(ds_editable preview --original·snapshot도 씀)
@@ -89,12 +96,65 @@ def compare_png(pa, pb, cfg=None, boxes=None, diff_png=None):
 
 
 # ------------------------------------------------------------ 렌더·그리기
-def raster(pdf, png, dpi, timeout=600):
-    r = subprocess.run(['gs', '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-sDEVICE=png16m', '-r%d' % dpi, '-dTextAlphaBits=4',
-                        '-dGraphicsAlphaBits=4', '-sOutputFile=' + png, pdf], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+def raster(pdf, png, dpi, timeout=600, device='png16m'):
+    """앤티에일리어싱 없이 그린다(평탄화 그림에는 적용되지 않고 벡터에만 적용되어 가장자리·가는 선이 규격마다 달라지므로)"""
+    r = subprocess.run(['gs', '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-sDEVICE=' + device, '-r%d' % dpi,
+                        '-sOutputFile=' + png, pdf], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if r.returncode != 0 or not os.path.exists(png):
         raise RuntimeError('Ghostscript로 그리지 못했습니다: %s' % r.stderr.decode('utf8', 'replace')[-200:])
     return png
+
+
+def load_px(path):
+    """PNG(RGB) 또는 TIFF(CMYK) -> int16 배열(채널 3 또는 4)"""
+    from PIL import Image
+    import numpy as np
+    with Image.open(path) as im:
+        if im.mode not in ('RGB', 'CMYK'): im = im.convert('RGB')
+        return np.asarray(im, dtype=np.int16)
+
+
+def diff_mask_near(a, b, tol, r=1):
+    """가장자리 허용 비교: a의 화소가 b의 (2r+1)^2 이웃 어디와도 tol 넘게 다르거나 그 반대면 다름. 크기가 다르면 None"""
+    import numpy as np
+    if a.shape != b.shape:
+        return None
+    h, w = a.shape[:2]
+
+    def one(x, y):
+        best = None
+        pad = np.pad(y, ((r, r), (r, r), (0, 0)), mode='edge')
+        for dy in range(2 * r + 1):
+            for dx in range(2 * r + 1):
+                d = np.abs(x - pad[dy:dy + h, dx:dx + w]).max(axis=2)
+                best = d if best is None else np.minimum(best, d)
+        return best > tol
+    return one(a, b) | one(b, a)
+
+
+def diff_detail(a, b, mask, dpi, n=3):
+    """다른 화소의 위치(mm 상자)와 흔한 색 쌍 n개 -> dict(없으면 None)"""
+    import numpy as np
+    from collections import Counter
+    if mask is None or not mask.any():
+        return None
+    ys, xs = np.nonzero(mask)
+    mm = 25.4 / dpi
+    pairs = Counter((tuple(int(v) for v in a[y, x]), tuple(int(v) for v in b[y, x])) for y, x in zip(ys[::7], xs[::7]))
+    return {'box_mm': [round(float(xs.min()) * mm, 1), round(float(ys.min()) * mm, 1), round(float(xs.max() + 1) * mm, 1),
+                       round(float(ys.max() + 1) * mm, 1)],
+            'colors': [[list(k[0]), list(k[1]), v] for k, v in pairs.most_common(n)]}
+
+
+def judge(status, plate, screen, lim):
+    """-> 판정 문자열. 판(CMYK)이 기준이고, 판이 같은데 화면만 다르면 혼합 색공간 등 화면 계산 차이로 설명되는 범위"""
+    if status != 'ready':
+        return '렌더 %s' % status
+    if plate is None or screen is None:
+        return '다름'
+    if plate > lim:
+        return '다름(판 차이)'
+    return '같음' if screen <= lim else '판 같음(화면만 다름)'
 
 
 def render(job, mode, out, timeout=3600):
@@ -127,30 +187,43 @@ def render(job, mode, out, timeout=3600):
 
 
 def compare_job(name, job, modes, out, dpi, cfg):
-    """작업 하나를 규격마다 렌더하고 첫 규격을 기준으로 화소 비교 -> 표 행 목록"""
-    rows, base_png = [], None
+    """작업 하나를 규격마다 렌더하고 첫 규격을 기준으로 판(CMYK)·화면(RGB) 비교 -> 표 행 목록(행의 'detail'은 json에만)"""
+    rows, base = [], None
     safe = ''.join(ch if ch.isalnum() or ch in '-_' else '_' for ch in name)[:60] or 'job'
+    tol, lim = cfg['compare_tol'], cfg['compare_max_pct']
     for i, mode in enumerate(modes):
         r = render(job, mode, os.path.join(out, mode))
         m = r['meta'] or {}
         row = {'작업': name, '규격': mode, '상태': r['status'], '실제 모드': m.get('pdfx_mode'), 'PDF 버전': m.get('pdf_version'),
                '투명도': m.get('transparency'), '벡터 유지': m.get('vector_kept'),
                '크기 MB': round(os.path.getsize(r['pdf']) / 1048576.0, 3) if r['pdf'] and os.path.exists(r['pdf']) else None,
-               '시간 초': r['seconds'], '다른 화소 %': None, '판정': None,
-               '비고': '; '.join(filter(None, [m.get('pdfx_why'), r.get('error'), '; '.join((m.get('hold_reasons') or [])[:3])]))[:300]}
-        png = None
+               '시간 초': r['seconds'], '판 차이 %': None, '화면 차이 %': None, '판정': None,
+               '비고': '; '.join(filter(None, [m.get('pdfx_why'), r.get('error'), '; '.join((m.get('hold_reasons') or [])[:3])]))[:300],
+               'detail': {'blend_cs': m.get('blend_cs')}}
+        px = None
         if r['pdf']:
             png = raster(r['pdf'], os.path.join(out, '%s.%s.png' % (safe, mode)), dpi)
+            tif = raster(r['pdf'], os.path.join(out, '%s.%s.cmyk.tif' % (safe, mode)), dpi, device='tiff32nc')
+            px = (load_px(png), load_px(tif), png)
         if i == 0:
-            base_png = png
-            row['다른 화소 %'] = 0.0 if png else None
-        elif png and base_png:
-            c = compare_png(base_png, png, cfg, diff_png=os.path.join(out, '%s.%s-vs-%s.diff.png' % (safe, modes[0], mode)))
-            row['다른 화소 %'] = c['page_pct']
-            if c['size_a'] != c['size_b']:
-                row['비고'] = ('그림 크기 다름 %s / %s; ' % (c['size_a'], c['size_b']) + row['비고'])[:300]
-        ok = r['status'] == 'ready' and row['다른 화소 %'] is not None and row['다른 화소 %'] <= cfg['compare_max_pct']
-        row['판정'] = '같음' if ok else ('렌더 %s' % r['status'] if r['status'] != 'ready' else '다름')
+            base = px
+            if px: row['판 차이 %'] = row['화면 차이 %'] = 0.0
+        elif px and base:
+            ms = diff_mask_near(base[0], px[0], tol)
+            mp = diff_mask_near(base[1], px[1], tol)
+            row['화면 차이 %'], row['판 차이 %'] = pct(ms), pct(mp)
+            row['detail'].update({'screen': diff_detail(base[0], px[0], ms, dpi), 'plate': diff_detail(base[1], px[1], mp, dpi),
+                                  'screen_raw_pct': pct(diff_mask(base[0], px[0], tol))})
+            if ms is not None:
+                save_diff(base[0], px[0], ms | mp, os.path.join(out, '%s.%s-vs-%s.diff.png' % (safe, modes[0], mode)))
+            else:
+                row['비고'] = ('그림 크기 다름 %s / %s; ' % (list(base[0].shape[1::-1]), list(px[0].shape[1::-1])) + row['비고'])[:300]
+        row['판정'] = judge(r['status'], row['판 차이 %'], row['화면 차이 %'], lim)
+        key = {'다름(판 차이)': 'plate', SAME[1]: 'screen'}.get(row['판정'])
+        dt = row['detail'].get(key) if key else None
+        if dt:
+            row['비고'] = ('%s 차이 영역 %s mm, 흔한 색(기준→이 규격) %s; ' % (
+                '판' if key == 'plate' else '화면', dt['box_mm'], ' '.join('%s→%s' % (c[0], c[1]) for c in dt['colors'][:2])) + row['비고'])[:300]
         rows.append(row)
     return rows
 
@@ -236,13 +309,17 @@ def main(argv=None):
         print('렌더 중: %s (%s)' % (name, ', '.join(modes)), flush=True)
         rows += compare_job(name, job, modes, a.out, a.dpi, cfg)
     print(table(rows))
-    n_bad = sum(1 for r in rows if r['판정'] != '같음')
-    print('작업 %d개 x 규격 %d개: 같음 %d, 그 밖 %d (화소 기준: 채널 차이 > %d인 화소 %g%% 이하, %ddpi)' % (
-        len(tg), len(modes), len(rows) - n_bad, n_bad, cfg['compare_tol'], cfg['compare_max_pct'], a.dpi))
+    n_bad = sum(1 for r in rows if r['판정'] not in SAME)
+    n_scr = sum(1 for r in rows if r['판정'] == SAME[1])
+    print('작업 %d개 x 규격 %d개: 같음 %d(그중 화면만 다름 %d), 그 밖 %d (화소 기준: 채널 차이 > %d인 화소 %g%% 이하, 1화소 이웃 허용, %ddpi)' % (
+        len(tg), len(modes), len(rows) - n_bad, n_scr, n_bad, cfg['compare_tol'], cfg['compare_max_pct'], a.dpi))
+    if n_scr:
+        print('알림: "판 같음(화면만 다름)"은 CMYK 잉크 값은 같고 RGB 화면 계산(투명 겹침의 혼합 색공간 등)만 다른 경우입니다. '
+              '렌더러마다 화면 색이 다를 수 있습니다(poppler·pdfium은 페이지 그룹의 CMYK 혼합 지정을 따르지 않음, wave10-R)')
     print('알림: 자체 비교 결과입니다. 사람이 5개를 나란히 보고(D38 단계 1), Acrobat·인쇄소 확인(2·3단계)을 따로 해야 합니다')
     if a.csv:
         with open(a.csv, 'w', encoding='utf-8-sig', newline='') as f:
-            w = csv.DictWriter(f, fieldnames=COLS); w.writeheader(); w.writerows(rows)
+            w = csv.DictWriter(f, fieldnames=COLS, extrasaction='ignore'); w.writeheader(); w.writerows(rows)
     if a.json:
         with open(a.json, 'w', encoding='utf8') as f:
             json.dump({'modes': modes, 'dpi': a.dpi, 'tol': cfg['compare_tol'], 'max_pct': cfg['compare_max_pct'],

@@ -104,6 +104,9 @@ class Stub:
         self.preview_png = png_bytes(600, 100, (240, 240, 235))
         self.preview_png_fail = False # True면 PNG 요청을 404로
         self.require_preview = False  # True면 preview_id 없는 발급을 400 preview_required
+        # wave8-Q D40 약관: None이면 terms 키가 없는 옛 서버. dict면 /api/config·/api/me의 terms{version, rights_version, required, ready}
+        # (실제 ds_queue.terms_info 모양). version이 있으면 다른 판의 발급은 409 terms_changed(실제 create_job과 같음)
+        self.terms = None
         stub = self
 
         class H(BaseHTTPRequestHandler):
@@ -301,7 +304,8 @@ class Stub:
     def public_config(self):
         return {'image_edits': self.image_edits, 'limits': self.limits,
                 'poll': {'rendering_sec': 5, 'queued_sec': 10, 'per_ahead_sec': 2, 'max_sec': 60},
-                'rights': {'required': self.rights_required, 'terms_version': self.rights_version}, 'terms_required': False}
+                'rights': {'required': self.rights_required, 'terms_version': self.rights_version}, 'terms_required': False} | (
+                    {'terms': dict(self.terms)} if self.terms is not None else {})
 
     def rights_state(self):
         want = self.rights_version
@@ -323,6 +327,8 @@ class Stub:
         out.setdefault('poll', cfg['poll'])
         out.setdefault('terms_required', False)
         out.setdefault('rights', dict(cfg['rights'], acked=acked, acked_version=ver, acked_at=ts))
+        if 'terms' in cfg:
+            out.setdefault('terms', cfg['terms'])
         return out
 
     def rights_api(self, h, m, body):
@@ -504,6 +510,9 @@ class Stub:
                 return h.send(code, b, headers=hdrs)
             if not isinstance(body, dict) or not body.get('product_id'):
                 return h.send(400, {'error': '형식 오류'})
+            want = (self.terms or {}).get('version')
+            if want and body.get('terms_version') is not None and body.get('terms_version') != want:
+                return h.send(409, {'error': '약관이 바뀌었습니다. 새 약관을 읽고 다시 동의해 주세요', 'code': 'terms_changed', 'terms_version': want})
             if (body.get('edits') or {}).get('images'):
                 if any(im.get('asset_id') not in self.asset_store for im in body['edits']['images']):
                     return h.send(404, {'error': '그림을 찾을 수 없습니다', 'code': 'asset_not_found'})
