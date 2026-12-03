@@ -321,20 +321,38 @@ def check_image_file(path, cfg=None, inside=None):
     elif head.startswith(JPEG_MAGIC): fmt = 'JPEG'
     else: raise SpecError('그림은 PNG, JPEG만 받습니다')
     from PIL import Image
-    Image.MAX_IMAGE_PIXELS = cfg['image_max_pixels']
     try:
-        with Image.open(path) as im:
+        with open_image_safely(path, cfg) as im:
             if im.format != fmt: raise SpecError('그림 형식이 머리 바이트와 다릅니다')
             w, h = im.size
     except SpecError:
         raise
-    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
-        raise SpecError('그림 화소 수가 너무 많습니다')       # 머리만 읽고 거부(화소를 풀기 전)
     except Exception:
         raise SpecError('그림 파일을 열 수 없습니다')
-    if w * h > cfg['image_max_pixels']:
-        raise SpecError('그림 화소 수가 너무 많습니다')
     return fmt, w, h
+
+
+def open_image_safely(path, cfg=None):
+    """회원 그림을 Pillow로 연다(머리만 읽음). 화소 수·긴 변이 한도를 넘으면 화소를 풀기 전에 SpecError.
+    Pillow의 화소 폭탄 "경고"(한도의 1~2배)도 오류로 바꾼다(전에는 경고만 찍히고 지나감). 호출한 쪽이 닫는다."""
+    import warnings
+    from PIL import Image
+    cfg = cfg or ds_config.load()
+    Image.MAX_IMAGE_PIXELS = cfg['image_max_pixels']
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', Image.DecompressionBombWarning)
+        try:
+            im = Image.open(path)
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+            raise SpecError('그림 화소 수가 너무 많습니다')       # 머리만 읽고 거부(화소를 풀기 전)
+    w, h = im.size
+    if w * h > cfg['image_max_pixels']:
+        im.close(); raise SpecError('그림 화소 수가 너무 많습니다')
+    if max(w, h) > cfg['image_max_side']:
+        im.close(); raise SpecError('그림 긴 변이 너무 깁니다(%d화소, 한도 %d)' % (max(w, h), cfg['image_max_side']))
+    if getattr(im, 'n_frames', 1) > 1:
+        im.close(); raise SpecError('여러 장이 든 그림(APNG·MPO 등)은 받지 않습니다')
+    return im
 
 
 def check_render_job(job, cfg=None):
