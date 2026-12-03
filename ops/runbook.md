@@ -24,6 +24,10 @@ psql studiomate_restored -At -f ops/consistency.sql      # 문제 없는지 확�
 - `NODE_ENV=production`, `SECRET`(길고 무작위, 서버와 CLI 같은 값), `AUTH_MODE=admin_code`, HTTPS 뒤에서 실행.
 - `AUTH_MODE=dev`는 운영에서 서버가 시작을 거부한다.
 
+## DB 함수 갱신 (이미 만든 DB)
+`schema.sql`은 처음 한 번만 적용한다. 이후 함수가 바뀌면 그 함수만 `create or replace function`으로 다시 실행한다.
+- 2026-12 `cancel_reservation`: 관리자 취소 환급에 `note='관리자 취소'`를 남긴다(수강권 내역의 "관리자 취소 환급" 표시). 안 해도 동작은 같고, 내역에 "취소 환급"으로만 보인다.
+
 ## 인증번호
 - 회원 등록·재발급: 관리자 화면 "회원" 탭. 코드는 화면에 한 번만 나오고 DB에는 해시만 남는다.
 - 관리자 코드 분실: `node src/issue-code.js <휴대폰번호> [studioId]`

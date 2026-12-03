@@ -154,6 +154,46 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       passes: rows.map((r) => ({ id: r.pass_id, name: r.name, expiresOn: r.expires_on, remaining: r.remaining })) } };
   });
 
+  route('GET', '/me/pass/history', async ({ user }) => ({ body: { passes: await passHistory(user.sub) } }));
+
+  // 수강권별 원장 내역(최신순)과 누적 잔액. 수강권 20장, 장당 최근 100건까지.
+  async function passHistory(memberId) {
+    const passes = await q(`
+      select p.id, p.name, to_char(p.starts_on, 'YYYY-MM-DD') as starts_on, to_char(p.expires_on, 'YYYY-MM-DD') as expires_on,
+             (p.expires_on < current_date) as expired,
+             coalesce((select sum(l.delta) from pass_ledger l where l.pass_id = p.id), 0)::int as remaining
+      from passes p where p.member_id = $1
+      order by (p.expires_on < current_date),
+               (case when p.expires_on < current_date then -1 else 1 end) * (p.expires_on - current_date), p.created_at
+      limit 20`, [memberId]);
+    if (!passes.length) return [];
+    const rows = await q(`
+      with led as (
+        select l.*, sum(l.delta) over (partition by l.pass_id order by l.id)::int as balance,
+               row_number() over (partition by l.pass_id order by l.id desc) as rn,
+               count(*) over (partition by l.pass_id)::int as total
+        from pass_ledger l where l.pass_id = any($1::uuid[]))
+      select led.id, led.pass_id, led.delta, led.balance, led.created_at, led.total,
+             case when led.type = 'USE' and led.created_at <> r.requested_at then 'USE_PROMOTED'
+                  when led.type = 'REFUND' and led.note = '폐강' then 'REFUND_CLASS_CANCELED'
+                  when led.type = 'REFUND' and led.note = '관리자 취소' then 'REFUND_ADMIN'
+                  else led.type end as kind,
+             (led.type = 'USE' and r.status = 'CANCELED' and not exists (
+                select 1 from pass_ledger x where x.reservation_id = led.reservation_id and x.type = 'REFUND')) as forfeited,
+             case when led.type = 'ADJUST' then led.note end as note,
+             c.name as class_name, c.starts_at as class_starts_at
+      from led left join reservations r on r.id = led.reservation_id left join classes c on c.id = r.class_id
+      where led.rn <= 100 order by led.pass_id, led.id desc`, [passes.map((p) => p.id)]);
+    return passes.map((p) => {
+      const mine = rows.filter((r) => r.pass_id === p.id);
+      return { id: p.id, name: p.name, startsOn: p.starts_on, expiresOn: p.expires_on, expired: p.expired, remaining: p.remaining,
+        truncated: (mine[0]?.total ?? 0) > 100,
+        entries: mine.map((r) => ({ id: Number(r.id), at: r.created_at, kind: r.kind, delta: r.delta, balance: r.balance,
+          ...(r.class_name ? { class: { name: r.class_name, startsAt: r.class_starts_at } } : {}),
+          ...(r.forfeited ? { forfeited: true } : {}), ...(r.note ? { note: r.note } : {}) })) };
+    });
+  }
+
   /* ---------- 관리자 ---------- */
   const A = { admin: true };
 
@@ -237,6 +277,13 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       where r.class_id = $1 and c.studio_id = $2 and r.status in ('CONFIRMED','WAITLISTED')
       order by r.status, r.waitlist_seq, r.requested_at`, [params.id, user.studio]);
     return { body: { reservations: rows.map((r) => ({ id: r.id, status: r.status, name: r.name, phone: r.phone })) } };
+  }, A);
+
+  route('GET', '/admin/members/:id/pass/history', async ({ user, params }) => {
+    need(isUuid(params.id));
+    const [member] = await q('select id, name from members where id = $1 and studio_id = $2', [params.id, user.studio]);
+    if (!member) throw new ApiError('NOT_FOUND');
+    return { body: { member, passes: await passHistory(member.id) } };
   }, A);
 
   route('GET', '/admin/members', async ({ user }) => {

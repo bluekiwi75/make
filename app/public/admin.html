@@ -5,9 +5,9 @@
 <style id="css"></style></head>
 <body><div class="wrap" id="app"></div><nav class="nav" id="nav" hidden></nav>
 <script type="module">
-import { $, el, api, getToken, setToken, useKey, fmtTime, fmtDay, dayKey, toast, baseCss } from './common.js';
+import { $, el, api, getToken, setToken, useKey, fmtTime, fmtDay, dayKey, toast, baseCss, passHistoryView } from './common.js';
 useKey('studiomate.admin');
-$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.panel{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}.acts{grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end}.edit,.confirm{grid-column:1/-1;border-top:1px dashed var(--line);padding-top:10px;display:flex;flex-direction:column;gap:10px}.confirm p{margin:0}.card.off{opacity:.65}.card.off .nm{text-decoration:line-through}.dayh{margin-top:8px;font-size:14px;color:var(--muted)}';
+$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}.acts{grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end}.edit,.confirm{grid-column:1/-1;border-top:1px dashed var(--line);padding-top:10px;display:flex;flex-direction:column;gap:10px}.confirm p{margin:0}.card.off{opacity:.65}.card.off .nm{text-decoration:line-through}.dayh{margin-top:8px;font-size:14px;color:var(--muted)}.histbox{display:flex;flex-direction:column;gap:8px}.histbox .panel{border:0;border-top:1px dashed var(--line);border-radius:0;padding:10px 0 0}';
 const app = $('#app'), nav = $('#nav'); let tab = 'today';
 const local = (d) => { const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
 
@@ -154,7 +154,14 @@ async function members() {
     mid.append(el('div', 'nm', m.name), el('div', 'sub', `${m.phone} · ${m.remaining}회`));
     c.append(mid, label ? el('span', 'chip ' + cls, label) : el('span'));
     const act = el('div', 'full'); act.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap';
-    const re = el('button', 'ghost', '인증번호 재발급'); act.append(re);
+    const hb = el('button', 'ghost', '수강권 내역'); const re = el('button', 'ghost', '인증번호 재발급'); act.append(hb, re);
+    hb.onclick = async () => {
+      const had = c.querySelector('.histbox'); if (had) return had.remove();
+      hb.disabled = true;
+      try { const { passes } = await api('GET', `/admin/members/${m.id}/pass/history`);
+        const box = el('div', 'full histbox'); box.append(...passHistoryView(passes, '지급한 수강권이 없어요.')); c.insertBefore(box, act); }
+      catch (err) { toast(err.message, 'bad'); } finally { hb.disabled = false; }
+    };
     re.onclick = () => {
       const yes = el('button', 'warn', '재발급'), no = el('button', 'ghost', '취소');
       act.replaceChildren(el('span', 'muted', '이 회원의 기존 기기는 로그아웃돼요.'), yes, no);

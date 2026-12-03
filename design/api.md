@@ -40,6 +40,7 @@
 | DELETE | `/reservations/{id}` | 취소. `cancel_reservation()` 호출 |
 | GET | `/me/reservations?tab=upcoming|past|canceled` | 내 예약 |
 | GET | `/me/pass` | 사용 가능한 수강권과 남은 횟수 (`pass_balance`) |
+| GET | `/me/pass/history` | 수강권 내역(아래 "수강권 내역") |
 
 ### POST /reservations
 ```
@@ -65,7 +66,8 @@
 | POST | `/admin/classes/{id}/cancel` | 폐강 (`cancel_class`) → `{refunded, waitlistCanceled}`. 다시 눌러도 `{0, 0}`, 이중 환급 없음 |
 | GET | `/admin/classes/today` | 오늘 수업 현황: 확정 인원, 대기 인원 |
 | POST | `/admin/members/{id}/passes` | `{name, count, expiresOn}` 수강권 지급 (`grant_pass`) |
-| DELETE | `/admin/reservations/{id}` | 관리자 취소. 항상 환급 (`p_force = true`) |
+| DELETE | `/admin/reservations/{id}` | 관리자 취소. 항상 환급 (`p_force = true`), REFUND에 `note='관리자 취소'` |
+| GET | `/admin/members/{id}/pass/history` | 회원의 수강권 내역 → `{member:{id,name}, passes}`. 다른 스튜디오 회원은 404 |
 | GET | `/admin/classes/{id}/reservations` | 수업 명단(확정, 대기) |
 | GET | `/admin/members` | 회원 목록, 남은 횟수, `codeStatus`(none·pending·expired), `lastLoginAt` |
 | POST | `/admin/members` | `{name, phone}` 회원 등록 → `{member, code, expiresAt}`. 코드는 이 응답에만 나간다 |
@@ -89,11 +91,36 @@ HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른�
 | `NOT_OWNER` | 403 | 내 예약이 아니에요 |
 | `RESERVATION_NOT_FOUND` | 404 | 예약을 찾을 수 없어요 |
 
+### 수강권 내역
+```json
+{ "passes": [ { "id": "…", "name": "10회권", "startsOn": "2026-12-03", "expiresOn": "2027-03-03",
+    "expired": false, "remaining": 9, "truncated": false,
+    "entries": [
+      { "id": 412, "at": "…", "kind": "REFUND_CLASS_CANCELED", "delta": 1, "balance": 9,
+        "class": { "name": "매트 필라테스", "startsAt": "…" } },
+      { "id": 398, "at": "…", "kind": "USE", "delta": -1, "balance": 8, "class": { … }, "forfeited": true },
+      { "id": 390, "at": "…", "kind": "GRANT", "delta": 10, "balance": 10 } ] } ] }
+```
+| kind | 화면 문구 | 판별 |
+|---|---|---|
+| `GRANT` | 수강권 지급 | type GRANT |
+| `USE` | 예약 차감 | USE, 원장 시각 = 예약 시각(같은 트랜잭션) |
+| `USE_PROMOTED` | 대기 확정 차감 | USE, 원장 시각 ≠ 예약 시각(승급은 다른 트랜잭션) |
+| `REFUND` | 취소 환급 | REFUND, note 없음 |
+| `REFUND_ADMIN` | 관리자 취소 환급 | REFUND, note `관리자 취소` |
+| `REFUND_CLASS_CANCELED` | 폐강 환급 | REFUND, note `폐강` |
+| `ADJUST` | 횟수 조정 | ADJUST (`note` 함께 반환) |
+
+- `forfeited: true`: 취소됐지만 환급이 없는 차감(마감 후 취소).
+- `balance`는 수강권별 누적 잔액(원장 id 순). `entries[0].balance === remaining`.
+- 순서: 쓸 수 있는 수강권(만료 빠른 순) → 만료된 수강권. 수강권 20장, 장당 최근 100건(`truncated`).
+
 ## MVP에서 일부러 단순하게 한 것
 - 대기 승급은 자동 확정이다. 빈자리가 나면 대기 1번이 바로 확정되고 횟수가 차감된다. "10분 안에 응답" 방식은 이후에 붙인다.
 - 대기에 들어가려면 사용할 수 있는 수강권이 있어야 하고, 대기 중에는 차감하지 않는다. 승급 시점에 수강권이 없으면 건너뛰고 다음 대기자를 승급한다.
 - 알림(푸시, 문자)은 넣지 않았다. 승급된 회원은 앱의 "내 예약"에서 확인한다. `cancel_reservation`이 `promotedReservationId`를 돌려주므로 알림은 이 값에 붙이면 된다.
 - 수강권은 만료가 가까운 것부터 차감한다.
+- 횟수 수동 조정(ADJUST)은 화면이 없다. 보상은 1회권 지급으로 한다. 내역은 ADJUST 행이 있으면 표시한다.
 
 ## 아직 정하지 못한 것
 - 서버 언어와 프레임워크, 앱 형태(웹 또는 네이티브). 스키마는 PostgreSQL 기준이라 어떤 스택에서도 쓸 수 있다.

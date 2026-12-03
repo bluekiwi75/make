@@ -5,7 +5,7 @@
 <style id="css"></style></head>
 <body><div class="wrap" id="app"></div><nav class="nav" id="nav" hidden></nav>
 <script type="module">
-import { $, el, api, getToken, setToken, fmtTime, fmtDay, dayKey, toast, baseCss } from './common.js';
+import { $, el, api, getToken, setToken, fmtTime, fmtDay, dayKey, toast, baseCss, passHistoryView } from './common.js';
 $('#css').textContent = baseCss;
 const app = $('#app'), nav = $('#nav');
 const state = { tab: 'classes', day: null, classes: [], pass: null, busy: new Set() };
@@ -54,7 +54,8 @@ async function loadClasses() {
 
 function renderClasses() {
   app.replaceChildren(el('h1', null, '수업 예약'));
-  const pb = el('div', 'passbar'); pb.append(el('span', null, '남은 수강 횟수'), el('b', null, `${state.pass.totalRemaining}회`)); app.append(pb);
+  const pb = el('button', 'passbar'); pb.append(el('span', null, '남은 수강 횟수'), el('b', null, `${state.pass.totalRemaining}회`), el('span', 'muted', '내역 ›'));
+  pb.onclick = () => { state.tab = 'pass'; renderNav(); refresh(); }; app.append(pb);
   const days = [...new Map(Array.from({ length: 7 }, (_, i) => { const d = new Date(Date.now() + i * 864e5).toISOString(); return [dayKey(d), d]; }))];
   const tabs = el('div', 'tabs'); tabs.setAttribute('role', 'tablist');
   for (const [k, iso] of days) { const b = el('button', 'tab', fmtDay(iso)); b.role = 'tab'; b.setAttribute('aria-selected', String(k === state.day)); b.onclick = () => { state.day = k; renderClasses(); }; tabs.append(b); }
@@ -123,10 +124,15 @@ function cancelBox(r) {
 }
 
 /* ---------- 흐름 ---------- */
-async function refresh() { if (state.tab === 'classes') { await loadClasses(); renderClasses(); } else await renderMine(); }
+async function refresh() { if (state.tab === 'classes') { await loadClasses(); renderClasses(); } else if (state.tab === 'pass') await renderPass(); else await renderMine(); }
+async function renderPass() {
+  app.replaceChildren(el('h1', null, '수강권 내역'), el('p', 'muted', '횟수가 언제, 왜 바뀌었는지 볼 수 있어요.'));
+  try { app.append(...passHistoryView((await api('GET', '/me/pass/history')).passes, '아직 수강권이 없어요. 스튜디오에 문의해 주세요.')); }
+  catch (e) { toast(e.message, 'bad'); }
+}
 function renderNav() {
   nav.hidden = false; nav.replaceChildren();
-  for (const [k, t] of [['classes', '수업'], ['mine', '내 예약'], ['out', '로그아웃']]) {
+  for (const [k, t] of [['classes', '수업'], ['mine', '내 예약'], ['pass', '수강권'], ['out', '로그아웃']]) {
     const b = el('button', null, t); if (k === state.tab) b.setAttribute('aria-current', 'page');
     b.onclick = async () => { if (k === 'out') { setToken(null); return renderLogin(); } state.tab = k; renderNav(); await refresh(); };
     nav.append(b);

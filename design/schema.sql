@@ -88,6 +88,7 @@ create unique index reservations_idem
 create index reservations_class_status on reservations (class_id, status, waitlist_seq);
 create index reservations_member on reservations (member_id, requested_at desc);
 
+-- REFUND의 note '폐강', '관리자 취소'는 수강권 내역 화면(server.js passHistory)이 읽는다. 문구를 바꾸지 말 것.
 create table pass_ledger (
   id             bigserial primary key,
   pass_id        uuid not null references passes(id),
@@ -232,8 +233,8 @@ begin
   if r.status = 'CONFIRMED' then
     update classes set confirmed_count = confirmed_count - 1 where id = c.id;
     if p_force or now() <= c.starts_at - make_interval(mins => c.cancel_cutoff_minutes) then
-      insert into pass_ledger (pass_id, type, delta, reservation_id)
-        values (r.pass_id, 'REFUND', 1, r.id);
+      insert into pass_ledger (pass_id, type, delta, reservation_id, note)
+        values (r.pass_id, 'REFUND', 1, r.id, case when p_force then '관리자 취소' end);
       v_refund := true;
     end if;
 
