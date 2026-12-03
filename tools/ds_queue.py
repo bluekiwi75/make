@@ -64,6 +64,10 @@ try:                       # 공통 설정(A03). 없거나 깨져 있으면 이 
     import ds_config as _ds_config
 except Exception:          # pragma: no cover
     _ds_config = None
+try:                       # 편집 명세 규칙(A12). 렌더·작업기와 같은 범위(도련, 크기, PDF 한 페이지 한도)로 접수에서 거른다
+    import ds_spec as _ds_spec
+except Exception:          # pragma: no cover
+    _ds_spec = None
 import ds_notify           # 보낼 편지함(outbox) 표와 사건 넣기 (A29, D21). 실제 발송은 ds_notify.py가 따로 돈다
 
 CFG = {}
@@ -666,6 +670,36 @@ def valid_spec(d):
     return None
 
 
+def render_range_error(d):
+    """valid_spec을 통과한 명세를 렌더·작업기가 쓰는 규칙(ds_spec.validate + check_page_limit)으로 다시 본다.
+    대기열에서 받고 작업기·렌더에서 실패하는 일이 없도록 도련(0~bleed_max_mm), 크기(원본의 10%~2000%, 긴 변),
+    PDF 한 페이지 한도(page_max_mm, 도련·재단선 여백 포함), 디자인 번호·약관 판 형식을 같은 값으로 확인한다.
+    공개 카탈로그가 없으면 이름 목록은 이 명세의 이름으로 두고(검사 생략) 나머지 규칙만 본다. -> 오류 문장 또는 None"""
+    dc = CFG.get('render_cfg')
+    if _ds_spec is None or dc is None:
+        return None
+    pid = d['product_id']
+    cat = CFG.get('catalog')
+    if cat is None:
+        ed = d.get('edits') or {}
+        cat = {pid: {'editable': {'texts': [t['name'] for t in ed.get('texts', [])],
+                                  'images': [i['name'] for i in ed.get('images', [])]}}}
+    try:
+        norm = _ds_spec.validate(d, cat, dc)
+        _ds_spec.check_page_limit(norm, cat, dc)      # 카탈로그에 trim_mm이 있을 때 (없으면 None)
+        if norm.get('size'):
+            # 원본 크기를 몰라도 가로 + 도련·여백이 한 페이지 한도를 넘으면 렌더가 반드시 실패한다
+            pr = norm.get('print') or {}
+            extra = 2 * float(pr.get('bleed_mm', 0)) + (2 * dc['marks_slug_mm'] if pr.get('marks') else 0)
+            if norm['size']['w_mm'] + extra > dc['page_max_mm'] + 1e-6:
+                raise _ds_spec.SpecError('PDF 한 페이지로 만들 수 있는 크기(%.0fmm)를 넘습니다' % dc['page_max_mm'])
+    except _ds_spec.SpecError as e:
+        return str(e)[:200]
+    except Exception:
+        return '명세 형식 오류'
+    return None
+
+
 # ---------------------------------------------------------------- 회원 그림 (A20, D20)
 
 def reencode_image(src, out_dir, aid):
@@ -1248,6 +1282,9 @@ class H(BaseHTTPRequestHandler):
         err = valid_spec(d)
         if err:
             raise HTTPErr(400, err)
+        err = render_range_error(d)
+        if err:
+            raise HTTPErr(400, err, code='spec_range')
         imgs = (d.get('edits') or {}).get('images') or []
         aids = sorted({im['asset_id'] for im in imgs})
         if aids:   # 남의 그림 번호는 없는 것과 같다(404)
@@ -2248,8 +2285,10 @@ class H(BaseHTTPRequestHandler):
                 if not isinstance(j, str) or not ID_RE.match(j):
                     lost.append(str(j)[:80])
                     continue
-                n = con.execute("UPDATE jobs SET claimed=?, worker=? WHERE id=? AND status='rendering' AND (worker IS NULL OR worker=?)",
-                                (now, name, j, name)).rowcount
+                # 이름을 대고 점유한 작업기만 연장할 수 있다. 이름 없이(옛 작업기) 점유한 작업은 누구의 연장도 받지 않는다
+                # (처음 연장한 작업기에게 넘기면 남의 작업을 가로챌 수 있음). 그런 작업은 점유 제한 뒤 대기열로 돌아간다.
+                n = con.execute("UPDATE jobs SET claimed=? WHERE id=? AND status='rendering' AND worker=?",
+                                (now, j, name)).rowcount
                 if not n:
                     lost.append(j)
             return lost
@@ -2515,10 +2554,12 @@ def load_config(data):
         sys.exit('DS_DISK_FREE_ALERT 는 0~1 사이 비율(예: 0.1)')
     st['limits'] = {t: (st.get('lim_%s_month' % t, 0), st.get('lim_%s_day' % t, 0)) for t in tiers}
     img_bytes, img_px = 20_000_000, 50_000_000
+    render_cfg = None      # ds_config 값(도련·크기·페이지 한도) — 접수 범위를 렌더와 같게 (render_range_error)
     if _ds_config is not None:
         try:
             dc = _ds_config.load()
             img_bytes, img_px = int(dc['image_max_bytes']), int(dc['image_max_pixels'])
+            render_cfg = dc
         except Exception as e:
             sys.exit('ds_config 설정 오류: %s' % e)
     else:
@@ -2531,7 +2572,7 @@ def load_config(data):
                session_keys=keys('DS_SESSION_KEY'), link_keys=keys('DS_LINK_KEY'),
                iss=os.environ.get('DS_TOKEN_ISS', 'wizhome'), dev_auth=os.environ.get('DS_DEV_AUTH') == '1',
                trust_proxy=bool(st['trust_proxy']), image_edits=bool(st['image_edits']),
-               img_max_bytes=img_bytes, img_max_pixels=img_px, catalog=cat, admin_key=admin_key)
+               img_max_bytes=img_bytes, img_max_pixels=img_px, catalog=cat, admin_key=admin_key, render_cfg=render_cfg)
 
 
 DECODE_SEM = threading.BoundedSemaphore(2)

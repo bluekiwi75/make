@@ -149,7 +149,7 @@ def test_spec_validation_rejects(srv, spec):
 
 def test_spec_validation_accepts_v1(srv):
     a = srv.login('1001')
-    r = a.submit({'spec_version': 1, 'product_id': '677252W', 'design_id': 'D1', 'size': {'w_mm': 1800},
+    r = a.submit({'spec_version': 1, 'product_id': '677252W', 'design_id': 'D' + '0A' * 12, 'size': {'w_mm': 1800},
                   'edits': {'texts': [{'name': '텍스트 2', 'text': '두 줄\n글자'}], 'images': []},
                   'print': {'bleed_mm': 3, 'marks': False}, 'terms_version': '2026-12'})
     assert r.status == 201, r.body

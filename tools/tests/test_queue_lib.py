@@ -175,8 +175,9 @@ class QServer:
             jar[k] = v
         return Member(self, 'ds_session=' + jar['ds_session'], jar['ds_csrf'], sub)
 
-    def claim(self):
-        r = self.req('POST', '/api/worker/claim', b'', self.worker())
+    def claim(self, worker=None):
+        body = b'' if worker is None else json.dumps({'worker': worker}).encode()
+        r = self.req('POST', '/api/worker/claim', body, self.worker())
         assert r.status == 200, (r.status, r.body)
         return r.json()
 

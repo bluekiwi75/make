@@ -42,7 +42,7 @@ def test_heartbeat_keeps_lease_beyond_limit(tmp_path):
     try:
         m = srv.login()
         jid = m.submit().json()['id']
-        assert srv.claim()['id'] == jid
+        assert srv.claim('render-1')['id'] == jid
         t0 = time.time()
         while time.time() - t0 < 5:
             r = hb(srv, 'render-1', [jid])
@@ -53,7 +53,7 @@ def test_heartbeat_keeps_lease_beyond_limit(tmp_path):
         assert m.status(jid).json()['status'] == 'ready'
         # 연장하지 않으면 점유 제한 뒤 대기열로 돌아가고, 늦은 연장은 lost
         jid2 = m.submit({'product_id': 'P2'}).json()['id']
-        assert srv.claim()['id'] == jid2
+        assert srv.claim('render-1')['id'] == jid2
         time.sleep(3.5)
         assert m.status(jid2).json()['status'] == 'queued'
         assert hb(srv, 'render-1', [jid2]).json()['lost'] == [jid2]
@@ -65,14 +65,14 @@ def test_heartbeat_lost_cases_and_worker_record(srv):
     m = srv.login()
     j_run = m.submit({'product_id': 'P1'}).json()['id']
     j_wait = m.submit({'product_id': 'P2'}).json()['id']
-    assert srv.claim()['id'] == j_run
+    assert srv.claim('host-a')['id'] == j_run
     t = time.time()
     r = hb(srv, 'host-a', [j_run, j_wait, 'DS-20991231-000000000000', '../../etc', 5])
     assert r.status == 200
     lost = r.json()['lost']
     assert j_run not in lost
     assert j_wait in lost and 'DS-20991231-000000000000' in lost and '../../etc' in lost and '5' in lost
-    # 다른 작업기가 이미 연장(=점유)한 작업은 lost
+    # 다른 작업기가 점유한 작업은 lost
     assert hb(srv, 'host-b', [j_run]).json()['lost'] == [j_run]
     # 작업이 없어도(쉬는 중) 마지막 응답 시각은 기록
     assert hb(srv, 'host-idle', []).json() == {'ok': True, 'lost': [], 'lease': 600.0}
@@ -82,6 +82,34 @@ def test_heartbeat_lost_cases_and_worker_record(srv):
     assert set(rows) == {'host-a', 'host-b', 'host-idle'}
     assert abs(rows['host-a']['last_seen'] - t) < 5
     assert job['worker'] == 'host-a' and job['claimed'] >= t - 1
+
+
+def test_heartbeat_cannot_take_over_nameless_claim(tmp_path):
+    """이름 없이(옛 작업기) 점유한 작업은 어느 작업기의 연장도 받지 않는다: 처음 연장한 쪽이 점유를 가로채지 못한다.
+    연장되지 않으므로 점유 제한 뒤 대기열로 돌아가고, 이름을 대고 다시 점유한 작업기만 연장할 수 있다."""
+    srv = L.QServer(tmp_path, DS_LEASE_SEC=2)
+    try:
+        m = srv.login()
+        jid = m.submit().json()['id']
+        assert srv.claim()['id'] == jid                       # 이름 없음
+        with db(srv) as con:
+            before = con.execute('SELECT worker, claimed FROM jobs WHERE id=?', (jid,)).fetchone()
+        assert before['worker'] is None
+        time.sleep(0.3)
+        for name in ('intruder', 'render-1'):
+            assert hb(srv, name, [jid]).json()['lost'] == [jid]
+        with db(srv) as con:
+            after = con.execute('SELECT worker, claimed FROM jobs WHERE id=?', (jid,)).fetchone()
+        assert after['worker'] is None and after['claimed'] == before['claimed']   # 점유자·시각 그대로
+        time.sleep(3.5)                                        # 연장 없음 -> 점유 제한 뒤 대기열로
+        assert m.status(jid).json()['status'] == 'queued'
+        assert srv.claim('render-1')['id'] == jid
+        assert hb(srv, 'render-1', [jid]).json()['lost'] == []
+        assert hb(srv, 'intruder', [jid]).json()['lost'] == [jid]
+        with db(srv) as con:
+            assert con.execute('SELECT worker FROM jobs WHERE id=?', (jid,)).fetchone()[0] == 'render-1'
+    finally:
+        srv.stop()
 
 
 @pytest.mark.parametrize('body', [{'jobs': []}, {'worker': '', 'jobs': []}, {'worker': 'a b', 'jobs': []}, {'worker': 'x' * 65, 'jobs': []},
