@@ -139,7 +139,7 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
     const phone = normalizePhone(body.phone);
     if (mode === 'dev') {
       if (body.code !== '000000') throw new ApiError('BAD_CODE');
-      const rows = await q('select id, studio_id, role, name, token_epoch from members where phone = $1 order by created_at limit 1', [phone]);
+      const rows = await q('select id, studio_id, role, name, token_epoch from members where phone = $1 and deactivated_at is null order by created_at limit 1', [phone]);
       if (!rows.length) throw new ApiError('NO_MEMBER');
       return { body: { token: issue(rows[0]), name: rows[0].name, role: rows[0].role } };
     }
@@ -394,9 +394,12 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
     return { body: { days, from, to, ...(await studioStats(q, user.studio, from, to, { byDay: true })) } };
   }, A);
 
-  route('GET', '/admin/members', async ({ user }) => {
+  route('GET', '/admin/members', async ({ user, query }) => {
+    const all = query.get('all') === '1';
     const rows = await q(`
-      select m.id, m.name, m.phone, m.role, m.last_login_at,
+      select m.id, m.name, m.phone, m.role, m.last_login_at, m.deactivated_at,
+             (select count(*)::int from reservations x join classes xc on xc.id = x.class_id
+               where x.member_id = m.id and x.status in ('CONFIRMED', 'WAITLISTED') and xc.starts_at > now() and xc.canceled_at is null) as upcoming,
              coalesce((select sum(b.remaining) from pass_balance b where b.member_id = m.id and b.expires_on >= current_date), 0)::int as remaining,
              (select count(*)::int from reservations x join classes xc on xc.id = x.class_id
                where x.member_id = m.id and x.attendance = 'NO_SHOW' and xc.starts_at > now() - interval '30 days') as no_shows,
@@ -404,9 +407,10 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
                           when bool_or(lc.used_at is null and lc.revoked_at is null and lc.expires_at > now()) then 'pending'
                           else 'expired' end
               from login_codes lc where lc.member_id = m.id) as code_status
-      from members m where m.studio_id = $1 order by m.name`, [user.studio]);
+      from members m where m.studio_id = $1 and ($2 or m.deactivated_at is null) order by m.name`, [user.studio, all]);
     return { body: { members: rows.map((r) => ({ id: r.id, name: r.name, phone: r.phone, role: r.role,
-      remaining: r.remaining, codeStatus: r.code_status ?? 'none', lastLoginAt: r.last_login_at, noShows30d: r.no_shows })) } };
+      remaining: r.remaining, codeStatus: r.code_status ?? 'none', lastLoginAt: r.last_login_at, noShows30d: r.no_shows,
+      upcoming: r.upcoming, ...(r.deactivated_at ? { deactivated: true, deactivatedAt: r.deactivated_at } : {}) })) } };
   }, A);
 
   // 회원 등록과 첫 인증번호 발급. 코드는 이 응답에만 나간다.
@@ -425,13 +429,64 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
   }, A);
 
   // 인증번호 재발급. 기본으로 이 회원의 기존 로그인도 끊는다(폰 분실 대비).
+  // 회원 정보 수정. 번호가 바뀌면 링크에 번호가 들어 있으므로 새 링크를 발급한다(예전 링크·번호는 무효).
+  route('PATCH', '/admin/members/:id', async ({ user, params, body }) => {
+    need(isUuid(params.id) && (body.name !== undefined || body.phone !== undefined));
+    const name = body.name === undefined ? null : String(body.name).trim();
+    need(name === null || (name.length >= 1 && name.length <= 50));
+    const phone = body.phone === undefined ? null : normalizePhone(String(body.phone));
+    need(phone === null || (phone.length >= 9 && phone.length <= 15));
+    return tx(async (c) => {
+      const { rows: [m] } = await c.query('select id, role, phone, deactivated_at from members where id = $1 and studio_id = $2 for update',
+        [params.id, user.studio]);
+      if (!m) throw new ApiError('NOT_FOUND');
+      const phoneChanged = phone !== null && phone !== m.phone;
+      if (phoneChanged) {
+        const dup = await c.query('select 1 from members where studio_id = $1 and phone = $2 and id <> $3', [user.studio, phone, m.id]);
+        if (dup.rowCount) throw new ApiError('PHONE_TAKEN');
+      }
+      const { rows: [u] } = await c.query(`update members set name = coalesce($2, name), phone = coalesce($3, phone) where id = $1
+                                           returning id, name, phone, role`, [m.id, name, phone]);
+      const issued = phoneChanged && m.role === 'member' && !m.deactivated_at
+        ? await issueCode(c, secret, { memberId: m.id, issuedBy: user.sub, revokeSessions: false }) : null;
+      if (phoneChanged && !issued) await c.query(`update login_codes set revoked_at = now()
+        where member_id = $1 and used_at is null and revoked_at is null`, [m.id]);
+      return { body: { member: u, ...(issued ?? {}) } };
+    });
+  }, A);
+  // 이용 중지: 로그인 끊기, 링크·번호 무효, 앞으로의 예약 취소(횟수 반환, 대기자 승급). 기록은 남는다.
+  route('POST', '/admin/members/:id/deactivate', async ({ user, params }) => {
+    need(isUuid(params.id));
+    return tx(async (c) => {
+      const { rows: [m] } = await c.query('select id, role, deactivated_at from members where id = $1 and studio_id = $2 for update',
+        [params.id, user.studio]);
+      if (!m) throw new ApiError('NOT_FOUND');
+      if (m.role !== 'member') throw new ApiError('FORBIDDEN');
+      if (m.deactivated_at) return { body: { canceled: 0 } };
+      await c.query('update members set deactivated_at = now(), token_epoch = token_epoch + 1 where id = $1', [m.id]);
+      await c.query(`update login_codes set revoked_at = now() where member_id = $1 and used_at is null and revoked_at is null`, [m.id]);
+      const { rows } = await c.query(`select r.id from reservations r join classes cl on cl.id = r.class_id
+        where r.member_id = $1 and r.status in ('CONFIRMED', 'WAITLISTED') and cl.starts_at > now() and cl.canceled_at is null
+        order by cl.starts_at`, [m.id]);
+      for (const r of rows) await c.query('select * from cancel_reservation($1, $2, true)', [m.id, r.id]);
+      return { body: { canceled: rows.length } };
+    });
+  }, A);
+  route('POST', '/admin/members/:id/reactivate', async ({ user, params }) => {
+    need(isUuid(params.id));
+    const rows = await q(`update members set deactivated_at = null where id = $1 and studio_id = $2 returning id`, [params.id, user.studio]);
+    if (!rows.length) throw new ApiError('NOT_FOUND');
+    return { body: { id: rows[0].id } };
+  }, A);
+
   route('POST', '/admin/members/:id/login-code', async ({ user, params, body }) => {
     need(isUuid(params.id));
     return tx(async (c) => {
-      const { rows: [m] } = await c.query('select id, role from members where id = $1 and studio_id = $2 for update',
+      const { rows: [m] } = await c.query('select id, role, deactivated_at from members where id = $1 and studio_id = $2 for update',
         [params.id, user.studio]);
       if (!m) throw new ApiError('NOT_FOUND');
       if (m.role !== 'member') throw new ApiError('ADMIN_CODE_VIA_CLI');
+      if (m.deactivated_at) throw new ApiError('MEMBER_DEACTIVATED');
       const issued = await issueCode(c, secret, { memberId: m.id, issuedBy: user.sub,
         revokeSessions: body.revokeSessions !== false });
       return { status: 201, body: issued };
@@ -560,7 +615,7 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       if (rt.auth) {
         const t = verify((req.headers.authorization || '').replace(/^Bearer /, ''), secret);
         if (!t || !isUuid(t.sub)) throw new ApiError('UNAUTHORIZED');
-        const [m] = await q('select studio_id, role, token_epoch from members where id = $1', [t.sub]);
+        const [m] = await q('select studio_id, role, token_epoch from members where id = $1 and deactivated_at is null', [t.sub]);
         if (!m || m.token_epoch !== (t.v ?? 0)) throw new ApiError('UNAUTHORIZED');
         user = { sub: t.sub, studio: m.studio_id, role: m.role };
         if (rt.admin && user.role !== 'admin') throw new ApiError('FORBIDDEN');

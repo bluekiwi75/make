@@ -283,9 +283,10 @@ async function members() {
     catch (err) { toast(err.message, 'bad'); rg.disabled = false; } };
   app.append(reg, bulkBox());
 
-  const { members: ms } = await api('GET', '/admin/members');
+  const { members: everyone } = await api('GET', '/admin/members?all=1');
+  const ms = everyone.filter((m) => !m.deactivated); const stopped = everyone.filter((m) => m.deactivated && m.role === 'member');
   const plain = ms.filter((m) => m.role === 'member');
-  if (!plain.length) return app.append(el('p', 'empty', '아직 등록한 회원이 없어요.'));
+  if (!plain.length) { app.append(el('p', 'empty', '아직 등록한 회원이 없어요.')); return stoppedList(stopped); }
   const f = el('form', 'f panel'); f.append(el('h2', null, '수강권 지급'));
   const sel = el('select'); sel.id = 'gm'; for (const m of plain) sel.append(Object.assign(el('option', null, `${m.name} (${m.remaining}회)`), { value: m.id }));
   const mkl = (t, c) => { const l = el('label', null, t); l.append(c); f.append(l); return c; };
@@ -305,7 +306,26 @@ async function members() {
     mid.append(el('div', 'nm', m.name), el('div', 'sub', `${m.phone} · ${m.remaining}회${m.noShows30d ? ` · 최근 30일 결석 ${m.noShows30d}회` : ''}`));
     c.append(mid, label ? el('span', 'chip ' + cls, label) : el('span'));
     const act = el('div', 'full'); act.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap';
-    const hb = el('button', 'ghost', '수강권 내역'); const re = el('button', 'ghost', '로그인 링크 재발급'); act.append(hb, re);
+    const hb = el('button', 'ghost', '수강권 내역'); const re = el('button', 'ghost', '로그인 링크 재발급');
+    const ed = el('button', 'ghost', '정보 수정'), st = el('button', 'ghost', '이용 중지'); act.append(hb, re, ed, st);
+    ed.onclick = () => {
+      const n = Object.assign(el('input'), { value: m.name, className: 'm-name' }), p = Object.assign(el('input'), { value: m.phone, type: 'tel', className: 'm-phone' });
+      const l1 = el('label', null, '이름'); l1.append(n); const l2 = el('label', null, '휴대폰 번호'); l2.append(p);
+      const save = el('button', null, '저장'), no = el('button', 'ghost', '취소'); no.onclick = () => members();
+      const box = el('div', 'edit'); const row = el('div', 'acts'); row.append(no, save);
+      box.append(l1, l2, el('p', 'tip', '번호를 바꾸면 새 로그인 링크가 나오고 예전 링크는 못 써요.'), row); act.replaceChildren(box);
+      save.onclick = async () => { save.disabled = true;
+        try { const r = await api('PATCH', `/admin/members/${m.id}`, { name: n.value, phone: p.value });
+          if (r.link) app.replaceChildren(el('h1', null, '번호를 바꿨어요'), codeCard(r.member.name, r)); else { toast('저장했어요'); members(); } }
+        catch (err) { toast(err.message, 'bad'); save.disabled = false; } };
+    };
+    st.onclick = () => {
+      const yes = el('button', 'bad', '이용 중지'), no = el('button', 'ghost', '취소'); no.onclick = () => members();
+      act.replaceChildren(el('span', 'muted', `로그인이 끊기고 예정된 예약 ${m.upcoming}건이 취소돼요(횟수 반환). 수강권과 기록은 남아요.`), yes, no);
+      yes.onclick = async () => { yes.disabled = true;
+        try { const r = await api('POST', `/admin/members/${m.id}/deactivate`); toast(`이용 중지했어요${r.canceled ? ` (예약 ${r.canceled}건 취소)` : ''}`); members(); }
+        catch (err) { toast(err.message, 'bad'); yes.disabled = false; } };
+    };
     hb.onclick = async () => {
       const had = c.querySelector('.histbox'); if (had) return had.remove();
       hb.disabled = true;
@@ -324,6 +344,19 @@ async function members() {
     };
     c.append(act); app.append(c);
   }
+  stoppedList(stopped);
+}
+function stoppedList(stopped) {
+  if (!stopped.length) return;
+  const d = el('details', 'panel bulk'); d.append(el('summary', null, `중지된 회원 보기 (${stopped.length}명)`));
+  for (const m of stopped) {
+    const row = el('div', 'hrow'); const left = el('div'); left.append(el('div', 'nm', m.name), el('div', 'sub', `${m.phone} · 남은 ${m.remaining}회`));
+    const b = el('button', 'ghost', '다시 사용'); b.onclick = async () => { b.disabled = true;
+      try { await api('POST', `/admin/members/${m.id}/reactivate`); toast('다시 사용할 수 있어요. 로그인 링크를 재발급해 보내 주세요'); members(); }
+      catch (err) { toast(err.message, 'bad'); b.disabled = false; } };
+    row.append(left, b); d.append(row);
+  }
+  app.append(d);
 }
 
 let statDays = 7;

@@ -5,6 +5,7 @@ export const ERRORS = {
   CLASS_CANCELED:        [409, '폐강된 수업이에요'],
   NOT_OPEN_YET:          [409, '아직 예약이 열리지 않았어요'],
   BALANCE_BELOW_ZERO:    [409, '남은 횟수보다 많이 뺄 수 없어요'],
+  MEMBER_DEACTIVATED:    [409, '이용 중지된 회원이에요. 먼저 "다시 사용"을 눌러 주세요'],
   ATTENDANCE_TOO_EARLY:  [409, '수업 시작 30분 전부터 체크할 수 있어요'],
   ALREADY_RESERVED:      [409, '이미 예약한 수업이에요'],
   NO_PASS:               [402, '사용할 수 있는 수강권이 없어요'],

@@ -43,7 +43,7 @@ export async function verifyCode(pool, secret, { phone, code }) {
     const { rows } = await client.query(
       `select lc.id, lc.member_id, lc.code_hash, lc.failed_attempts
        from login_codes lc join members m on m.id = lc.member_id
-       where m.phone = $1 and lc.kind = $2 and lc.used_at is null and lc.revoked_at is null and lc.expires_at > now()
+       where m.phone = $1 and m.deactivated_at is null and lc.kind = $2 and lc.used_at is null and lc.revoked_at is null and lc.expires_at > now()
        order by lc.id for update of lc`, [phone, kind]);
     let hit = null;
     for (const r of rows) {

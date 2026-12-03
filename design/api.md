@@ -176,3 +176,14 @@ HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른�
 
 조정은 회원의 수강권 전부를 id 순으로 잠그므로(예약과 같은 순서) 동시 예약과 겹쳐도 잔여가 음수가 되지 않습니다. 관리자 지급·조정 행에는 `created_by`가 남습니다.
 
+## 회원 수정·이용 중지 (migration 005: `members.deactivated_at`)
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| PATCH | `/admin/members/:id` | `{name?, phone?}` → `{member, link?, code?…}`. 번호가 바뀌면 새 링크(예전 링크·번호 무효), 중복이면 409 `PHONE_TAKEN` |
+| POST | `/admin/members/:id/deactivate` | 회원만(관리자 403). 로그인 끊기, 링크·번호 무효, 앞으로의 예약을 관리자 취소(환급·대기 승급) → `{canceled}` |
+| POST | `/admin/members/:id/reactivate` | 다시 사용. 링크는 재발급해야 한다 |
+| GET | `/admin/members?all=1` | 중지된 회원도 포함(`deactivated: true`). 기본은 활성 회원만. 각 회원에 `upcoming`(앞으로의 유효 예약 수) |
+
+중지된 회원은 기존 토큰 401, 링크·번호 로그인 401, 링크 재발급 409 `MEMBER_DEACTIVATED`. 삭제는 없다(예약·원장 보존).
+

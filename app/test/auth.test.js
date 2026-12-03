@@ -217,3 +217,55 @@ test('링크: 다른 번호에 내 토큰을 붙이면 실패', async () => {
   assert.equal((await login('01011110105', tokenOf(a.body.link))).status, 401);
   assert.equal((await login('01011110104', tokenOf(b.body.link))).status, 401);
 });
+
+const hoursFromNow = (h) => new Date(Date.now() + h * 3600e3).toISOString();
+const reserveAs = (token, classId) => fetch(base + '/reservations', { method: 'POST', headers: { 'content-type': 'application/json',
+  authorization: `Bearer ${token}`, 'idempotency-key': crypto.randomUUID() }, body: JSON.stringify({ classId }) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+
+test('이용 중지: 토큰·링크·번호 로그인 막힘, 앞으로의 예약 취소+환급+대기 승급, 다시 사용 후 재발급 링크로 로그인', async () => {
+  base = await start({});   // 앞 테스트의 IP별 실패 횟수와 분리
+  const a = await register(A, '중지될', '010-1111-7001'); const b = await register(A, '대기자', '010-1111-7002');
+  const ta = (await login('01011117001', tokenOf(a.body.link))).body.token;
+  const tb = (await login('01011117002', tokenOf(b.body.link))).body.token;
+  for (const id of [a.body.member.id, b.body.member.id]) await pool.query(`select grant_pass($1, '10회권', 5, '2099-12-31')`, [id]);
+  const cls = await call('/admin/classes', { method: 'POST', token: A.admin, body: { name: '매트', instructor: '지윤',
+    startsAt: hoursFromNow(30), endsAt: hoursFromNow(31), capacity: 1 } });
+  assert.equal((await reserveAs(ta, cls.body.id)).body.status, 'CONFIRMED');
+  assert.equal((await reserveAs(tb, cls.body.id)).body.status, 'WAITLISTED');
+  // 관리자 대상, 다른 스튜디오는 막힘
+  assert.equal((await call(`/admin/members/${A.adminId}/deactivate`, { method: 'POST', token: A.admin })).status, 403);
+  assert.equal((await call(`/admin/members/${a.body.member.id}/deactivate`, { method: 'POST', token: B.admin })).status, 404);
+  const d = await call(`/admin/members/${a.body.member.id}/deactivate`, { method: 'POST', token: A.admin });
+  assert.equal(d.status, 200); assert.equal(d.body.canceled, 1);
+  assert.equal((await call('/me/pass', { token: ta })).status, 401);
+  assert.equal((await login('01011117001', tokenOf(a.body.link))).status, 401);
+  assert.equal((await login('01011117001', a.body.code)).status, 401);
+  const { rows: [bal] } = await pool.query('select sum(remaining)::int n from pass_balance where member_id = $1', [a.body.member.id]);
+  assert.equal(bal.n, 5);
+  const mine = (await call('/me/reservations', { token: tb })).body.reservations.find((r) => r.classId === cls.body.id);
+  assert.equal(mine.status, 'CONFIRMED');
+  // 목록: 기본은 숨김, all=1이면 deactivated 표시. 중지 상태에서는 링크 재발급 불가
+  assert.ok(!(await call('/admin/members', { token: A.admin })).body.members.some((m) => m.id === a.body.member.id));
+  assert.equal((await call('/admin/members?all=1', { token: A.admin })).body.members.find((m) => m.id === a.body.member.id).deactivated, true);
+  assert.equal((await reissue(A, a.body.member.id)).status, 409);
+  assert.equal((await call(`/admin/members/${a.body.member.id}/reactivate`, { method: 'POST', token: A.admin })).status, 200);
+  const re = await reissue(A, a.body.member.id);
+  assert.equal((await login('01011117001', tokenOf(re.body.link))).status, 200);
+});
+
+test('회원 정보 수정: 이름·번호 변경, 번호 중복 409, 번호가 바뀌면 새 링크가 오고 옛 링크는 무효', async () => {
+  base = await start({});
+  const a = await register(A, '바꿀', '010-1111-7101'); await register(A, '다른', '010-1111-7102');
+  const id = a.body.member.id;
+  const edit = (body, token = A.admin) => call(`/admin/members/${id}`, { method: 'PATCH', token, body });
+  const n = await edit({ name: '바뀐이름' });
+  assert.equal(n.status, 200); assert.equal(n.body.member.name, '바뀐이름'); assert.equal(n.body.link, undefined);
+  assert.equal((await edit({ phone: '010-1111-7102' })).status, 409);
+  assert.equal((await edit({ name: ' ' })).status, 400);
+  assert.equal((await edit({ name: 'x' }, B.admin)).status, 404);
+  const p = await edit({ phone: '010-1111-7103' });
+  assert.equal(p.status, 200); assert.match(p.body.link, /^\/#p=01011117103&t=/);
+  assert.equal((await login('01011117101', tokenOf(a.body.link))).status, 401);
+  assert.equal((await login('01011117103', tokenOf(a.body.link))).status, 401);
+  assert.equal((await login('01011117103', tokenOf(p.body.link))).status, 200);
+});
