@@ -12,6 +12,7 @@ P="psql -h /tmp -p 54329 -U postgres -v ON_ERROR_STOP=1 -q"
 $P -c "create database t" postgres
 cp "$DIR/schema.sql" "$DIR/test.sql" /tmp/ && chmod a+r /tmp/schema.sql /tmp/test.sql
 $P -d t -f /tmp/schema.sql
+for f in "$DIR"/migrations/*.sql; do [ -e "$f" ] || continue; cp "$f" /tmp/mig.sql && chmod a+r /tmp/mig.sql && $P -d t -f /tmp/mig.sql; done
 $P -d t -f /tmp/test.sql
 # 동시성: 정원 3명 수업에 회원 30명이 동시에 예약
 CLASS=$($P -d t -At -c "select id from classes where name='동시성'")

@@ -1,9 +1,7 @@
 import pg from 'pg';
 import { randomBytes } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
-import path from 'node:path';
 import { createServer } from './server.js';
+import { ensureSchema } from './migrate.js';
 
 const env = process.env;
 const { DATABASE_URL, PORT = '3000', SECRET, STUDIO_TZ = 'Asia/Seoul' } = env;
@@ -22,20 +20,7 @@ const pool = new pg.Pool({ connectionString: DATABASE_URL, max: 10 });
 // 날짜 계산(수강권 만료일 등)이 한국 날짜 기준이 되도록 연결마다 시간대를 고정
 pool.on('connect', (c) => { c.query(`set timezone to '${STUDIO_TZ.replace(/'/g, '')}'`).catch(() => {}); });
 
-// 빈 DB면 스키마를 만든다(처음 한 번). 여러 인스턴스가 동시에 떠도 한 번만.
-async function ensureSchema() {
-  const c = await pool.connect();
-  try {
-    await c.query('select pg_advisory_lock(7310001)');
-    const { rows: [r] } = await c.query(`select to_regclass('public.studios') is not null as ok`);
-    if (!r.ok) {
-      const file = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'design', 'schema.sql');
-      await c.query(await readFile(file, 'utf8'));
-      console.log('빈 DB여서 스키마를 만들었습니다.');
-    }
-  } finally { await c.query('select pg_advisory_unlock(7310001)').catch(() => {}); c.release(); }
-}
-await ensureSchema();
+await ensureSchema(pool);
 
 createServer(pool, { secret: SECRET || randomBytes(32).toString('hex'), authMode: AUTH_MODE, tz: STUDIO_TZ,
   trustProxy: Number(env.TRUST_PROXY) || 0, opsToken: env.OPS_TOKEN || '',
