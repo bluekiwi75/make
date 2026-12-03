@@ -8,6 +8,7 @@ import { ApiError, toResponse } from './errors.js';
 import { issueCode, verifyCode } from './codes.js';
 import { renderNotification } from './notify.js';
 import { studioStats, latencyRing, alerter } from './stats.js';
+import { reservationIcs } from './ics.js';
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css' };
@@ -180,6 +181,25 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       reservationId: r.reservation_id, status: r.status,
       ...(r.status === 'WAITLISTED' ? { waitlistPosition: r.waitlist_position } : {}) } };
   });
+
+  // 캘린더에 추가: 10분짜리 서명 주소를 주고, 그 주소가 .ics를 내려 준다(카톡 안 브라우저에서도 이동만으로 열리게).
+  // 토큰에는 예약 id와 만료만 들어간다(개인정보 없음). 로그인 토큰과 섞이지 않게 k:'ics'.
+  route('POST', '/reservations/:id/ics', async ({ user, params }) => {
+    need(isUuid(params.id));
+    const rows = await q(`select 1 from reservations where id = $1 and member_id = $2 and status = 'CONFIRMED'`, [params.id, user.sub]);
+    if (!rows.length) throw new ApiError('NOT_FOUND');
+    return { body: { url: '/ics/' + sign({ k: 'ics', rid: params.id, exp: Math.floor(Date.now() / 1000) + 600 }, secret) } };
+  });
+  route('GET', '/ics/:token', async ({ params }) => {
+    const t = verify(params.token, secret);
+    if (!t || t.k !== 'ics' || !isUuid(t.rid)) throw new ApiError('NOT_FOUND');
+    const [r] = await q(`select r.id, c.name, c.instructor, c.starts_at, c.ends_at, s.name as studio
+      from reservations r join classes c on c.id = r.class_id join studios s on s.id = c.studio_id
+      where r.id = $1 and r.status = 'CONFIRMED'`, [t.rid]);
+    if (!r) throw new ApiError('NOT_FOUND');
+    return { raw: { type: 'text/calendar; charset=utf-8', headers: { 'content-disposition': 'attachment; filename="class.ics"' },
+      body: reservationIcs({ reservationId: r.id, className: r.name, instructor: r.instructor, studioName: r.studio, startsAt: r.starts_at, endsAt: r.ends_at }) } };
+  }, { auth: false });
 
   route('DELETE', '/reservations/:id', async ({ user, params }) => {
     need(isUuid(params.id));
@@ -594,6 +614,9 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       res.end(JSON.stringify(body));
     };
+    const sendRaw = (status, { type, body, headers = {} }) => {
+      res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store', ...headers }); res.end(body);
+    };
     const t0 = performance.now();
     if (req.method === 'POST' && url.pathname === '/reservations') res.on('finish', () => latency.add(performance.now() - t0));
     try {
@@ -631,7 +654,7 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
         || req.socket.remoteAddress || '';
       const out = await rt.handler({ user, body, params: rt.re.exec(url.pathname).groups ?? {},
         query: url.searchParams, headers: req.headers, ip });
-      send(out.status ?? 200, out.body);
+      if (out.raw) sendRaw(out.status ?? 200, out.raw); else send(out.status ?? 200, out.body);
     } catch (e) {
       const r = toResponse(e);
       if (r.status === 500) { console.error(e); alert(req.method, url.pathname, e); }

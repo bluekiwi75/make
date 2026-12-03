@@ -187,3 +187,12 @@ HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른�
 
 중지된 회원은 기존 토큰 401, 링크·번호 로그인 401, 링크 재발급 409 `MEMBER_DEACTIVATED`. 삭제는 없다(예약·원장 보존).
 
+## 캘린더에 추가(.ics)
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| POST | `/reservations/:id/ics` | 본인의 확정 예약만 → `{url:"/ics/<토큰>"}` (10분 유효, 토큰에는 예약 id와 만료만) |
+| GET | `/ics/:token` | 인증 없음. `text/calendar`, `content-disposition: attachment; filename="class.ics"`. VEVENT + VALARM(1시간 전). 만료·위조는 404 |
+
+일회성 추가라 이후 시간 변경·취소는 캘린더에 반영되지 않는다(알림 탭으로 전달).
+

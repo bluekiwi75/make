@@ -119,6 +119,12 @@ async function renderMine(tab = 'upcoming') {
 
 function cancelBox(r) {
   const box = el('div', 'full'); box.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;align-items:center';
+  if (r.status === 'CONFIRMED') {
+    const cal = el('button', 'ghost', '캘린더에 추가'); box.append(cal);
+    cal.onclick = async () => { cal.disabled = true;
+      try { const { url } = await api('POST', `/reservations/${r.id}/ics`); location.href = url; } catch (e) { toast(e.message, 'bad'); }
+      finally { cal.disabled = false; } };
+  }
   const b = el('button', 'ghost', r.status === 'WAITLISTED' ? '대기 취소' : '취소'); box.append(b);
   b.onclick = () => {
     const free = new Date(r.startsAt) - Date.now() >= r.cancelCutoffMinutes * 60000;
