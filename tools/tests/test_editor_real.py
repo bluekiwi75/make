@@ -310,3 +310,56 @@ def test_real_issue_rejections(browser, tmp_path):
         c2.close()
     finally:
         st.close(); q.stop()
+
+
+def test_real_preview_overlaps_ack(browser, tmp_path):
+    """A40 실서버: DS_PREVIEW_REQUIRED=1 -> 편집기 미리보기 요청(실제 POST /api/previews) -> 작업기 대신 겹침·보류 사유와 PNG를 올림
+    -> 편집기가 실제 PNG와 상자를 보이고 ①② 확인 뒤 접수(실제 서버가 preview_id·ack_preview·ack_overlaps 검사) -> 201"""
+    q = start_queue(tmp_path, DS_PREVIEW_REQUIRED=1)
+    m = q.login('2006', 'premium')
+    st = Stub(api=True, upstream=q.port)
+    c = member_ctx(browser, st, m, FAST)
+    try:
+        cfg = m.jreq('GET', '/api/me').json().get('preview')
+        if not isinstance(cfg, dict) or not cfg.get('enabled'):
+            pytest.skip('실서버 미리보기가 꺼져 있음(렌더 설정 없음): %r' % (cfg,))
+        pg = c.page('?product=' + PID)
+        fill_field(pg, 'dream', 'DREAMY')
+        open_issue(pg)
+        pg.check('#iss-agree')
+        assert pg.is_disabled('#iss-submit')
+        ovs = [{'name': 'dream', 'reason': 'overlap', 'detail': '겹침 7%', 'box_px': [300, 20, 450, 80], 'box_mm': [0, 0, 1, 1],
+                'other': 'summer', 'other_box_px': [200, 5, 330, 50], 'other_box_mm': [0, 0, 1, 1], 'pct': 7.0}]
+        pg.click('#pv-start')
+        pg.wait_for_function("document.getElementById('iss-pv').dataset.state === 'waiting'", timeout=8000)
+        job = fulfill_preview(q, overlaps=ovs, blocking=['글자 겹침: dream'])
+        pg.wait_for_function("document.getElementById('iss-pv').dataset.state === 'ready'", timeout=10000)
+        assert job['edits']['texts'] == [{'name': 'dream', 'text': 'DREAMY'}] and job['size'] == {'w_mm': 254}
+        assert pg.evaluate("document.getElementById('pv-img').naturalWidth") == 600          # 실제 서버의 PNG
+        assert pg.locator('#pv-boxes .pvbox.r-overlap').count() == 1 and '"dream": 다른 글자와 겹칠 수 있음' in pg.inner_text('#pv-overlaps')
+        assert '보류' in pg.inner_text('#pv-overlaps') and pg.is_visible('#pv-ack-overlap-row')
+        pg.check('#pv-ack-color')
+        assert pg.is_disabled('#iss-submit')
+        # 화면을 건너뛴 요청은 실제 서버가 거절(겹침 확인 없음 400, 미리보기 없음 400)
+        pvid = pg.evaluate('window.__ds.preview().id')
+        spec = pg.evaluate('window.__ds.issueSpec()')
+        r = m.jreq('POST', '/api/jobs', dict(spec, preview_id=pvid, ack_preview=True))
+        assert r.status == 400 and r.json()['code'] == 'overlap_unconfirmed', (r.status, r.body)
+        r = m.jreq('POST', '/api/jobs', spec)
+        assert r.status == 400 and r.json()['code'] == 'preview_required', (r.status, r.body)
+        pg.check('#pv-ack-overlap')
+        shot(pg, 'real-preview-overlaps')
+        pg.click('#iss-submit')
+        pg.wait_for_function("document.getElementById('job-state').textContent.startsWith('대기 중')", timeout=8000)
+        jid = pg.inner_text('#job-id')
+        assert m.status(jid).status == 200
+        # 접수 뒤 편집을 바꾸면 이전 미리보기는 '다름'(실제 서버도 preview_mismatch로 거절)
+        pg.click('#iss-close')
+        fill_field(pg, 'dream', 'DREAMS')
+        open_issue(pg)
+        assert pg.get_attribute('#iss-pv', 'data-state') == 'stale'
+        r = m.jreq('POST', '/api/jobs', dict(pg.evaluate('window.__ds.issueSpec()'), preview_id=pvid, ack_preview=True, ack_overlaps=True))
+        assert r.status == 409 and r.json()['code'] == 'preview_mismatch', (r.status, r.body)
+        assert not pg.errors
+    finally:
+        c.close(); st.close(); q.stop()

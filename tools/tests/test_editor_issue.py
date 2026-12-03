@@ -263,6 +263,7 @@ def test_issue_flow(member, stub):
     assert len(posts) == 1 and posts[0][0] > t_save
     spec = dict(posts[0][3])
     pv_id = spec.pop('preview_id')
+    assert spec.pop('ack_preview') is True and 'ack_overlaps' not in spec      # 겹침 없는 미리보기: ②만
     assert pv_id in stub.pvs and stub.pv_key(stub.pvs[pv_id]['spec']) == stub.pv_key(spec)    # 마지막 미리보기와 같은 내용
     assert spec == {'spec_version': 1, 'product_id': PID, 'design_id': did, 'size': {'w_mm': 508},
                     'edits': {'texts': [{'name': 'summer', 'text': '<i>'}], 'images': [{'name': SLOT, 'asset_id': aid}]},

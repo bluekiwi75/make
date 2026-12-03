@@ -1178,7 +1178,7 @@
       });
       list.forEach(function (o) { var k = (isText(o) ? 't:' : o.type + ':') + o.dsName; seen[k] = (seen[k] || 0) + 1; });
       tpl = { source: t.source, sample_id: t.sample_id || null, product_id: t.product_id, data: t,
-        texts: [], images: [], objs: {}, orig: {}, origImg: {}, base: {}, notes: {}, over: {}, edge: {}, uploading: {}, lowPpi: {},
+        texts: [], images: [], objs: {}, orig: {}, origImg: {}, base: {}, notes: {}, over: {}, uploading: {}, lowPpi: {},
         fields: t.text_fields || Object.create(null), closed: false };
       list.forEach(function (o) {
         canvas.add(o);
@@ -1245,26 +1245,23 @@
     var ratio = wO > 0 ? wN / wO : (wN > 0 ? Infinity : 1);
     var k = ratio > 1 ? Math.max(FIT_MIN, 1 / ratio) : 1;
     var over = ratio * k > FIT_TOL + 1e-9;
-    var al = fieldAlign(n), o0, o1, n0, n1;
+    var al = fieldAlign(n);
+    if (al) o.set('textAlign', al);      // 여러 줄이면 렌더처럼 줄마다 같은 기준으로
     if (b.psd) {
       var fs = b.fontSize * k;
       var w = natWidth(o, cur, fs);
       var sh = al === 'left' ? (w - wO) / 2 : al === 'right' ? (wO - w) / 2 : 0;
       var rad = b.angle * Math.PI / 180;
       o.set({ text: cur, fontSize: fs, width: Math.max(4, w + 2), scaleX: 1, left: b.left + sh * Math.cos(rad), top: b.top + sh * Math.sin(rad) });
-      o0 = b.left - wO / 2; o1 = b.left + wO / 2; n0 = b.left + sh - w / 2; n1 = b.left + sh + w / 2;
     } else {
       var wd = wN * k;
       var x = al === 'center' ? b.left + (wO - wd) / 2 : al === 'right' ? b.left + wO - wd : b.left;
       o.set({ text: cur, fontSize: b.fontSize, width: Math.max(4, wN + 2), scaleX: k, left: x });
-      o0 = b.left; o1 = b.left + wO; n0 = x; n1 = x + wd;
     }
     o.initDimensions(); o.setCoords(); o.dirty = true;
-    /* 정렬 기준으로 놓았을 때 판(캔버스) 가장자리 밖으로 원래보다 더 나가면 경고(막지는 않음 — 실제 판단은 서버 미리보기) */
-    var edge = !over && ((n0 < -0.5 && n0 < o0 - 0.5) || (n1 > W + 0.5 && n1 > o1 + 0.5));
+    /* 넘침 판정은 렌더처럼 정렬과 무관(가장 긴 줄 폭 / 원래 폭). 정렬은 놓는 자리에만 쓰여 겹침 위치가 렌더와 같아진다 */
     tpl.over[n] = over;
-    tpl.edge[n] = edge;
-    return { ratio: ratio, k: k, over: over, edge: edge, align: al };
+    return { ratio: ratio, k: k, over: over, align: al };
   }
   function refitAll() {
     if (mode !== 'template' || !tpl) return;
@@ -1290,13 +1287,8 @@
     var msg = li.querySelector('.msg');
     msg.className = 'msg';
     li.classList.toggle('over', !!fit.over);
-    li.classList.toggle('edge', !!fit.edge);
     if (limitHit) { msg.textContent = max + '자까지만 입력할 수 있습니다' + (fm ? '(이 칸의 글자 수 한도, 줄바꿈 제외)' : '') + '. 넘는 글자는 잘렸습니다.'; msg.classList.add('err'); }
     else if (fit.over) { msg.textContent = '글자가 너무 깁니다. 인쇄할 때 60%까지 줄여도 칸을 넘칩니다. 글자를 줄여 주세요.'; msg.classList.add('err'); }
-    else if (fit.edge) {
-      msg.textContent = (fit.align ? ALIGN_KO[fit.align] + ' 기준으로 놓으면' : '글자가') + ' 판 가장자리 밖으로 나갈 수 있습니다. 글자를 줄이거나 "인쇄 결과 미리보기"로 확인해 주세요.';
-      msg.classList.add('warn');
-    }
     else if (fit.k < 0.999) { msg.textContent = '칸에 맞추려고 글자 폭을 ' + Math.round(fit.k * 100) + '%로 줄여 넣습니다.'; msg.classList.add('warn'); }
     else msg.textContent = '';
   }
@@ -1457,7 +1449,7 @@
         var c = o.clipPath; x0 = Math.max(0, c.left); y0 = Math.max(0, c.top); x1 = Math.min(W, c.left + c.width); y1 = Math.min(H, c.top + c.height);
       }
       var d = document.createElement('div');
-      d.className = 'box' + (tpl.over[n] ? ' over' : tpl.edge[n] ? ' edge' : '') + (act === o ? ' cur' : '');
+      d.className = 'box' + (tpl.over[n] ? ' over' : '') + (act === o ? ' cur' : '');
       d.setAttribute('data-name', n);
       d.style.left = (x0 * zoom - 3) + 'px'; d.style.top = (y0 * zoom - 3) + 'px';
       d.style.width = Math.max(6, (x1 - x0) * zoom + 6) + 'px'; d.style.height = Math.max(6, (y1 - y0) * zoom + 6) + 'px';
@@ -1504,10 +1496,7 @@
   function getEditIssues() {
     if (mode !== 'template' || !tpl) return [];
     var out = [];
-    tpl.texts.forEach(function (n) {
-      if (tpl.over[n]) out.push({ name: n, code: 'overflow', msg: '글자가 칸을 넘칩니다' });
-      else if (tpl.edge[n]) out.push({ name: n, code: 'edge', msg: '판 가장자리 밖으로 나갈 수 있습니다' });
-    });
+    tpl.texts.forEach(function (n) { if (tpl.over[n]) out.push({ name: n, code: 'overflow', msg: '글자가 칸을 넘칩니다' }); });
     tpl.images.forEach(function (n) {
       var o = tpl.objs[n];
       if (tpl.uploading[n]) out.push({ name: n, code: 'uploading', msg: '그림을 올리는 중입니다' });
@@ -2519,7 +2508,6 @@
     getEditIssues().forEach(function (i) {
       if (i.code === 'not_uploaded') ul.appendChild(mkLi('그림 "' + i.name + '": 서버에 올리지 않은 그림이라 원본 그림으로 만듭니다.', 'warn'));
       if (i.code === 'overflow') ul.appendChild(mkLi('글자 "' + i.name + '": 칸을 넘칩니다. 글자를 줄여야 만들 수 있습니다.', 'err'));
-      if (i.code === 'edge') ul.appendChild(mkLi('글자 "' + i.name + '": 판 가장자리 밖으로 나갈 수 있습니다. 인쇄 결과 미리보기로 확인해 주세요.', 'warn'));
       if (i.code === 'uploading') ul.appendChild(mkLi('그림 "' + i.name + '": 아직 올리는 중입니다.', 'err'));
     });
     if (!ed.texts.length && !ed.images.length) ul.appendChild(mkLi('바꾼 칸이 없습니다. 원본 그대로 만듭니다.'));
@@ -2682,7 +2670,7 @@
       pvFail('failed', '서버에 연결하지 못해 미리보기를 요청하지 못했습니다. 연결을 확인하고 다시 시도해 주세요.');
     });
   }
-  function pvTimedOut() { return Date.now() - pv.t0 > Math.max(10, Number(CFG.previewTimeoutSec) || 180) * 1000; }
+  function pvTimedOut() { return Date.now() - pv.t0 > Math.max(1, Number(CFG.previewTimeoutSec) || 180) * 1000; }
   function pvTimeout() {
     pvFail('timeout', '미리보기가 ' + pvElapsed() + '초 안에 끝나지 않아 기다리기를 멈췄습니다. 서버가 바쁠 수 있습니다. 잠시 뒤 다시 시도해 주세요.');
   }
@@ -2904,7 +2892,7 @@
     $('iss-agree').checked = false;
     $('pv-ack-overlap').checked = false; $('pv-ack-color').checked = false;
     var ns = pvNoService();
-    if (ns && pv.state === 'none') { pv.state = ns; pv.fromMe = true; }
+    if (ns && (pv.state === 'none' || pv.fromMe)) { pvStop(); pv.state = ns; pv.fromMe = true; }
     else if (!ns && pv.fromMe) { pv.state = 'none'; pv.fromMe = false; }
     $('pv-ack-overlap-text').textContent = typeof CFG.ackOverlapText === 'string' && CFG.ackOverlapText ? CFG.ackOverlapText :
       '① 미리보기에 표시된 곳의 글자가 겹치거나 넘친 채로 인쇄될 수 있음을 확인했습니다.';
@@ -3365,7 +3353,7 @@
   function openProduct(pid) {
     return getTemplate(pid, null).then(openTemplate).then(function () {
       persist();
-      toast('템플릿 ' + pid + '을(를) 열었습니다. 표시된 칸만 바꿀 수 있습니다');
+      toast('템플릿 ' + pid + '을(를) 열었습니다. ' + (tpl && tpl.closed ? '편집 칸은 준비 중입니다' : '표시된 칸만 바꿀 수 있습니다'));
     }, function (e) {
       notice('product', (e && e.userMsg) || '템플릿을 불러오지 못했습니다.');
       var local = readLocal();

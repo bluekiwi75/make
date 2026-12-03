@@ -191,10 +191,7 @@ body.tpl .modelabel{background:#1f7a4d}
 .fields button:disabled{opacity:.45;cursor:not-allowed}
 /* ---------- 편집 칸 제한 (D31) / 인쇄 결과 미리보기 (A40, D30) ---------- */
 .fields .al{font-size:10px;color:#1f5f8b;background:#e8f2fb;border-radius:3px;padding:0 5px}
-.fields li.edge{border-color:#d08a00}
 .fields li.closed{background:#fff8e6;border-color:#f0d58a;color:#5a4300;font-size:12px;line-height:1.6}
-.boxes .box.edge{border-color:#d08a00;background:rgba(208,138,0,.10)}
-.boxes .box.edge b{background:#d08a00}
 .top button:disabled{opacity:.45;cursor:not-allowed}
 .pv .pv-help{margin:0 0 6px}
 .pv-prog{width:140px;height:8px;accent-color:var(--brand)}
