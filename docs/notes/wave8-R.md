@@ -4,7 +4,8 @@
 D38의 추측 값이거나 제 추측이며 설정으로 뺐습니다. 자체 검사·화소 비교 통과는 인쇄소가 받는다는 뜻이 아닙니다.
 
 바꾼 파일: `tools/ds_worker.py`, `tools/render_job.py`, `tools/ds_editable.py`, `tools/make_catalog.py`, `tools/ds_batch.py`,
-`tools/ds_config.py`(설정 3개 추가·검사 2줄·함수 1개, Edit로 해당 줄만), `tools/compare_pdfx.py`(새), `tools/deploy/ds-worker.env.example`.
+`tools/ds_config.py`(설정 3개 추가·검사 2줄·함수 1개, 해당 줄만), `tools/compare_pdfx.py`(새), `tools/deploy/ds-worker.env.example`,
+`tools/tests/test_render_icc_pin.py`(운영 설정 시험에 STRICT=0 한 줄).
 새 시험: `tools/tests/test_worker_overlap.py`, `test_render_font_strict.py`, `test_editable_wave8.py`, `test_batch_list.py`, `test_compare_pdfx.py`.
 RENDER_VERSION은 올리지 않았습니다(그림이 바뀌는 수정 없음. 글꼴 검사는 상태만 바꿈).
 
@@ -120,4 +121,5 @@ RENDER_VERSION은 올리지 않았습니다(그림이 바뀌는 수정 없음. �
 
 ## 실행 기록
 - 새 시험 32개 통과: test_worker_overlap 11, test_render_font_strict 4, test_editable_wave8 8, test_batch_list 4, test_compare_pdfx 5.
-- 전체 실행 결과는 아래(진행자 보고 참조).
+- 전체(tools/tests, 13분): 978 통과, 1 실패, 2 건너뜀. 실패 1건은 test_render_icc_pin(운영 설정에서 auto→STRICT=1로 미확인 글꼴 편집이 보류됨)이라
+  그 시험에 `DS_FONT_LICENSE_STRICT=0`을 넣어 고침(다시 8개 통과). 다른 에이전트 파일의 시험도 모두 통과.

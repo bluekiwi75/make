@@ -213,3 +213,7 @@ body.tpl .modelabel{background:#1f7a4d}
 .pv-acks{margin-top:4px}
 .pv-acks .small{margin:6px 0 0}
 .dlg button.primary:disabled{opacity:.45}
+/* 약관 준비 중(D40), 약관 판이 바뀜(409 terms_changed) */
+.termswait{display:inline-flex;align-items:center;border:1px dashed #b07a00;background:#fff7e0;color:#7a5200;border-radius:6px;padding:6px 10px;font-weight:700;font-size:12px}
+button.termswait{cursor:pointer}
+.iss-sec.changed{outline:2px solid #d6a300;outline-offset:2px;border-radius:6px}

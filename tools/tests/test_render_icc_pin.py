@@ -21,7 +21,9 @@ def prod_icc(tmp_path):
 @needs_icc
 def test_pinned_icc_renders_and_records_hash(fx, tmp_path):
     icc, sha = prod_icc(tmp_path)
-    rc, out, meta, folder = run_render(ai_job(fx), tmp_path, env={'DS_ICC': icc, 'DS_ICC_SHA256': sha, 'DS_ICC_DEV': None})
+    # 운영 설정(DS_ICC_DEV 없음)이면 DS_FONT_LICENSE_STRICT=auto가 1이 되어 미확인 글꼴 편집이 보류된다(D39, A48) — 여기서는 ICC만 본다
+    rc, out, meta, folder = run_render(ai_job(fx), tmp_path, env={'DS_ICC': icc, 'DS_ICC_SHA256': sha, 'DS_ICC_DEV': None,
+                                                                 'DS_FONT_LICENSE_STRICT': '0'})
     assert rc == 0, out
     assert meta['icc_sha256'] == sha and meta['icc_pinned'] is True and meta['icc_profile'].startswith('TestPrn')
     assert meta['render_profile']['icc_sha256'] == sha

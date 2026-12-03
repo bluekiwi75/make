@@ -162,6 +162,7 @@
       if (r.status === 200 && r.data && typeof r.data === 'object') {
         pubCfg = r.data;
         if (limitsFrom !== 'server') applyLimits(r.data.limits, 'public');
+        syncTermsUi();
       }
       return pubCfg;
     }, function () { return null; });
@@ -1810,6 +1811,7 @@
       if (r.status === 200 && r.data && typeof r.data.sub === 'string') {
         srv.on = true; srv.me = r.data; srv.csrf = typeof r.data.csrf === 'string' ? r.data.csrf : cookie('ds_csrf');
         applyLimits(r.data.limits, 'server');
+        syncTermsUi();
         $('my-designs').hidden = false;
         $('my-jobs').hidden = false;
         setStatus('idle');
@@ -2321,6 +2323,8 @@
   function rightsVersion() {
     var ri = rightsInfo();
     if (ri && typeof ri.terms_version === 'string' && TERMS_RE.test(ri.terms_version)) return ri.terms_version;
+    var t = srvTerms();
+    if (t && typeof t.rights_version === 'string' && TERMS_RE.test(t.rights_version)) return t.rights_version;
     var v = String(CFG.rightsVersion || '');
     return TERMS_RE.test(v) ? v : 'draft-0';
   }
@@ -2544,7 +2548,27 @@
     if (longSide > maxLong + 1e-6) return { ok: false, msg: '긴 변이 ' + fmtMm(maxLong) + 'mm를 넘어 한 장의 PDF로 만들 수 없습니다' + (extra ? ' (도련·재단선 여백 포함)' : '') + '.' };
     return { ok: true, w: Math.round(w * 1000) / 1000, h: h };
   }
-  function termsVer() { return String(CFG.termsVersion == null ? '' : CFG.termsVersion).trim(); }
+  /* 약관 판(D40, wave8-Q): 서버가 /api/me(비로그인은 /api/config)의 terms{version, rights_version, required, ready}로 알려 주면 그 값을 쓴다.
+     서버가 주지 않는 옛 서버면 config.js termsVersion(예전 동작). 409 terms_changed로 받은 새 판은 termsBump에 두어 옛 서버에서도 다시 보낸다. */
+  var termsBump = null;
+  function srvTerms() {
+    var t = srv.me && srv.on ? srv.me.terms : (pubCfg ? pubCfg.terms : null);
+    return t && typeof t === 'object' && !Array.isArray(t) ? t : null;
+  }
+  function termsVer() {
+    var t = srvTerms();
+    if (t && typeof t.version === 'string' && TERMS_RE.test(t.version)) return t.version;
+    if (termsBump) return termsBump;
+    return String(CFG.termsVersion == null ? '' : CFG.termsVersion).trim();
+  }
+  /* 서버가 "약관이 아직 확정되지 않음"(ready:false)을 알리면 발급 단추 대신 "약관 준비 중". 편집·저장·미리보기는 그대로 */
+  function termsWait() { var t = srvTerms(); return !!(t && t.ready === false); }
+  function syncTermsUi() {
+    var w = termsWait();
+    $('issue').hidden = w;
+    $('terms-wait').hidden = !w;
+  }
+  $('terms-wait').addEventListener('click', function () { openIssue(); });
   function issueSpec() {
     if (mode !== 'template' || !tpl) return null;
     var s = getSpec(), sc = sizeCheck();
@@ -2593,6 +2617,12 @@
         '으로는 인쇄 파일을 만들 수 없습니다. 편집과 저장은 계속할 수 있습니다.';
       return { block: true, hideSubmit: true };
     }
+    if (termsWait()) {
+      el.textContent = '';
+      tier.classList.add('err');
+      tier.textContent = '약관 준비 중: 약관이 아직 확정되지 않아 지금은 인쇄 파일을 만들 수 없습니다. 편집·저장·인쇄 결과 미리보기는 계속할 수 있습니다.';
+      return { block: true, hideSubmit: true, termsWait: true };
+    }
     if (qd && typeof qd === 'object') {
       el.textContent = '이번 달 남은 발급 ' + qd.month_left + '건 (한도 ' + qd.month_limit + '건) · 오늘 남은 발급 ' + qd.day_left + '건 (한도 ' + qd.day_limit + '건)';
       if (qd.month_left <= 0 || qd.day_left <= 0) {
@@ -2619,6 +2649,7 @@
     pvRender();
     var b = $('iss-submit');
     b.hidden = !!formState.hideSubmit;
+    $('iss-terms-wait').hidden = !formState.termsWait;
     b.disabled = iss.busy || formState.block || !sc.ok || issues.length > 0 || !$('iss-agree').checked || !pvOk();
   }
   ['iss-size', 'iss-w', 'iss-bleed', 'iss-marks', 'iss-agree', 'pv-ack-overlap', 'pv-ack-color'].forEach(function (id) {
@@ -2950,8 +2981,13 @@
       '실제 문구는 사용자와 법률 검토로 확정해야 합니다(B05, D18). 확정 전에는 이 자리 표시를 실제 서비스에 게시하지 마세요.]'));
     var tu = safeLink(CFG.termsUrl);
     if (tu) { tt.appendChild(document.createElement('br')); tt.appendChild(linkBtn('약관 전문 보기', tu, false)); }
-    $('iss-terms-ver').textContent = termsVer() || '(정해지지 않음)';
+    $('iss-terms-ver').textContent = termsWait() ? '(준비 중)' : termsVer() || '(정해지지 않음)';
     $('iss-agree').checked = false;
+    $('iss-agree').disabled = termsWait();
+    var tm = $('iss-terms-msg'), changed = iss.termsChanged;
+    tm.className = 'msg' + (changed ? ' warn' : ''); tm.textContent = changed ?
+      '약관이 바뀌었습니다' + (termsVer() ? '(지금 판 ' + termsVer() + ')' : '') + '. 바뀐 약관을 다시 읽고 동의해 주세요.' : '';
+    $('iss-terms-sec').classList.toggle('changed', !!changed);
     $('pv-ack-overlap').checked = false; $('pv-ack-color').checked = false;
     var ns = pvNoService();
     if (ns && (pv.state === 'none' || pv.fromMe)) { pvStop(); pv.state = ns; pv.fromMe = true; }
@@ -2988,7 +3024,7 @@
       return api('GET', '/api/me').then(function (r) {
         if (r.status === 200 && r.data && typeof r.data.sub === 'string') {
           srv.me = r.data; if (typeof r.data.csrf === 'string') srv.csrf = r.data.csrf;
-          applyLimits(r.data.limits, 'server'); syncSlotLocks();
+          applyLimits(r.data.limits, 'server'); syncSlotLocks(); syncTermsUi();
           return true;
         }
         if (r.status === 401) { loggedOut(); stopScreen('로그인이 만료되었습니다', '다시 로그인한 뒤 인쇄 파일을 만들 수 있습니다. 편집 내용은 이 브라우저에 보관됩니다.'); return false; }
@@ -2996,9 +3032,14 @@
       }, function () { return true; });
     }).then(function (go) {
       if (!go || !d.open) return;
+      iss.termsChanged = !!opt.termsChanged;
       buildForm();
       var m = $('iss-msg');
-      if (srv.dirty || srv.conflict) {
+      if (opt.termsChanged && !termsWait()) {
+        m.className = 'iss-msg warn';
+        m.textContent = '약관이 바뀌어 접수하지 않았습니다. 아래 약관(판 ' + (termsVer() || '?') + ')을 다시 읽고 동의한 뒤 만들기를 다시 눌러 주세요.';
+        try { $('iss-terms-sec').scrollIntoView({ block: 'center' }); } catch (e) { /* 무시 */ }
+      } else if (srv.dirty || srv.conflict) {
         m.className = 'iss-msg warn';
         m.textContent = '디자인을 서버에 저장하지 못했습니다(' + (STATUS[$('save-status').dataset.state] || '') + '). 인쇄 파일은 지금 화면의 내용으로 만들어집니다.';
       } else { m.className = 'iss-msg'; m.textContent = srv.designId ? '디자인이 저장되었습니다. 미리보기를 확인하고 만들기를 누르세요.' : ''; }
@@ -3062,6 +3103,17 @@
       }
       if (r.status === 429) {
         stopScreen('요청이 너무 잦습니다', msg + '.' + retryAt(r), [btn('다시 시도', function () { openIssue(); })]); return;
+      }
+      if (r.status === 409 && code === 'terms_changed') {
+        /* D40: 서버가 받는 약관 판이 바뀜 -> 새 판을 다시 보이고 동의를 다시 받은 뒤 회원이 다시 누른다(자동으로 다시 보내지 않음) */
+        var nv = typeof d.terms_version === 'string' && TERMS_RE.test(d.terms_version) ? d.terms_version : null;
+        if (nv) {
+          termsBump = nv;
+          var t = srvTerms();
+          if (t) t.version = nv;
+        }
+        openIssue({ keep: true, termsChanged: true });
+        return;
       }
       if (r.status === 400 && code === 'image_edits_closed') {
         imageEditsClosed = true; if (srv.me && srv.me.image_edits !== undefined) srv.me.image_edits = false; updateAllSlots();

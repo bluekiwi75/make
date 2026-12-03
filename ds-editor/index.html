@@ -31,6 +31,7 @@
   <button id="save-spec" type="button" class="tpl-only" title="인쇄 발급용 편집 명세(v1)">편집 명세</button>
   <button id="preview-print" type="button" class="tpl-only" title="서버가 실제 인쇄 파일과 같은 방법으로 그린 저해상도 그림을 봅니다">인쇄 결과 미리보기</button>
   <button id="issue" type="button" class="tpl-only primary" title="편집 내용을 확인하고 인쇄용 PDF를 요청합니다">인쇄 파일 만들기</button>
+  <button id="terms-wait" type="button" class="tpl-only termswait" hidden title="약관이 확정되기 전이라 인쇄 파일은 아직 만들 수 없습니다. 편집·저장·인쇄 결과 미리보기는 할 수 있습니다.">약관 준비 중</button>
   <button id="to-free" type="button" class="tpl-only" title="자유 모드로 바꾸면 인쇄 발급은 할 수 없습니다">자유 모드로</button>
   <button id="export" type="button" class="primary">PNG 저장</button>
   <input id="json-file" type="file" accept=".json,application/json" hidden>
@@ -235,13 +236,15 @@
       <h4>만들기 전에 확인해 주세요</h4>
       <ul id="iss-notes" class="iss-notes"></ul>
     </section>
-    <section class="iss-sec">
+    <section id="iss-terms-sec" class="iss-sec">
       <h4>약관 <span class="tag">사용자 확정 필요</span></h4>
+      <p id="iss-terms-msg" class="msg" role="status" aria-live="polite"></p>
       <div id="iss-terms" class="terms"></div>
       <label class="chk"><input id="iss-agree" type="checkbox"> 위 약관에 동의합니다 <span class="mute">(약관 판 <span id="iss-terms-ver"></span>)</span></label>
     </section>
     <div class="dlg-btns">
       <button id="iss-cancel" type="button">취소</button>
+      <span id="iss-terms-wait" class="termswait" hidden>약관 준비 중 — 인쇄 파일은 약관이 확정된 뒤 만들 수 있습니다</span>
       <button id="iss-submit" type="button" class="primary" disabled>인쇄 파일 만들기</button>
     </div>
   </div>
