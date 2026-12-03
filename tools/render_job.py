@@ -187,12 +187,14 @@ def render_ai(job, work, warns, checks, cfg):
     c.translate(-mb[0], -mb[1])
     reg = {}
     min_scale = cfg['text_min_scale_pct']
-    pol, tol = cfg['text_overlap'], cfg['text_overlap_tol_pt']
+    pol = cfg['overlap_action']
     new_boxes = {}
+    align_override = (job.get('source') or {}).get('text_align') or {}     # D31: 운영자가 칸마다 정한 정렬(카탈로그 -> 작업기)
     for n, e in edits.items():
         l = texts[n]
-        if l.get('edit_block'):                 # 색을 못 읽음, 경로 위 글자 등: 원래 모양을 지킬 수 없음 -> 보류(wave4)
-            checks.append(('글자 편집 가능', 'fail', '%s: %s' % (n, '; '.join(l['edit_block']))))
+        why = ds_spec.text_edit_block(l, cfg)
+        if why:                                 # 색을 못 읽음, 경로 위 글자, (설정) RGB·회전 글자: 틀리게 그리지 않고 보류(D31 5번)
+            checks.append(('글자 편집 가능', 'fail', '%s: 지원하지 않는 글자 속성(%s)' % (n, '; '.join(why))))
         fam, ttf, subst = resolve_font(l['font'])
         if not ttf:                         # 표에는 있으나 TTF가 아닌 글꼴(예: Noto CJK OTF) -> 정해진 대체 글꼴
             fam, ttf, subst = FALLBACK[0], _find_ttf(FALLBACK[1] if is_bold(l['font']) else FALLBACK[2]), True
@@ -237,7 +239,7 @@ def render_ai(job, work, warns, checks, cfg):
         elif len(k) == 1: c.setFillGray(k[0])                  # 회색 1값(R5)
         elif len(k) == 3: c.setFillColorRGB(*k)                 # RGB는 뒤에서 ICC로 CMYK가 된다(wave4: ai_to_ds가 rg를 읽음)
         else: raise JobError('%s: 글자 색 형식을 알 수 없습니다' % n)
-        align = l.get('align')
+        align = align_override.get(n) if align_override.get(n) in ('left', 'center', 'right') else l.get('align')
         if align is None and 'align' in l:
             warns.append('%s: 원본 글자 정렬을 읽지 못해 왼쪽 정렬로 그렸습니다(정렬 미확인)' % n)
         align = align or 'left'
@@ -272,30 +274,33 @@ def render_ai(job, work, warns, checks, cfg):
     if edits:
         if not any(x[0] == '글자 넘침' for x in checks): checks.append(('글자 넘침', 'ok', '바꾼 글자 %d개' % len(edits)))
         if not any(x[0] == '글꼴에 없는 글자' for x in checks): checks.append(('글꼴에 없는 글자', 'ok', '없음'))
-        # 글자 상자 겹침(REVIEW R1 남은 것): 바꾼 글자의 새 상자 vs 다른 글자(바꾸지 않은 글자는 원래 상자, 바꾼 글자는 새 상자)
+        # 글자 겹침(D30): 바꾼 글자의 새 상자가 다른 글자 상자와 겹치거나 재단선 안쪽 안전 여백 밖으로 나가는지.
+        # 원본에서 이미 겹쳐 있던 만큼은 빼고, 편집 때문에 새로 생기거나 늘어난 면적이 새 상자 면적의 overlap_min_pct%를 넘으면 문제.
         if pol != 'off':
-            others = {nm: [tuple(b) for b in (texts[nm].get('boxes') or [])] for nm in texts if nm not in edits}
-            others.update(new_boxes)
-            hits = []
+            orig = {nm: [tuple(b) for b in (texts[nm].get('boxes') or [])] for nm in texts}
+            now = dict(orig); now.update(new_boxes)
+            m_ = cfg['safe_margin_mm'] * MM
+            tx0_, ty0_, tx1_, ty1_ = mb[0] + x0, mb[3] - b1, mb[0] + x1, mb[3] - t0
+            safe = (tx0_ + m_, ty0_ + m_, tx1_ - m_, ty1_ - m_)
+            area = lambda q: max(0.0, q[2] - q[0]) * max(0.0, q[3] - q[1])
+            inter = lambda p, q: area((max(p[0], q[0]), max(p[1], q[1]), min(p[2], q[2]), min(p[3], q[3])))
+            msg = []
             for n, bs in new_boxes.items():
-                for nm, obs in others.items():
+                A = sum(area(q) for q in bs) or 1.0
+                lim = A * cfg['overlap_min_pct'] / 100.0
+                for nm in texts:
                     if nm == n: continue
-                    for q1 in bs:
-                        for q2 in obs:
-                            ix = min(q1[2], q2[2]) - max(q1[0], q2[0]); iy = min(q1[3], q2[3]) - max(q1[1], q2[1])
-                            if ix > tol and iy > tol:
-                                hits.append((n, nm, ix)); break
-                        else: continue
-                        break
-            seen_ = set(); msg = []
-            for a_, b_, ix in hits:
-                key = tuple(sorted((a_, b_)))
-                if key in seen_: continue
-                seen_.add(key); msg.append('%s ↔ %s (겹친 폭 %.1fpt)' % (a_, b_, ix))
+                    grow = sum(inter(p, q) for p in bs for q in now[nm]) - sum(inter(p, q) for p in orig[n] for q in orig[nm])
+                    if grow > lim and (nm not in new_boxes or n < nm):
+                        msg.append('%s ↔ %s (늘어난 겹침 %.0f%%)' % (n, nm, 100.0 * grow / A))
+                out_new = sum(area(q) - inter(q, safe) for q in bs)
+                out_old = sum(area(q) - inter(q, safe) for q in orig[n])
+                if out_new - out_old > lim:
+                    msg.append('%s: 안전 여백(%gmm) 밖 %.0f%%' % (n, cfg['safe_margin_mm'], 100.0 * (out_new - out_old) / A))
             if msg:
                 checks.append(('글자 겹침', 'fail' if pol == 'hold' else 'warn', ', '.join(msg[:6])))
             else:
-                checks.append(('글자 겹침', 'ok', '바꾼 글자 %d개, 다른 글자와 겹침 없음' % len(edits)))
+                checks.append(('글자 겹침', 'ok', '바꾼 글자 %d개, 새로 생긴 겹침 없음' % len(edits)))
     c.showPage(); c.save()
     if edits:
         retag_subset_fonts(ov_path)
@@ -656,7 +661,7 @@ def image_pdf(path, page_wh, rect, px, alpha, mode, tf=None, strip=512):
     page_wh: (pt, pt). rect: (x, 위쪽 y, w, h) pt(위쪽 기준). mode 'rgb'면 tf(ImageCms RGB->CMYK)가 있을 때 CMYK로 바꿔 쓴다."""
     from PIL import Image
     h, w = px.shape[:2]
-    cs, n = ('/DeviceCMYK', 4) if (mode == 'cmyk' or tf is not None) else ('/DeviceRGB', 3)
+    cs = '/DeviceCMYK' if (mode == 'cmyk' or tf is not None) else '/DeviceRGB'
     tmp_img, tmp_a = path + '.img', path + '.a'
 
     def put(dst, rows):
@@ -687,9 +692,11 @@ def image_pdf(path, page_wh, rect, px, alpha, mode, tf=None, strip=512):
         offs = []
         for i, body in enumerate(objs, 1):
             offs.append(f.tell()); f.write(b'%d 0 obj\n' % i + body + b'\nendobj\n')
-        for i, (head, src) in enumerate(((img_head, tmp_img), ('<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray '
-                                                                '/BitsPerComponent 8 /Filter /FlateDecode /Length %d >>' % (w, h, os.path.getsize(tmp_a) if alpha is not None else 0), tmp_a)), 5):
-            if i == 6 and alpha is None: break
+        streams = [(img_head, tmp_img)]
+        if alpha is not None:
+            streams.append(('<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 '
+                            '/Filter /FlateDecode /Length %d >>' % (w, h, os.path.getsize(tmp_a)), tmp_a))
+        for i, (head, src) in enumerate(streams, 5):
             offs.append(f.tell()); f.write(b'%d 0 obj\n' % i + head.encode('latin1') + b'\nstream\n')
             with open(src, 'rb') as s: shutil.copyfileobj(s, f, 1 << 20)
             f.write(b'\nendstream\nendobj\n')
@@ -1224,10 +1231,83 @@ def to_cmyk(src, dst, icc=None, outline=True, compat='1.6', timeout=300, flatten
            '-sColorConversionStrategy=CMYK', '-dProcessColorModel=/DeviceCMYK',
            '-dAutoFilterColorImages=false', '-dColorImageFilter=/FlateEncode',
            '-dAutoFilterGrayImages=false', '-dGrayImageFilter=/FlateEncode',
-           '-dDownsampleColorImages=false', '-dDownsampleGrayImages=false', '-dDownsampleMonoImages=false']
+           '-dDownsampleColorImages=false', '-dDownsampleGrayImages=false', '-dDownsampleMonoImages=false',
+           '-dMaxInlineImageSize=0']
     cmd.append('-dNoOutputFonts' if outline else '-dEmbedAllFonts=true')
     if flatten_ppi: cmd.append('-r%d' % flatten_ppi)
     sh(cmd + ['-sOutputFile=' + dst, src], timeout=timeout)
+
+
+def _walk_images(pdf_writer_or_page):
+    """페이지 자원(몇 겹의 Form 안까지)의 그림 XObject 목록 -> [(자원 사전, 이름, 그림 객체)]"""
+    out, seen = [], set()
+
+    def walk(res, depth):
+        res = res.get_object() if hasattr(res, 'get_object') else res
+        if not res or depth > 20: return
+        xo = res.get('/XObject')
+        xo = xo.get_object() if hasattr(xo, 'get_object') else xo
+        for name, ref in (xo or {}).items():
+            key = getattr(ref, 'idnum', None) or id(ref)
+            if key in seen: continue
+            seen.add(key)
+            x = ref.get_object()
+            if x.get('/Subtype') == '/Image': out.append((xo, name, x))
+            elif x.get('/Subtype') == '/Form': walk(x.get('/Resources'), depth + 1)
+    walk(pdf_writer_or_page.get('/Resources'), 0)
+    return out
+
+
+def hold_big_images(src, dst, min_px):
+    """src의 큰 CMYK 그림(8비트, Flate, SMask·Decode 없음)을 서로 다른 크기의 작은 대역 그림으로 바꿔 dst에 쓴다.
+    -> {'pdf': dst, 'items': [(대역 가로, 세로, 원래 그림 사전 값, 압축 데이터)]} 또는 None(바꿀 그림 없음)"""
+    from pypdf import PdfWriter
+    from pypdf.generic import NameObject, NumberObject
+    w = PdfWriter(clone_from=src)
+    items = []
+    for res, name, x in _walk_images(w.pages[0]):
+        try:
+            filt = x.get('/Filter'); filt = [str(f) for f in (filt if isinstance(filt, list) else [filt] if filt else [])]
+            if (str(x.get('/ColorSpace')) != '/DeviceCMYK' or int(x.get('/BitsPerComponent', 0)) != 8 or filt != ['/FlateDecode']
+                    or '/SMask' in x or '/Mask' in x or '/Decode' in x or '/DecodeParms' in x or x.get('/ImageMask')):
+                continue
+            W_, H_ = int(x['/Width']), int(x['/Height'])
+        except Exception:
+            continue
+        if W_ * H_ < min_px: continue
+        pw, ph = 61 + len(items), 67                       # 그림마다 다른 크기: 변환 뒤 찾기 위함
+        data = x._data
+        items.append((pw, ph, W_, H_, data))
+        x._data = zlib.compress(bytes([(len(items) * 37) % 256]) * (pw * ph * 4))
+        x[NameObject('/Width')] = NumberObject(pw); x[NameObject('/Height')] = NumberObject(ph)
+        x[NameObject('/Length')] = NumberObject(len(x._data))
+    if not items: return None
+    with open(dst, 'wb') as f: w.write(f)
+    return {'pdf': dst, 'items': items}
+
+
+def restore_big_images(pdf, held):
+    """Ghostscript 결과에서 대역 그림을 찾아 원래 그림 데이터로 되돌린다. 하나라도 정확히 한 번 찾지 못하면 False(파일 그대로)"""
+    from pypdf import PdfWriter
+    from pypdf.generic import NameObject, NumberObject
+    w = PdfWriter(clone_from=pdf)
+    imgs = _walk_images(w.pages[0])
+    plan = []
+    for pw, ph, W_, H_, data in held['items']:
+        hit = [x for _, _, x in imgs if int(x.get('/Width', 0)) == pw and int(x.get('/Height', 0)) == ph]
+        if len(hit) != 1 or str(hit[0].get('/ColorSpace')) != '/DeviceCMYK' or '/SMask' in hit[0]: return False
+        plan.append((hit[0], W_, H_, data))
+    for x, W_, H_, data in plan:
+        for k in ('/DecodeParms', '/Decode', '/Filter'):
+            if k in x: del x[k]
+        x._data = data
+        x.update({NameObject('/Width'): NumberObject(W_), NameObject('/Height'): NumberObject(H_),
+                  NameObject('/BitsPerComponent'): NumberObject(8), NameObject('/Filter'): NameObject('/FlateDecode'),
+                  NameObject('/Length'): NumberObject(len(data))})
+    tmp = pdf + '.tmp'
+    with open(tmp, 'wb') as f: w.write(f)
+    os.replace(tmp, pdf)
+    return True
 
 
 def pdf_date(dt):
@@ -1565,6 +1645,13 @@ def main():
     except ds_config.ConfigError as e:
         cfg, prof, rprof, err = None, {}, {}, 'ConfigError: %s' % e
     if cfg:
+        # 무거운 모듈은 메모리 상한을 걸기 전에 불러 둔다: 상한 아래에서 numpy(OpenBLAS)가 처음 뜨면 오류 대신
+        # 과정을 바로 끝내 버려 결과 파일도 남지 않았다(A34 시험에서 확인). 이렇게 하면 상한에 걸려도 MemoryError로 기록된다.
+        os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+        try:
+            import numpy, PIL.Image, pypdf, psd_tools  # noqa: F401
+        except Exception:
+            pass
         apply_limits(cfg)
         clean_stale_work(a.work, cfg['work_stale_hours'])
     work = tempfile.mkdtemp(prefix='ds_', dir=a.work) if a.work else tempfile.mkdtemp(prefix='ds_')
@@ -1634,7 +1721,18 @@ def main():
                 long_in = max(g['page']) / 72.0
                 flat = int(max(72, min(cfg['flatten_ppi'], cfg['flatten_max_px'] / long_in)))
             final = os.path.join(work, 'print.pdf')
-            to_cmyk(laid, final, None, cfg['outline_text'], cfg['pdf_compat'], cfg['gs_timeout'], flatten_ppi=flat)
+            held = None
+            if not flat and cfg['gs_image_bypass_px']:
+                held = hold_big_images(laid, os.path.join(work, 'laid_small.pdf'), cfg['gs_image_bypass_px'])
+            if held:
+                # A34: 이미 최종 형식(CMYK 8비트 Flate)인 큰 그림은 Ghostscript에 넣지 않고(풀고 다시 압축하는 데 대부분의 시간),
+                # 작은 대역 그림으로 바꿔 변환한 뒤 원래 그림 데이터를 되돌려 넣는다. 못 찾으면 원래 방식으로 다시 한다.
+                to_cmyk(held['pdf'], final, None, cfg['outline_text'], cfg['pdf_compat'], cfg['gs_timeout'], flatten_ppi=None)
+                if not restore_big_images(final, held):
+                    warns.append('큰 그림을 Ghostscript 밖에서 처리하지 못해 원래 방식으로 변환했습니다')
+                    held = None
+            if not held:
+                to_cmyk(laid, final, None, cfg['outline_text'], cfg['pdf_compat'], cfg['gs_timeout'], flatten_ppi=flat)
             if flat and any(wd >= 0.9 * g['page'][0] / 72.0 * flat for wd in pdf_facts(final)['image_widths']):
                 warns.append('투명도가 있어 페이지 전체를 %dppi 그림으로 평탄화했습니다(PDF/X-1a 조건, 글자·벡터도 그림이 됨)' % flat)
             else:

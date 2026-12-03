@@ -166,9 +166,8 @@ def test_rgb_text_color_converted_by_icc(fx, tmp_path):
     """RGB 글자 색(AI 안의 rg)도 ICC로 CMYK가 되고 결과에 RGB가 남지 않는다"""
     lines = [('차 한잔의 여유', 28.0, 30.0, 40.0, (0.2, 0.4, 0.8)), ('TEA HOUSE', 14.0, 30.0, 14.0, (0, 1, 1, 0))]
     src = make_fixtures.make_ai(str(tmp_path / 'rgb.ai'), lines=lines)
-    rc, out, meta, folder = run_render(ai_job(fx, source={'type': 'ai', 'path': src}), tmp_path)
+    # wave4: D31 1차 기본은 RGB 글자 편집 제외(hold). 변환을 켜면 바꾼 글자도 원래 RGB 색을 ICC로 바꿔 그린다(전에는 K100).
+    rc, out, meta, folder = run_render(ai_job(fx, source={'type': 'ai', 'path': src}), tmp_path, env={'DS_AI_RGB_TEXT': 'convert'})
     assert rc == 0, out
-    # 원본 안의 rg(숨긴 원래 글자 포함)가 CMYK로 바뀐다. 주의: ai_to_ds는 글자 색으로 rg를 읽지 않아
-    # 바꾼 글자는 원래 RGB 색이 아니라 기본값(K100)으로 그려진다(ai_to_ds.py 수정 필요, 보고에 기록).
     assert meta['colors']['rgb_vector'] >= 1
     assert pf(meta, '벡터 색상')['result'] == 'ok' and pf(meta, 'RGB·Lab·ICC 기반 색 없음')['result'] == 'ok'

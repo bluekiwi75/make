@@ -56,7 +56,7 @@ def test_ai_newline_draws_two_lines(fx, tmp_path):
     assert pf(r2[2], '글자 겹침')['result'] == 'fail' and '텍스트 2' in pf(r2[2], '글자 겹침')['detail']
     assert any('2줄' in w for w in r2[2]['warnings'])
     r2 = run_render(ai_job(fx, edits={'texts': [{'name': '텍스트 1', 'text': '커피\n커피'}]}), tmp_path / 'b',
-                    env={'DS_TEXT_OVERLAP': 'warn'})          # 설정으로 경고만 하게 바꿀 수 있다
+                    env={'DS_OVERLAP_ACTION': 'warn'})          # 설정으로 경고만 하게 바꿀 수 있다
     assert r2[0] == 0 and pf(r2[2], '글자 겹침')['result'] == 'warn'
     k1 = (raster_cmyk(os.path.join(r1[3], 'print.pdf'), tmp_path, 100, 'a')[..., 3] > 128).sum()
     k2 = (raster_cmyk(os.path.join(r2[3], 'print.pdf'), tmp_path, 100, 'b')[..., 3] > 128).sum()

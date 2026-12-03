@@ -94,17 +94,22 @@ class Member:
 # A15의 한도·속도 제한·중복 방지는 기존 흐름 시험(같은 명세를 여러 번 접수, 한 IP에서 많은 요청)과 부딪히므로
 # 기본으로 풀어 둔다. 한도 자체를 시험할 때는 QServer(..., relax=False) 또는 해당 환경변수를 직접 준다.
 RELAX = {'DS_RATE_IP_PER_MIN': 0, 'DS_RATE_MEMBER_PER_MIN': 0, 'DS_RATE_ISSUE_PER_MIN': 0, 'DS_DEDUP_SEC': 0,
-         'DS_LIMIT_PREMIUM_MONTH': 100000, 'DS_LIMIT_PREMIUM_DAY': 100000, 'DS_LIMIT_GOLD_MONTH': 100000, 'DS_LIMIT_GOLD_DAY': 100000}
+         'DS_LIMIT_PREMIUM_MONTH': 100000, 'DS_LIMIT_PREMIUM_DAY': 100000, 'DS_LIMIT_GOLD_MONTH': 100000, 'DS_LIMIT_GOLD_DAY': 100000,
+         'DS_RATE_STATUS_PER_MIN': 0, 'DS_RATE_STATUS_IP_PER_MIN': 0, 'DS_RATE_JOBS_LIST_PER_MIN': 0}
 
 
 class QServer:
     def __init__(self, tmp, keys=None, relax=True, **env):
         self.tmp = Path(tmp)
+        self.tmp.mkdir(parents=True, exist_ok=True)
         self.keys = keys or rand_keys()
         self.data = self.tmp / 'data'
         e = clean_env()
         e.update(self.keys)
         e.update({'DS_IO_TIMEOUT': '10', 'DS_SWEEP_SEC': '1'})
+        # 권리 확인(DS_REQUIRE_RIGHTS_ACK, 서버 기본 켜짐)은 편집기가 POST /api/rights를 부르게 바뀔 때까지 시험 서버에서 끈다
+        # (다른 담당의 실서버 시험 test_editor_real·test_worker_assets가 그림을 올림). 켠 상태는 test_queue_rights.py가 시험한다.
+        e['DS_REQUIRE_RIGHTS_ACK'] = '0'
         if relax:
             e.update({k: str(v) for k, v in RELAX.items()})
         e.update({k: str(v) for k, v in env.items()})

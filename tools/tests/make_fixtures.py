@@ -287,6 +287,72 @@ def make_psd_feature(path, feature, with_text=True):
     return path
 
 
+def make_big_psd(path, size=(15000, 10000), n_layers=30, ppi=300):
+    """A34 대형 PSD(기본 15,000×10,000px, 레이어 30개, RGB 8비트)를 메모리를 적게 쓰며 직접 쓴다(무압축, 약 1.5GB).
+    psd-tools로 저장하면 합성 그림을 원래 크기 float로 다시 만들어 16GB 장비에서 죽었다(이 환경에서 확인).
+    바탕(가로 그라데이션 + 줄무늬) 1장 + 줄무늬 그림 레이어. 저장된 합성 그림은 바탕만 넣는다(반영 못 하는 요소가 없어
+    렌더는 쓰지 않음). 시간이 걸리므로 test_render_big_psd.py는 DS_BIG_PSD_TEST=1일 때만 만든다."""
+    import struct
+    import numpy as np
+    from PIL import Image, ImageDraw
+    W, H = size
+    rnd = np.random.default_rng(1)
+    x = np.linspace(0, 255, W).astype(np.uint8)
+
+    def bg_rows(c, y0, y1):
+        base = {0: x, 1: x[::-1], 2: np.full(W, 128, np.uint8)}[c]
+        blk = np.repeat(base[None, :], y1 - y0, axis=0)
+        if c == 2: blk[(np.arange(y0, y1) % 7) == 0] = 200
+        return blk.tobytes()
+    layers = [('background', 0, 0, W, H, None)]
+    for i in range(n_layers - 1):
+        w, h = int(W * rnd.uniform(0.15, 0.4)), int(H * rnd.uniform(0.15, 0.4))
+        layers.append(('layer %02d' % (i + 1), int(rnd.integers(0, W - w)), int(rnd.integers(0, H - h)), w, h,
+                       (tuple(int(v) for v in rnd.integers(0, 255, 3)), tuple(int(v) for v in rnd.integers(0, 255, 3)))))
+
+    def pascal4(s):
+        b = s.encode('latin1')[:255]; b = bytes([len(b)]) + b
+        return b + b'\0' * ((4 - len(b) % 4) % 4)
+    recs, sizes = b'', []
+    for name, l, tp, w, h, _ in layers:
+        n = w * h
+        extra = struct.pack('>I', 0) + struct.pack('>I', 0) + pascal4(name)
+        recs += struct.pack('>iiiiH', tp, l, tp + h, l + w, 4)
+        for cid in (-1, 0, 1, 2): recs += struct.pack('>hI', cid, 2 + n)
+        recs += b'8BIMnorm' + bytes([255, 0, 0, 0]) + struct.pack('>I', len(extra)) + extra
+        sizes.append(4 * (2 + n))
+    li_len = 2 + len(recs) + sum(sizes)
+    li_pad = li_len % 2
+    with open(path, 'wb') as f:
+        f.write(b'8BPS' + struct.pack('>H', 1) + b'\0' * 6 + struct.pack('>HIIHH', 3, H, W, 8, 3))
+        f.write(struct.pack('>I', 0))
+        res = b'8BIM' + struct.pack('>H', 1005) + b'\0\0' + struct.pack('>I', 16) + \
+            struct.pack('>IHHIHH', int(ppi * 65536), 1, 1, int(ppi * 65536), 1, 1)
+        f.write(struct.pack('>I', len(res)) + res)
+        f.write(struct.pack('>I', 4 + li_len + li_pad + 4))
+        f.write(struct.pack('>I', li_len + li_pad) + struct.pack('>h', len(layers)) + recs)
+        for name, l, tp, w, h, cols in layers:
+            if cols is None:
+                for c in (-1, 0, 1, 2):
+                    f.write(struct.pack('>H', 0))
+                    for y0 in range(0, h, 1000):
+                        y1 = min(h, y0 + 1000)
+                        f.write(b'\xff' * (W * (y1 - y0)) if c < 0 else bg_rows(c, y0, y1))
+            else:
+                im = Image.new('RGB', (w, h), cols[0]); d = ImageDraw.Draw(im)
+                for k in range(0, w, 97): d.line((k, 0, k + h // 3, h), fill=cols[1], width=9)
+                a = np.asarray(im)
+                f.write(struct.pack('>H', 0) + b'\xff' * (w * h))
+                for c in range(3): f.write(struct.pack('>H', 0) + np.ascontiguousarray(a[..., c]).tobytes())
+                del a, im, d
+        f.write(b'\0' * li_pad)
+        f.write(struct.pack('>I', 0))                                       # 전체 마스크 정보 없음
+        f.write(struct.pack('>H', 0))                                       # 합성 그림: 무압축, 면 단위
+        for c in range(3):
+            for y0 in range(0, H, 1000): f.write(bg_rows(c, y0, min(H, y0 + 1000)))
+    return path
+
+
 def make_type3_pdf(path):
     """Type 3 글꼴(글자 모양 = 작은 사각형·삼각형 그리기 명령)만으로 'ABAB'를 쓴 PDF (100x40mm)"""
     pt = 72.0 / 25.4

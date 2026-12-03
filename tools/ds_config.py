@@ -47,14 +47,18 @@ DEFAULTS = {
     'marks_text_pt': (6.0, '여백의 발급번호 글자 크기 pt'),
     # ---- 글자 교체 (REVIEW R1)
     'text_min_scale_pct': (60.0, '새 글자가 원래 폭보다 길 때 가로로 줄이는 최소 %(이보다 더 넘치면 hold)'),
-    'text_overlap': ('hold', 'AI에서 바꾼 글자 상자가 다른 글자 상자와 겹칠 때: hold(보류) / warn(경고만) / off(검사 안 함)'),
-    'text_overlap_tol_pt': (0.5, '글자 상자 겹침으로 보지 않는 허용 폭 pt(맞닿은 글자의 반올림 오차)'),
+    'overlap_action': ('hold', 'D30 글자 겹침(바꾼 AI 글자 상자가 다른 글자와 겹치거나 안전 여백 밖): hold / warn(미리보기 화면이 생긴 뒤) / off'),
+    'overlap_min_pct': (5.0, 'D30 겹침 기준: 편집 때문에 새로 생기거나 늘어난 겹침 면적이 바꾼 글자 상자 면적의 이 %를 넘으면'),
+    'safe_margin_mm': (2.0, 'D30 재단선 안쪽 안전 여백 mm(바꾼 글자가 이 밖으로 새로 나가면 겹침과 같이 처리)'),
     'unaligned_text': ('keep', '정렬을 읽지 못한 AI 글자: keep(왼쪽 정렬로 보고 경고) / exclude(카탈로그 편집 목록에서 뺌)'),
+    'ai_rgb_text': ('exclude', 'D31 RGB 색 AI 글자: exclude(1차: 편집 목록에서 빼고 편집이 오면 hold) / convert(설정 ICC로 CMYK로 그림)'),
+    'ai_rotated_text': ('exclude', 'D31 회전·기울임 AI 글자: exclude(1차: 편집 목록에서 빼고 편집이 오면 hold) / allow(글자 행렬대로 그림)'),
     # ---- PSD 합성 (A33, A34, A35)
     'psd_diff_max_pct': (2.0, 'PSD에 반영 못 하는 요소(효과·클리핑·혼합 모드 등)가 있을 때, 저장된 합성 그림과 다른 화소가 이 %를 넘으면 편집 불가(hold)'),
     'psd_diff_tol': (24, '화소가 "다르다"고 보는 채널 차이(0~255)'),
     'psd_check_px': (1000, '합성 그림 비교에 쓰는 긴 변 화소(줄여서 비교)'),
     'psd_strip_rows': (512, 'PSD 직접 합성에서 한 번에 처리하는 행 수(작을수록 임시 메모리가 적음)'),
+    'gs_image_bypass_px': (4_000_000, '이 화소 수 이상인 CMYK 그림(이미 최종 형식)은 Ghostscript를 거치지 않고 그대로 넣음(A34 속도). 0이면 끔'),
     'psd_image_max_ppi': (1200, '회원 그림을 PSD에 넣을 때 재단 크기 기준 이 ppi를 넘으면 줄임(해상도는 버리지 않되 지나친 크기만 줄임)'),
     # ---- 렌더 격리·자원 한도 (A19)
     'render_timeout': (1800, '렌더 1건 전체 제한 시간(초). 넘으면 fail(재시도 대상)'),
@@ -118,7 +122,8 @@ def load(env=None):
         raise ConfigError('bleed_max_mm은 0~10 사이여야 합니다')
     choices = {'pdfx': ('x1a', 'x4', 'none'), 'icc_intent': ('perceptual', 'relative', 'saturation', 'absolute'),
                'chromium_sandbox': ('auto', 'on', 'off'), 'pdf_compat': ('1.3', '1.4', '1.5', '1.6', '1.7'),
-               'text_overlap': ('hold', 'warn', 'off'), 'unaligned_text': ('keep', 'exclude')}
+               'overlap_action': ('hold', 'warn', 'off'), 'unaligned_text': ('keep', 'exclude'),
+               'ai_rgb_text': ('exclude', 'convert'), 'ai_rotated_text': ('exclude', 'allow')}
     for k, ok in choices.items():
         if cfg[k] not in ok:
             raise ConfigError('설정 %s%s 값은 %s 중 하나여야 합니다' % (ENV_PREFIX, k.upper(), '/'.join(ok)))
@@ -129,13 +134,14 @@ def load(env=None):
               'image_max_side'):
         if cfg[k] <= 0:
             raise ConfigError('%s는 0보다 커야 합니다' % k)
-    for k in ('black_4c_warn_pct', 'marks_slug_mm', 'marks_gap_mm', 'render_max_mem_mb', 'work_stale_hours'):
+    for k in ('black_4c_warn_pct', 'marks_slug_mm', 'marks_gap_mm', 'render_max_mem_mb', 'work_stale_hours', 'gs_image_bypass_px'):
         if cfg[k] < 0:
             raise ConfigError('%s는 0 이상이어야 합니다' % k)
     if not (-1 <= cfg['black_rgb_max'] <= 255) or not (10 <= cfg['text_min_scale_pct'] <= 100):
         raise ConfigError('black_rgb_max는 0~255, text_min_scale_pct는 10~100이어야 합니다')
-    if not (0 <= cfg['psd_diff_max_pct'] <= 100) or not (0 <= cfg['psd_diff_tol'] <= 255) or cfg['text_overlap_tol_pt'] < 0:
-        raise ConfigError('psd_diff_max_pct는 0~100, psd_diff_tol은 0~255, text_overlap_tol_pt는 0 이상이어야 합니다')
+    if not (0 <= cfg['psd_diff_max_pct'] <= 100) or not (0 <= cfg['psd_diff_tol'] <= 255) or not (0 <= cfg['overlap_min_pct'] <= 100) \
+            or cfg['safe_margin_mm'] < 0:
+        raise ConfigError('psd_diff_max_pct·overlap_min_pct는 0~100, psd_diff_tol은 0~255, safe_margin_mm은 0 이상이어야 합니다')
     if cfg['marks_gap_mm'] >= cfg['marks_slug_mm'] > 0:
         raise ConfigError('marks_gap_mm은 marks_slug_mm보다 작아야 합니다')
     return cfg

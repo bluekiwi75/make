@@ -17,14 +17,18 @@
 API (회원 쓰기 요청은 쿠키 + X-CSRF-Token 헤더. /d/ 화면의 폼은 csrf 필드)
   GET|POST /auth/handoff          위즈홈 토큰(token, next) -> 세션 쿠키(ds_session, ds_csrf) + 302 이동
   POST /auth/logout               세션 쿠키 삭제
-  GET  /api/me                    회원: 등급, 발급 가능 여부, 이번 달·오늘 남은 건수, csrf
+  GET  /api/me                    회원: 등급, 발급 가능 여부, 이번 달·오늘 남은 건수, csrf, image_edits, limits, poll, rights
+  GET  /api/config                공개: 편집기가 쓰는 서버 한도(크기·도련·글자·그림·디자인), image_edits, 조회 간격, 권리 확인 필요 여부
+  GET|POST /api/rights            회원: 그림 권리 확인 상태 / 확인 기록 {"terms_version"} (회원 번호·판·시각만, D20)
   POST /api/jobs                  회원(프리미엄·골드): 편집 명세 -> 201 {"id","status"} / 같은 명세 10분 안 재요청은 200 {"duplicate":true}
-  GET  /api/jobs/<id>             회원: 상태, 만료일, 다운로드 확인 화면 주소(준비되면), 재발급 차수
+                                  terms_version이 빈 문자열·null이면 없는 것으로 봄(DS_TERMS_REQUIRED=1이면 400 terms_required)
+  GET  /api/jobs?limit=&before=   회원: 내 작업 목록 최근 순 {"items":[…],"next"} (편집 내용·사유 문장 없음)
+  GET  /api/jobs/<id>             회원: 상태, 만료일, 다운로드 확인 화면 주소(준비되면), 재발급 차수, poll_after_sec(+Retry-After)
   POST /api/jobs/<id>/reissue     회원: 재발급 요청 (D09) -> 202 reissue_queued / 409 code=new_issue|still_valid|not_issued
   GET  /d/<링크>                  회원: 다운로드 확인 화면(HTML). 횟수 불변. 로그인 안내 401 / 남의 것 403 / 만료 410(재발급 단추) / 횟수 끝 429
   POST /d/<링크>                  회원: PDF 전송(끝까지 보냈을 때만 횟수 +1)
   POST /d/<링크>/reissue          회원: 화면의 재발급 단추
-  POST /api/assets                회원: 그림(JPEG/PNG) 본문 그대로 -> 201 {"asset_id","w","h","format","preview_url"}
+  POST /api/assets                회원(권리 확인 뒤, DS_REQUIRE_RIGHTS_ACK): 그림(JPEG/PNG) 본문 그대로 -> 201 {"asset_id","w","h","format","preview_url"}
   GET  /api/assets/<id>           회원: 그림 정보
   GET  /api/assets/<id>/preview   회원: 긴 변 2000px 축소본
   GET|POST /api/designs           회원: 디자인 목록 / 새로 저장 {"name","doc"}
@@ -98,7 +102,8 @@ WORKER_NAME_RE = re.compile(r'^[\x21-\x7e]{1,64}\Z', re.A)     # 작업기 이�
 TPL_PID_RE = PRODUCT_RE                                       # 템플릿 상품 번호(편집기 계약과 같음)
 LAYERS_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}\Z', re.A)
 TPL_FILE_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}\.(?:png|jpe?g)\Z', re.A)
-CLAIM_FEATURES = {'reissue_req'}                              # 작업기가 claim 본문 features로 요청해야 응답에 넣는 항목
+TERMS_RE = re.compile(r'^[0-9A-Za-z._-]{1,20}\Z', re.A)        # 약관·권리 확인 문구 판 (ds_spec.TERMS_RE와 같음)
+CLAIM_FEATURES = {'reissue_req'}                             # 작업기가 claim 본문 features로 요청해야 응답에 넣는 항목
 PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
 JPEG_MAGIC = b'\xff\xd8\xff'
 
@@ -316,6 +321,64 @@ def quota_info(sub, tier, now=None):
             'day_limit': lim[1], 'day_used': d, 'day_left': max(0, lim[1] - d)}
 
 
+def public_limits():
+    """편집기가 config.js 복사본 대신 쓰는 서버 한도(비밀 아님). 접수 검사(valid_spec·render_range_error)·업로드·저장과 같은 값.
+    ds_config가 없어 렌더 범위 검사를 못 하는 서버면 그 항목은 None (도련은 valid_spec의 0~10)."""
+    dc = CFG.get('render_cfg') if _ds_spec is not None else None   # render_range_error와 같은 조건일 때만 그 한도가 쓰인다
+
+    def rc(k):
+        v = dc.get(k) if isinstance(dc, dict) else None
+        return v if is_num(v) else None
+
+    def lim(const, k):     # 대기열 자체 한도와 ds_spec 한도 중 작은 값이 실제 한도
+        v = rc(k)
+        return int(min(const, v)) if v is not None else const
+    bleed = rc('bleed_max_mm')
+    return {
+        'spec_version': 1,
+        'bleed_min_mm': 0, 'bleed_max_mm': min(10, bleed) if bleed is not None else 10,
+        'size_min_pct': rc('size_min_pct'), 'size_max_pct': rc('size_max_pct'), 'size_max_long_mm': rc('size_max_long_mm'),
+        'page_max_mm': rc('page_max_mm'), 'marks_slug_mm': rc('marks_slug_mm'),
+        'max_texts': lim(MAX_EDITS, 'spec_max_texts'), 'max_text_len': lim(MAX_TEXT, 'spec_max_text_len'),
+        'max_name_len': lim(MAX_NAME, 'spec_max_name_len'), 'max_images': lim(MAX_IMAGES, 'spec_max_images'),
+        'image_types': ['image/jpeg', 'image/png'], 'image_max_bytes': CFG['img_max_bytes'],
+        'image_max_pixels': CFG['img_max_pixels'], 'image_max_side': CFG['img_max_side'], 'preview_side': CFG['preview_side'],
+        'asset_quota_bytes': CFG['asset_quota'], 'design_max_bytes': CFG['design_max_bytes'], 'design_max': CFG['design_max'],
+        'design_max_assets': CFG['design_max_assets'],
+    }
+
+
+def poll_info():
+    return {'rendering_sec': CFG['poll_rendering'], 'queued_sec': CFG['poll_queued'],
+            'per_ahead_sec': CFG['poll_per_ahead'], 'max_sec': CFG['poll_max']}
+
+
+def public_config():
+    """GET /api/config (로그인 없이). 비밀값·회원 정보 없음."""
+    return {'image_edits': bool(CFG['image_edits']), 'limits': public_limits(), 'poll': poll_info(),
+            'rights': {'required': bool(CFG['require_rights_ack']), 'terms_version': CFG['rights_terms_version'] or None},
+            'terms_required': bool(CFG['terms_required'])}
+
+
+def poll_after(status, ahead=0):
+    """작업 상태 조회 권장 간격(초). 끝난 상태(완료·실패·보류·만료)는 None = 더 조회할 필요 없음."""
+    if status == 'rendering':
+        return CFG['poll_rendering']
+    if status in ('queued', 'reissue_queued'):
+        return int(min(CFG['poll_max'], CFG['poll_queued'] + max(0, ahead) * CFG['poll_per_ahead']))
+    return None
+
+
+def rights_state(con, sub):
+    """-> (확인했는가, 가장 최근에 확인한 판, 그 시각). DS_RIGHTS_TERMS_VERSION이 있으면 그 판의 확인만 인정."""
+    want = CFG['rights_terms_version']
+    if want:
+        r = con.execute('SELECT terms_version,ts FROM rights_ack WHERE sub=? AND terms_version=?', (sub, want)).fetchone()
+    else:
+        r = con.execute('SELECT terms_version,ts FROM rights_ack WHERE sub=? ORDER BY ts DESC LIMIT 1', (sub,)).fetchone()
+    return (True, r['terms_version'], r['ts']) if r else (False, None, None)
+
+
 class RateLimiter:
     """토큰 통 방식. 분당 N회 = 통 크기 N, 초당 N/60개 채움. 프로세스 메모리에만 둔다(서버 1개 전제)."""
 
@@ -412,6 +475,8 @@ def init_db():
     con.execute('CREATE TABLE IF NOT EXISTS ops_state(key TEXT PRIMARY KEY, active INTEGER, since REAL)')
     con.execute('CREATE TABLE IF NOT EXISTS template_views(sub TEXT, day REAL, pid TEXT, PRIMARY KEY(sub, day, pid))')
     con.execute('CREATE TABLE IF NOT EXISTS admin_audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, who TEXT, action TEXT, target TEXT, ip TEXT)')
+    # 그림 권리 확인(D20): 회원 번호, 확인한 문구 판, 처음 확인한 시각만. 그림 내용·파일 이름은 남기지 않는다
+    con.execute('CREATE TABLE IF NOT EXISTS rights_ack(sub TEXT, terms_version TEXT, ts REAL, PRIMARY KEY(sub, terms_version))')
     ds_notify.init_schema(con)
     con.commit(); con.close()
 
@@ -579,6 +644,7 @@ def expire_sweep(now=None):
         notify_sweep(con, now)
         con.execute("DELETE FROM outbox WHERE status IN ('sent','dead') AND created<?", (now - CFG['outbox_keep_days'] * 86400,))
         con.execute('DELETE FROM admin_audit WHERE ts<?', (now - CFG['record_keep_days'] * 86400,))
+        con.execute('DELETE FROM rights_ack WHERE ts<?', (now - CFG['record_keep_days'] * 86400,))
         con.execute('DELETE FROM template_views WHERE day<?', (now - 3 * 86400,))
         return files, [p for a in gone for p in (a['print_path'], a['preview_path'])]
     files, asset_files = q(run)
@@ -1052,6 +1118,7 @@ class H(BaseHTTPRequestHandler):
             if not b:
                 raise ClientGone('eof')
             done += len(b)
+            self._consumed += len(b)
             if time.monotonic() - start > CFG['io_timeout'] + done / CFG['min_rate']:
                 raise ClientGone('too slow')
             yield b
@@ -1155,10 +1222,39 @@ class H(BaseHTTPRequestHandler):
     def do_PUT(self): self.route()
     def do_DELETE(self): self.route()
 
+    def drain_unread(self):
+        """응답을 보낸 뒤, 읽지 않고 남은 요청 본문을 읽어 버린다(작은 것만).
+        본문을 남긴 채 닫으면 운영체제가 RST로 끊어, 아직 본문을 보내는 중인 상대(브라우저, http.client)는
+        413·403·429 응답을 읽지 못하고 BrokenPipe/연결 재설정만 받는다. DS_DRAIN_MAX_BYTES보다 크면 읽지 않고 닫고(느린 본문 방어),
+        DS_DRAIN_IDLE_SEC 동안 아무것도 오지 않거나 전체 시간 제한을 넘으면 그만둔다."""
+        if self.headers is None or self.headers.get('Transfer-Encoding'):
+            return
+        vals = self.headers.get_all('Content-Length') or []
+        if len(vals) != 1 or not DIGITS_RE.match(vals[0].strip()):
+            return
+        left = int(vals[0].strip()) - self._consumed
+        if left <= 0 or left > CFG['drain_max_bytes']:
+            return
+        start, got = time.monotonic(), 0
+        try:
+            self.connection.settimeout(CFG['drain_idle_sec'])
+            while left > 0:
+                b = self.rfile.read1(min(CHUNK, left))
+                if not b:
+                    break
+                left -= len(b)
+                got += len(b)
+                # 거절한 요청이므로 조금씩 흘려 보내며 붙잡아 두지 못하게: 평균 속도가 DS_MIN_RATE보다 느리면(처음 5초 여유) 그만둔다
+                if time.monotonic() - start > 5 + got / CFG['min_rate']:
+                    break
+        except (OSError, ValueError):
+            pass
+
     def route(self):
-        self._sent, self._html, self._member, self._admin = False, False, False, None
+        self._sent, self._html, self._member, self._admin, self._consumed = False, False, False, None, 0
         try:
             self.dispatch()
+            self.drain_unread()
         except HTTPErr as e:
             if not self._sent:
                 if self._html:
@@ -1168,6 +1264,7 @@ class H(BaseHTTPRequestHandler):
                 else:
                     self.send(e.code, dict({'error': e.msg}, **e.extra), e.headers)
             self.close_connection = True
+            self.drain_unread()
         except (ClientGone, ConnectionError, socket.timeout, BrokenPipeError):
             # 끊긴 요청도 정리(임시 파일 삭제 등)를 마친 뒤 한 줄 남긴다. 운영 확인용이며 시험이 처리 완료를 기다리는 신호
             self.log_request('끊김')
@@ -1192,6 +1289,12 @@ class H(BaseHTTPRequestHandler):
             return self.worker_routes(m, p)
         if p[:2] == ['api', 'templates'] and len(p) >= 4 and p[3] == 'assets':
             return self.template_routes(m, p)     # 템플릿 그림은 한 번에 여러 장이라 따로 센다(아래 template_routes)
+        if m == 'GET' and len(p) == 3 and p[:2] == ['api', 'jobs'] and self.member():
+            # 작업 상태 조회(편집기가 되풀이해 부름)는 일반 IP·회원 한도(분당 60)와 따로 센다.
+            # 한 사무실(같은 IP)에서 여러 창이 조회해도 다른 요청(저장·발급)이 막히지 않게. 비로그인은 아래 일반 한도.
+            self.rate('stip:' + self.client_ip(), CFG['rate_status_ip'], '상태 조회')
+            self.rate('st:' + self.member()['sub'], CFG['rate_status'], '상태 조회')
+            return self.job_status(p[2])
         # 요청 속도 제한 (A15): IP별, 로그인 회원별
         self.rate('ip:' + self.client_ip(), CFG['rate_ip'])
         s = self.member()
@@ -1209,8 +1312,14 @@ class H(BaseHTTPRequestHandler):
             return self.d_routes(m, p)
         if m == 'GET' and p == ['api', 'me']:
             return self.api_me()
+        if m == 'GET' and p == ['api', 'config']:
+            return self.send(200, public_config())
+        if p == ['api', 'rights']:
+            return self.rights_routes(m)
         if p == ['api', 'jobs'] and m == 'POST':
             return self.create_job()
+        if p == ['api', 'jobs'] and m == 'GET':
+            return self.list_jobs(url)
         if len(p) == 3 and p[:2] == ['api', 'jobs'] and m == 'GET':
             return self.job_status(p[2])
         if len(p) == 4 and p[:2] == ['api', 'jobs'] and p[3] == 'reissue' and m == 'POST':
@@ -1271,7 +1380,97 @@ class H(BaseHTTPRequestHandler):
         out = {'sub': s['sub'], 'tier': s['tier'], 'tier_exp': s.get('tier_exp'), 'csrf': csrf_for(s) if s['via'] == 'cookie' else None,
                'can_issue': s['tier'] in CFG['issue_tiers'], 'tier_fresh': bool(fresh), 'quota': quota_info(s['sub'], s['tier'], now)}
         out.update(self.recheck_extra())
+        # 편집기가 서버 값을 그대로 쓰게(config.js 복사본 불필요): 그림 발급 열림, 한도, 조회 간격, 권리 확인 상태
+        acked, ver, ts = q(lambda con: rights_state(con, s['sub']))
+        cfg = public_config()
+        out.update(image_edits=cfg['image_edits'], limits=cfg['limits'], poll=cfg['poll'], terms_required=cfg['terms_required'],
+                   rights=dict(cfg['rights'], acked=acked, acked_version=ver, acked_at=ts))
         return self.send(200, out)
+
+    def rights_routes(self, m):
+        """그림 권리 확인(D20). GET -> 상태, POST {"terms_version"} -> 기록(회원 번호·판·처음 확인 시각만)."""
+        s = self.need_member()
+        if m == 'GET':
+            acked, ver, ts = q(lambda con: rights_state(con, s['sub']))
+            return self.send(200, {'required': bool(CFG['require_rights_ack']), 'terms_version': CFG['rights_terms_version'] or None,
+                                   'acked': acked, 'acked_version': ver, 'acked_at': ts})
+        if m != 'POST':
+            raise HTTPErr(404, '없는 주소')
+        d = self.json_body(4096)
+        tv = d.get('terms_version')
+        if set(d) - {'terms_version'} or not isinstance(tv, str) or not TERMS_RE.match(tv):
+            raise HTTPErr(400, '형식 오류 (terms_version: 영숫자 . _ - 20자 이하)', code='terms_version')
+        want = CFG['rights_terms_version']
+        if want and tv != want:
+            raise HTTPErr(409, '권리 확인 문구가 바뀌었습니다. 새 문구를 읽고 다시 확인해 주세요', code='rights_version', terms_version=want)
+        now = time.time()
+
+        def ins(con):
+            con.execute('INSERT OR IGNORE INTO rights_ack(sub,terms_version,ts) VALUES(?,?,?)', (s['sub'], tv, now))
+            return con.execute('SELECT ts FROM rights_ack WHERE sub=? AND terms_version=?', (s['sub'], tv)).fetchone()['ts']
+        ts = q(ins)
+        return self.send(201 if ts == now else 200, {'ok': True, 'terms_version': tv, 'acked_at': ts})
+
+    def list_jobs(self, url):
+        """GET /api/jobs?limit=N&before=<작업번호> -> 내 작업 최근 순. 편집 내용(글자·그림 번호)과 실패 사유 문장은 넣지 않는다
+        (사유는 GET /api/jobs/<id>). before는 앞 쪽 응답의 next 값(내 작업 번호만)."""
+        s = self.need_member()
+        self.rate('jl:' + s['sub'], CFG['rate_jobs_list'], '작업 목록 요청')
+        try:
+            qs = urllib.parse.parse_qs(url.query, keep_blank_values=True, max_num_fields=5, strict_parsing=bool(url.query))
+        except ValueError:
+            raise HTTPErr(400, '형식 오류', code='bad_query')
+        if set(qs) - {'limit', 'before'} or any(len(v) != 1 for v in qs.values()):
+            raise HTTPErr(400, '형식 오류 (limit, before)', code='bad_query')
+        limit = CFG['jobs_list_default']
+        if 'limit' in qs:
+            v = qs['limit'][0]
+            if not DIGITS_RE.match(v) or not 1 <= int(v) <= CFG['jobs_list_max']:
+                raise HTTPErr(400, 'limit은 1~%d' % CFG['jobs_list_max'], code='bad_query')
+            limit = int(v)
+        before = qs.get('before', [None])[0]
+        now = time.time()
+
+        def load(con):
+            cur = None
+            if before is not None:
+                if not ID_RE.match(before):
+                    return None
+                cur = con.execute('SELECT created,id FROM jobs WHERE id=? AND user=?', (before, s['sub'])).fetchone()
+                if not cur:
+                    return None          # 남의 작업 번호도 없는 것과 같은 응답
+            sql = ('SELECT id,product_id,spec,status,created,finished,expires,downloads,max_dl,reissue,reissue_pending,issued,compacted '
+                   'FROM jobs WHERE user=?')
+            args = [s['sub']]
+            if cur:
+                sql += ' AND (created<? OR (created=? AND id<?))'
+                args += [cur['created'], cur['created'], cur['id']]
+            sql += ' ORDER BY created DESC, id DESC LIMIT ?'
+            return con.execute(sql, args + [limit + 1]).fetchall()
+        rows = q(load)
+        if rows is None:
+            raise HTTPErr(400, '목록 위치(before)가 틀립니다', code='bad_cursor')
+        items = []
+        for r in rows[:limit]:
+            st = r['status']
+            if st in ('ready', 'downloaded') and r['expires'] and r['expires'] < now:
+                st = 'expired'
+            try:
+                did = json.loads(r['spec'] or '{}').get('design_id')
+            except (ValueError, AttributeError):
+                did = None
+            it = {'id': r['id'], 'issue_id': display_id(r), 'product_id': r['product_id'], 'status': st,
+                  'created': r['created'], 'finished': r['finished'], 'reissue': r['reissue'] or 0,
+                  'reissue_pending': bool(r['reissue_pending']), 'downloads': r['downloads'] or 0, 'max_downloads': r['max_dl'],
+                  'design_id': did if isinstance(did, str) and DESIGN_RE.match(did) else None, 'expires': None, 'expires_at': None}
+            if st in ('ready', 'downloaded', 'expired') and r['expires']:
+                it['expires'] = r['expires']
+                it['expires_at'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['expires']))
+            if st in ('ready', 'downloaded', 'expired'):
+                it['reissue_left'] = self.reissue_left(r, now)
+            items.append(it)
+        nxt = items[-1]['id'] if len(rows) > limit else None
+        return self.send(200, {'items': items, 'next': nxt, 'limit': limit})
 
     def create_job(self):
         s = self.need_member()
@@ -1279,9 +1478,15 @@ class H(BaseHTTPRequestHandler):
         now = time.time()
         self.check_issue_tier(s, now)
         d = self.json_body()
+        if isinstance(d.get('terms_version'), str) and not d['terms_version'].strip() or ('terms_version' in d and d['terms_version'] is None):
+            del d['terms_version']        # 빈 약관 판(편집기 설정이 비었을 때) = 키 없음 (wave4-Q 3번)
+        if 'terms_version' in d and not (isinstance(d['terms_version'], str) and TERMS_RE.match(d['terms_version'])):
+            raise HTTPErr(400, '약관 판 형식 오류 (영숫자 . _ - 20자 이하)', code='terms_version')
+        if CFG['terms_required'] and 'terms_version' not in d:
+            raise HTTPErr(400, '약관 동의(약관 판)가 필요합니다', code='terms_required')
         err = valid_spec(d)
         if err:
-            raise HTTPErr(400, err)
+            raise HTTPErr(400, err, code='spec_invalid')
         err = render_range_error(d)
         if err:
             raise HTTPErr(400, err, code='spec_range')
@@ -1370,9 +1575,15 @@ class H(BaseHTTPRequestHandler):
             out['download_url'] = '/d/' + make_link(r['id'], r['expires'], r['reissue'] or 0)
         if st in ('ready', 'downloaded', 'expired'):
             out['reissue_left'] = self.reissue_left(r, now)
-        if st == 'queued':
-            out['ahead'] = q(lambda con: con.execute("SELECT COUNT(*) FROM jobs WHERE status='queued' AND created<?", (r['created'],)).fetchone()[0])
-        return self.send(200, out)
+        ahead = 0
+        if st in ('queued', 'reissue_queued'):   # 작업기는 두 상태를 접수 순서(created)로 가져간다
+            ahead = q(lambda con: con.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','reissue_queued') AND created<?",
+                                              (r['created'],)).fetchone()[0])
+            out['ahead'] = ahead
+        # 조회 간격 힌트: 편집기는 고정 5초 대신 이 값(또는 Retry-After)을 따른다. 끝난 상태면 None(더 조회하지 않음)
+        wait = poll_after(st, ahead)
+        out['poll_after_sec'] = wait
+        return self.send(200, out, headers=[('Retry-After', str(wait))] if wait else ())
 
     # ---- 편집기 템플릿 (A24, docs/notes/wave2-E.md 계약). 회원이 보낸 값은 경로가 되지 않는다:
     #      상품 번호 -> 공개 카탈로그의 layers_id(형식 검사) -> DS_TEMPLATE_DIR/layers/<id>.json, assets/<id>/<파일>, preview/<id>.png
@@ -1718,6 +1929,9 @@ class H(BaseHTTPRequestHandler):
         raise HTTPErr(404, '없는 주소')
 
     def upload_asset(self, s):
+        if CFG['require_rights_ack'] and not q(lambda con: rights_state(con, s['sub']))[0]:
+            raise HTTPErr(403, '그림을 올리기 전에 "이 그림을 쓸 권리가 있습니다" 확인이 필요합니다', code='rights_required',
+                          terms_version=CFG['rights_terms_version'] or None)
         n = self.content_length(required=True)
         if n > CFG['img_max_bytes']:
             raise HTTPErr(413, '그림 파일은 %dMB 이하만 올릴 수 있습니다' % (CFG['img_max_bytes'] // 1_000_000), code='too_large')
@@ -2480,6 +2694,21 @@ SETTINGS = [
     ('DS_RATE_TEMPLATE_ASSET_PER_MIN', 'rate_template_asset', 600, int, 0, '회원별 분당 템플릿 그림 요청 수(일반 요청 수와 따로, 0=끔)'),
     ('DS_TEMPLATE_DAY_MAX', 'template_day_max', 300, int, 0, '회원이 하루에 열 수 있는 서로 다른 템플릿 수(0=끔)'),
     ('DS_TEMPLATE_MAX_BYTES', 'template_max_bytes', 30_000_000, int, 1024, '템플릿 레이어 JSON 최대 바이트'),
+    # wave5: 권리 확인(D20), 약관 판, 내 작업 목록, 상태 조회 간격·한도, 남은 본문 읽어 버리기
+    ('DS_REQUIRE_RIGHTS_ACK', 'require_rights_ack', 1, int, 0, '1이면 그림 업로드 전에 권리 확인(POST /api/rights)이 있어야 함(D20)'),
+    ('DS_RIGHTS_TERMS_VERSION', 'rights_terms_version', '', str, None, '지금 쓰는 권리 확인 문구 판(비우면 어느 판이든 확인 1번이면 됨)'),
+    ('DS_TERMS_REQUIRED', 'terms_required', 0, int, 0, '1이면 발급 요청에 약관 판(terms_version)이 꼭 있어야 함(빈 값은 없는 것으로 봄)'),
+    ('DS_JOBS_LIST_DEFAULT', 'jobs_list_default', 30, int, 1, 'GET /api/jobs 한 쪽 기본 건수'),
+    ('DS_JOBS_LIST_MAX', 'jobs_list_max', 100, int, 1, 'GET /api/jobs 한 쪽 최대 건수'),
+    ('DS_RATE_JOBS_LIST_PER_MIN', 'rate_jobs_list', 30, int, 0, '회원별 분당 작업 목록 요청 수(일반 한도와 함께, 0=끔)'),
+    ('DS_RATE_STATUS_PER_MIN', 'rate_status', 120, int, 0, '회원별 분당 작업 상태 조회 수(일반 IP·회원 한도 대신, 0=끔)'),
+    ('DS_RATE_STATUS_IP_PER_MIN', 'rate_status_ip', 600, int, 0, 'IP별 분당 작업 상태 조회 수(한 사무실 여러 창, 0=끔)'),
+    ('DS_POLL_RENDERING_SEC', 'poll_rendering', 5, int, 1, '만드는 중일 때 상태 조회 권장 간격 초(poll_after_sec)'),
+    ('DS_POLL_QUEUED_SEC', 'poll_queued', 10, int, 1, '대기 중일 때 기본 조회 간격 초'),
+    ('DS_POLL_PER_AHEAD_SEC', 'poll_per_ahead', 2, int, 0, '앞에 기다리는 작업 1건마다 더하는 조회 간격 초'),
+    ('DS_POLL_MAX_SEC', 'poll_max', 60, int, 1, '조회 간격 상한 초'),
+    ('DS_DRAIN_MAX_BYTES', 'drain_max_bytes', 8_000_000, int, 0, '본문을 읽기 전에 거절한 요청의 남은 본문을 이만큼까지는 읽고 닫음(0=끔)'),
+    ('DS_DRAIN_IDLE_SEC', 'drain_idle_sec', 1.0, float, 0.05, '남은 본문을 읽을 때 이 시간 동안 아무것도 오지 않으면 닫음'),
 ]
 
 
@@ -2552,6 +2781,10 @@ def load_config(data):
     st['admin_subs'] = subs
     if st['disk_free_alert'] >= 1:
         sys.exit('DS_DISK_FREE_ALERT 는 0~1 사이 비율(예: 0.1)')
+    if st['rights_terms_version'] and not TERMS_RE.match(st['rights_terms_version']):
+        sys.exit('DS_RIGHTS_TERMS_VERSION 형식 오류(영숫자 . _ - 20자 이하)')
+    if st['jobs_list_default'] > st['jobs_list_max']:
+        sys.exit('DS_JOBS_LIST_DEFAULT 는 DS_JOBS_LIST_MAX 이하여야 합니다')
     st['limits'] = {t: (st.get('lim_%s_month' % t, 0), st.get('lim_%s_day' % t, 0)) for t in tiers}
     img_bytes, img_px = 20_000_000, 50_000_000
     render_cfg = None      # ds_config 값(도련·크기·페이지 한도) — 접수 범위를 렌더와 같게 (render_range_error)

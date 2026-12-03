@@ -202,7 +202,8 @@ def work_pdf(pdf_path, out, oid, S):
 
 # ai_to_ds.convert()의 info에서 실태 조사용으로 남기는 키
 AI_META = ('area_mm', 'area_src', 'page_pt', 'outside_mm', 'chars', 'texts', 'paths', 'rasters', 'raster_ppi_min',
-           'spots', 'transparency', 'rgb', 'pages', 'creator', 'pdf_version', 'alpha_probe')
+           'spots', 'transparency', 'rgb', 'pages', 'creator', 'pdf_version', 'alpha_probe',
+           'text_align_known', 'text_align_unknown', 'text_blocked', 'text_rotated')
 
 
 def _psd_text_extra(l):
@@ -342,7 +343,36 @@ def work_psd(path, out, oid, S, max_px=2000):
                         depth=psd.depth, px=[W, H], ppi=ppi, tac_p99=tac, texts=n_text, images=n_img,
                         text_names=[l['name'] for l in layers if l['kind'] == 'text'],
                         image_names=[l['name'] for l in layers if l['kind'] == 'image'])
-    return 'ok', '글자 %d, 이미지 레이어 %d, 원본 %dx%d를 %dx%d로 축소%s' % (n_text, n_img, W, H, data['w'], data['h'], pv_note), info
+    info['meta'].update(psd_render_check(psd))
+    rn = info['meta'].get('psd_render')
+    note = '' if rn == 'layers' else ' / 렌더 판정 %s(%s)' % (rn, info['meta'].get('psd_render_why', ''))
+    return 'ok', '글자 %d, 이미지 레이어 %d, 원본 %dx%d를 %dx%d로 축소%s%s' % (n_text, n_img, W, H, data['w'], data['h'], pv_note, note), info
+
+
+def psd_render_check(psd, cfg=None):
+    """A35: 렌더러(render_job)가 반영 못 하는 요소와, 레이어 합성 vs PSD에 저장된 합성 그림의 차이로 카탈로그 렌더 방식을 정한다.
+    -> {'psd_render': 'layers'|'flat'|'disabled', 'psd_render_why', 'psd_issues': [...], 'psd_diff_pct'}
+    layers: 반영 못 하는 요소가 없거나 차이가 기준(DS_PSD_DIFF_MAX_PCT, 2%) 이하 -> 편집 가능
+    flat: 차이가 기준을 넘음 -> 저장된 합성 그림만 쓰고 편집 칸 없음(카탈로그가 editable을 비움)
+    disabled: 지원하지 않는 색 모드이거나, 비교할 합성 그림이 없음 -> 카탈로그에서 뺌"""
+    try:
+        import ds_config, render_job
+        cfg = cfg or ds_config.load()
+        try: cm = int(psd.color_mode)
+        except (TypeError, ValueError): cm = -1
+        if cm not in render_job.PSD_MODES:
+            return {'psd_render': 'disabled', 'psd_render_why': '지원하지 않는 색 모드(%s)' % PSD_MODES.get(cm, cm), 'psd_issues': [], 'psd_diff_pct': None}
+        mode = 'cmyk' if cm == 4 else 'rgb'
+        iss = ['%s: %s' % x for x in render_job.psd_support(psd, mode)]
+        if not iss:
+            return {'psd_render': 'layers', 'psd_render_why': '반영 못 하는 요소 없음', 'psd_issues': [], 'psd_diff_pct': None}
+        pct, how = render_job.psd_diff(psd, mode, cfg)
+        if pct is None: rn = 'disabled'
+        elif pct <= cfg['psd_diff_max_pct']: rn = 'layers'
+        else: rn = 'flat'
+        return {'psd_render': rn, 'psd_render_why': how, 'psd_issues': iss[:20], 'psd_diff_pct': None if pct is None else round(pct, 3)}
+    except Exception as e:      # 판정 실패는 조용히 넘기지 않는다: 카탈로그가 빼도록 disabled
+        return {'psd_render': 'disabled', 'psd_render_why': '판정 실패: %s' % str(e)[:120], 'psd_issues': [], 'psd_diff_pct': None}
 
 
 def convert_one(job):
@@ -504,6 +534,13 @@ def survey(con, ratio_tol=RATIO_TOL):
             ('셰이프 레이어 있음', 'shape'), ('혼합 모드(표준 외) 있음', 'blend'), ('숨긴 레이어 있음', 'hidden')]
     T.append(('PSD 구성 요소가 있는 파일 수', '변환한 PSD', ['항목', '파일 수', '비율'],
               [[nm, sum(1 for f in psd_m if f['meta'].get(k)), _pct(sum(1 for f in psd_m if f['meta'].get(k)), len(psd_m))] for nm, k in feat]))
+    rn = Counter(f['meta'].get('psd_render') or '(이전 판으로 변환: --resurvey)' for f in psd_m)
+    T.append(('PSD 렌더 판정(A35: 반영 못 하는 요소 + 저장된 합성 그림과 비교)', '변환한 PSD', ['판정', '파일 수', '비율'],
+              [[{'layers': 'layers(레이어대로, 편집 가능)', 'flat': 'flat(합성 그림만, 편집 불가)', 'disabled': 'disabled(카탈로그에서 뺌)'}.get(k, k), v,
+                _pct(v, len(psd_m))] for k, v in rn.most_common()]))
+    why = Counter(s.split(': ', 1)[-1].split(' ')[0] + (' ' + s.split(': ', 1)[-1].split(' ')[1] if len(s.split(': ', 1)[-1].split(' ')) > 1 else '')
+                  for f in psd_m for s in (f['meta'].get('psd_issues') or []))
+    T.append(('PSD 반영 못 하는 요소(레이어 수)', '변환한 PSD', ['요소', '레이어 수'], [list(x) for x in why.most_common(15)]))
     tacs = [f['meta']['tac_p99'] for f in psd_m if f['meta'].get('tac_p99') is not None]
     T.append(('CMYK PSD 잉크 총량(상위 1%, 근사)', '변환한 CMYK PSD', ['구간', '개수'],
               _dist(tacs, ((260, '260% 미만'), (300.01, '260~300%'), (340, '300% 초과~340%'), (None, '340% 이상')))))
@@ -528,6 +565,11 @@ def survey(con, ratio_tol=RATIO_TOL):
     ng = sum(1 for f in ai_m if f['meta'].get('rgb'))
     npg = sum(1 for f in ai_m if (f['meta'].get('pages') or 1) > 1)
     lowppi = sum(1 for f in ai_m if f['meta'].get('raster_ppi_min') is not None and f['meta']['raster_ppi_min'] < 250)
+    ak = sum(f['meta'].get('text_align_known') or 0 for f in ai_m); au = sum(f['meta'].get('text_align_unknown') or 0 for f in ai_m)
+    ab = sum(f['meta'].get('text_blocked') or 0 for f in ai_m); ar = sum(f['meta'].get('text_rotated') or 0 for f in ai_m)
+    T.append(('AI 글자 정렬·편집 가능(R4·R5, 글자 묶음 수)', '변환한 AI', ['항목', '글자 수', '비율'],
+              [['정렬 읽음(자체 데이터)', ak, _pct(ak, ak + au)], ['정렬 미확인', au, _pct(au, ak + au)],
+               ['편집 불가(색 미확인·경로 글자 등)', ab, _pct(ab, ak + au)], ['회전된 글자', ar, _pct(ar, ak + au)]]))
     T.append(('AI 특성', '변환한 AI', ['항목', '파일 수', '비율'], [
         ['작업 영역 밖에 그림 있음(어느 한 변 1mm 이상)', out_any, _pct(out_any, len(ai_m))],
         ['사방 1mm 이상 그림 있음(도련 1mm 가능)', out_all1, _pct(out_all1, len(ai_m))],

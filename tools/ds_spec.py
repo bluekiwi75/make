@@ -355,6 +355,17 @@ def open_image_safely(path, cfg=None):
     return im
 
 
+def text_edit_block(l, cfg):
+    """AI 글자 레이어를 편집하면 원래 모양을 지킬 수 없는 사유 목록(D31). 변환기의 사실(edit_block, color_kind, angle, skew)과 설정으로 정한다.
+    make_catalog(편집 가능 목록에서 뺌)와 render_ai(편집이 오면 hold)가 같이 쓴다."""
+    why = list(l.get('edit_block') or [])
+    if cfg.get('ai_rgb_text', 'exclude') == 'exclude' and l.get('color_kind') == 'rgb':
+        why.append('RGB 글자색(DS_AI_RGB_TEXT=convert면 ICC로 변환)')
+    if cfg.get('ai_rotated_text', 'exclude') == 'exclude' and (abs(float(l.get('angle') or 0)) > 0.05 or l.get('skew')):
+        why.append('회전·기울임 글자(DS_AI_ROTATED_TEXT=allow면 그대로 그림)')
+    return why
+
+
 def check_render_job(job, cfg=None):
     """render_job.py가 받은 작업 명세를 렌더 전에 다시 확인한다. 정규화된 edits를 돌려준다."""
     cfg = cfg or ds_config.load()

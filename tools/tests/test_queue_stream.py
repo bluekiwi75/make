@@ -304,3 +304,27 @@ def test_config_defaults(monkeypatch, tmp_path):
     L.DQ.load_config(str(tmp_path))
     assert L.DQ.CFG['sweep'] == 60 and L.DQ.CFG['io_timeout'] == 30 and L.DQ.CFG['dev_auth'] is False
     assert L.DQ.CFG['max_pdf'] == 500_000_000 and L.DQ.CHUNK == 1 << 20
+
+
+def test_rejected_body_drain_is_bounded(srv):
+    """거절한 요청의 남은 본문 읽기(drain)가 연결을 오래 붙잡지 않는다: 본문이 오지 않으면 DS_DRAIN_IDLE_SEC(1초) 뒤,
+    아주 느리게 흘려 보내면 평균 속도 규칙(처음 5초 + DS_MIN_RATE)으로 닫는다. 한도(8MB)보다 큰 본문은 읽지 않고 바로 닫는다."""
+    m = srv.login('1001')
+    head = ('POST /api/jobs HTTP/1.1\r\nHost: x\r\nCookie: %s\r\nX-CSRF-Token: %s\r\nContent-Type: application/json\r\n'
+            % (m.cookie, m.csrf))
+    dt, line = raw(srv, (head + 'Content-Length: 200000\r\n\r\n{').encode(), timeout=10)
+    assert '413' in line and 0.5 < dt < 3.0, (line, dt)
+    dt, line = raw(srv, (head + 'Content-Length: 9000000\r\n\r\n{').encode(), timeout=10)
+    assert '413' in line and dt < 1.0, (line, dt)
+    s = socket.create_connection(('127.0.0.1', srv.port), timeout=15)
+    s.sendall((head + 'Content-Length: 200000\r\n\r\n{').encode())
+    t = time.monotonic()
+    closed = None
+    try:
+        for _ in range(40):                       # 0.5초마다 1바이트(서버의 1초 무응답 기준에는 안 걸림)
+            time.sleep(0.5)
+            s.sendall(b' ')
+    except OSError:
+        closed = time.monotonic() - t
+    s.close()
+    assert closed is not None and closed < 10, closed

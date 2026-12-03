@@ -530,6 +530,8 @@ def convert(src, S=4.0):
         if kd == 'path': block.append('경로 위 글자')
         if kd == 'mixed': block.append('글자 객체 종류가 섞임')
         if any(abs(float(c['matrix'][k]) - m0[k]) > 1e-3 for c in cs for k in range(4)): block.append('글자마다 크기·회전이 다름')
+        # 기울임: 글자 방향과 세로 방향이 직각이 아님(D31). 회전 각도는 angle
+        skew = abs(m0[0] * m0[2] + m0[1] * m0[3]) / ((math.hypot(m0[0], m0[1]) * math.hypot(m0[2], m0[3])) or 1) > 1e-3
         fill = r['fill'] if r['fill'] is not None else (0.0, 0.0, 0.0, 1.0)
         layers.append({'kind': 'text', 'name': '텍스트 %d' % (i + 1), 'text': r['text'].strip(),
                        'x': x, 'y': y, 'w': round((r['x1'] - r['x']) * S, 2), 'size': round(r['size'] * S, 2),
@@ -541,6 +543,7 @@ def convert(src, S=4.0):
                        'hscale': round(un / sv, 5), 'tc_em': round(tc, 5),
                        'ink': [round(start, 3), round(end, 3)],
                        'align': al, 'align_src': ('ai-private' if al else ('없음' if blocks is None else '찾지 못함')), 'text_kind': kd,
+                       'color_kind': None if r['fill'] is None else {1: 'gray', 3: 'rgb', 4: 'cmyk'}[len(r['fill'])], 'skew': skew,
                        'edit_block': block,
                        'boxes': [[round(float(c['x0']), 2), round(PH - float(c['bottom']), 2), round(float(c['x1']), 2), round(PH - float(c['top']), 2)]
                                  for c in cs if not c['text'].isspace()]})
@@ -582,6 +585,9 @@ def convert(src, S=4.0):
             'alpha_probe': probe_ok,
             'creator': meta.get('/Creator') or meta.get('/Producer'),
             'pdf_version': ver}
+    tl = [l for l in layers if l['kind'] == 'text']
+    info.update({'text_align_known': sum(1 for l in tl if l.get('align')), 'text_align_unknown': sum(1 for l in tl if not l.get('align')),
+                 'text_blocked': sum(1 for l in tl if l.get('edit_block')), 'text_rotated': sum(1 for l in tl if abs(l.get('angle') or 0) > 0.05)})
     pdf.close()
     return {'w': W, 'h': Hh, 'scale': S, 'layers': layers}, info
 

@@ -19,6 +19,9 @@
   - 한 상품 번호에 같은 형식 파일이 둘 이상이면(폴더만 다른 사본 등) 어느 것이 맞는지 알 수 없으므로 그 형식은 쓰지 않는다
     (issues에 남김. 대응 CSV로 하나를 골라 주면 해결).
   - editable: 글자 레이어 이름(PSD는 그림 레이어 이름도). 한 상품 안에서 같은 이름이 둘 이상이면 빼고 issues에 센다.
+    글자 색을 못 읽은 글자·경로 위 글자(edit_block)와 D31의 RGB·회전 글자(DS_AI_RGB_TEXT·DS_AI_ROTATED_TEXT=exclude, 기본)는 뺀다. 정렬을 못 읽은 AI 글자는 DS_UNALIGNED_TEXT=exclude일 때 뺀다.
+  - render(로컬 catalog.json만, PSD): layers / flat(반영 못 하는 PSD 요소가 있어 저장된 합성 그림만 씀, editable 비움).
+    disabled(색 모드·합성 그림 없음)는 카탈로그에서 빼고 issues에 남긴다(A35).
   - bleed_default_mm: 분류별 기본값(아래 BLEED_DEFAULT_MM, 잠정 결정). 분류를 모르면 0.
   - sizes_mm: 규격 목록이 없으므로 원본 크기 하나(D12).
 원본 파일은 열지 않는다(DB와 결과폴더만 읽음).
@@ -32,11 +35,23 @@ BLEED_DEFAULT_MM = {'small': 1, 'sheet': 3, 'large': 0, 'unknown': 0}
 RATIO_TOL = 0.02          # AI·PSD 비율 일치 허용 차이(ds_batch report와 같은 기준)
 PUBLIC_KEYS = ('trim_mm', 'category', 'bleed_default_mm', 'sizes_mm', 'editable', 'layers_id')
 USABLE = ('ok', 'partial')
+_CFG = {}
+UNALIGNED = 'keep'        # 정렬을 못 읽은 AI 글자: keep(편집 허용, 왼쪽 정렬로 그림) / exclude(편집 목록에서 뺌). ds_config.unaligned_text
 try:
     import ds_config  # noqa: E402  (A03에서 생김. 없으면 위 기본값)
     BLEED_DEFAULT_MM = dict(BLEED_DEFAULT_MM, **(getattr(ds_config, 'BLEED_DEFAULT_MM', None) or {}))
+    _CFG = ds_config.load()
+    UNALIGNED = _CFG['unaligned_text']
 except Exception:
     pass
+
+
+def _edit_block(l, cfg=None):
+    try:
+        import ds_spec
+        return ds_spec.text_edit_block(l, cfg or _CFG)
+    except ImportError:
+        return list(l.get('edit_block') or [])
 
 
 def product_id(s):
@@ -98,9 +113,10 @@ def _trim(f):
     return [round(px[0] / ppi * 25.4, 1), round(px[1] / ppi * 25.4, 1)], px[0] / max(px[1], 1), note
 
 
-def build(con, out, mapping=None, ratio_tol=RATIO_TOL):
+def build(con, out, mapping=None, ratio_tol=RATIO_TOL, unaligned=None, cfg=None):
     """반환: (catalog, public, issues[[종류, 상품번호, 경로, 내용]], stats)"""
     mapping = mapping or {}
+    ua = unaligned or UNALIGNED
     ld = lambda x: (json.loads(x) if x else None) or None
     rows = con.execute('SELECT path,ext,status,out_id,hdr,meta FROM files').fetchall()
     issues, prods = [], {}
@@ -115,7 +131,7 @@ def build(con, out, mapping=None, ratio_tol=RATIO_TOL):
         if cat: p['cats'].add(cat)
         p['files'].setdefault(ext, []).append({'path': path, 'ext': ext, 'status': status, 'oid': oid, 'hdr': ld(hdr), 'meta': ld(meta)})
 
-    cat_out, pub, st = {}, {}, {'products': len(prods), 'catalog': 0, 'no_source': 0, 'not_converted': 0, 'dup_names': 0}
+    cat_out, pub, st = {}, {}, {'products': len(prods), 'catalog': 0, 'no_source': 0, 'not_converted': 0, 'dup_names': 0, 'disabled': 0}
     for pid in sorted(prods):
         p = prods[pid]; pick = {}
         for ext, fs in p['files'].items():
@@ -153,13 +169,37 @@ def build(con, out, mapping=None, ratio_tol=RATIO_TOL):
             if ra and rp and abs(ra / rp - 1) > ratio_tol:
                 issues.append(['AI·PSD 비율 다름', pid, '%s | %s' % (ai['path'], psd['path']),
                                'AI %.3f(%s mm) / PSD %.3f(%s mm)' % (ra, ta, rp, tp)])
+        # A35: PSD 렌더 판정(ds_batch run). flat이면 편집 칸 없음, disabled면 카탈로그에서 뺌
+        render = None
+        if prim == 'psd':
+            render = (f['meta'] or {}).get('psd_render') or 'layers'
+            if render == 'disabled':
+                issues.append(['자동 렌더 불가', pid, f['path'], (f['meta'] or {}).get('psd_render_why') or '']); st['disabled'] += 1
+                continue
+            if render == 'flat':
+                issues.append(['합성 그림만 사용', pid, f['path'], '반영 못 하는 PSD 요소(%s) — %s — 편집 가능 목록 비움' % (
+                    '; '.join((f['meta'] or {}).get('psd_issues') or [])[:200], (f['meta'] or {}).get('psd_render_why') or '')])
         lay = _load_layers(out, f['oid'])
         if lay is None:
             issues.append(['레이어 JSON 없음', pid, f['path'], 'layers/%s.json을 읽지 못함 — 편집 가능 목록 비움' % f['oid']])
         names = {'texts': [], 'images': []}
+        blocked, unaligned = [], []
         for l in (lay or {}).get('layers', []):
-            if l.get('kind') == 'text': names['texts'].append(l.get('name'))
+            if l.get('kind') == 'text':
+                why = _edit_block(l, cfg)                    # 글자 색을 못 읽음·경로 위 글자, (D31 설정) RGB·회전 글자
+                if why:
+                    blocked.append('%s(%s)' % (l.get('name'), '; '.join(why))); continue
+                if 'align' in l and l.get('align') is None:
+                    unaligned.append(l.get('name'))
+                    if ua == 'exclude': continue
+                names['texts'].append(l.get('name'))
             elif l.get('kind') == 'image' and prim == 'psd' and l.get('name') != '합성 이미지': names['images'].append(l.get('name'))
+        if blocked:
+            issues.append(['글자 편집 불가', pid, f['path'], '편집 가능 목록에서 뺌: %s' % ', '.join(blocked)[:300]])
+        if unaligned:
+            issues.append(['정렬 미확인', pid, f['path'], '글자 %d개(%s) — %s' % (len(unaligned), ', '.join(map(str, unaligned))[:200],
+                           '편집 가능 목록에서 뺌' if ua == 'exclude' else '왼쪽 정렬로 그림(DS_UNALIGNED_TEXT=exclude면 뺌)')])
+        if render == 'flat': names = {'texts': [], 'images': []}
         editable = {}
         for k, lst in names.items():
             seen = {}
@@ -174,6 +214,8 @@ def build(con, out, mapping=None, ratio_tol=RATIO_TOL):
                  'sources': {k: {'path': v['path']} for k, v in pick.items() if v['status'] in USABLE},
                  'trim_mm': trim, 'category': cat, 'bleed_default_mm': BLEED_DEFAULT_MM.get(cat, 0),
                  'sizes_mm': [trim], 'editable': editable, 'layers_id': f['oid']}
+        if render: entry['render'] = render                 # 로컬 전용: 작업기가 job source.render로 넘긴다
+        if unaligned: entry['align_unknown'] = unaligned
         cat_out[pid] = entry
         pub[pid] = {k: entry[k] for k in PUBLIC_KEYS}
     st['catalog'] = len(cat_out)
@@ -246,8 +288,8 @@ def main():
         w = csv.writer(f); w.writerow(['종류', '상품번호', '경로', '내용']); w.writerows(issues)
     kinds = {}
     for i in issues: kinds[i[0]] = kinds.get(i[0], 0) + 1
-    print('상품 %d개 중 카탈로그 %d개 (미변환 %d, 쓸 원본 없음 %d), 이름 중복으로 뺀 레이어 %d' %
-          (st['products'], st['catalog'], st['not_converted'], st['no_source'], st['dup_names']))
+    print('상품 %d개 중 카탈로그 %d개 (미변환 %d, 쓸 원본 없음 %d, 자동 렌더 불가 %d), 이름 중복으로 뺀 레이어 %d' %
+          (st['products'], st['catalog'], st['not_converted'], st['no_source'], st['disabled'], st['dup_names']))
     print('문제 목록: %s' % (', '.join('%s %d' % kv for kv in sorted(kinds.items())) or '없음'))
     print('출력:', os.path.join(dest, 'catalog.json'), '(로컬 전용) /', os.path.join(dest, 'catalog_public.json'), '(웹 공개용) /',
           os.path.join(dest, 'catalog_issues.csv'))

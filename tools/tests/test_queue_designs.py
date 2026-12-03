@@ -133,6 +133,46 @@ def test_body_over_2mb_rejected(srv):
     assert r.status in (413, 400)
 
 
+def _late_body(srv, m, path, n, pause):
+    """머리말만 먼저 보내고 pause초 쉰 뒤 본문 n바이트를 보낸다(느린 회선·바쁜 장비에서 413이 본문보다 먼저 나가는 상황을 그대로 만듦).
+    -> (보내기 중 오류 이름 또는 None, 응답 상태 줄)"""
+    import socket
+    s = socket.create_connection(('127.0.0.1', srv.port), timeout=15)
+    s.sendall(('POST %s HTTP/1.1\r\nHost: x\r\nCookie: %s\r\nX-CSRF-Token: %s\r\nContent-Type: application/json\r\n'
+               'Content-Length: %d\r\n\r\n' % (path, m.cookie, m.csrf, n)).encode())
+    time.sleep(pause)
+    err = None
+    try:
+        s.sendall(b'{' + b' ' * (n - 1))
+    except OSError as e:          # 서버가 본문을 읽지 않고 닫으면 BrokenPipe / ConnectionReset
+        err = type(e).__name__
+    buf = b''
+    try:
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            buf += b
+    except OSError as e:
+        err = err or type(e).__name__
+    s.close()
+    return err, buf.split(b'\r\n', 1)[0].decode('latin1')
+
+
+def test_early_reject_drains_body_no_broken_pipe(srv):
+    """test_body_over_2mb_rejected가 가끔 BrokenPipe로 실패하던 원인: 서버가 본문을 읽기 전에 413을 보내고 바로 닫으면
+    받지 않은 본문이 남은 소켓은 RST로 닫혀, 아직 보내는 중인 상대는 응답을 읽지 못하고 BrokenPipe/ConnectionReset을 받는다.
+    시험 장비가 빨라 본문을 다 밀어 넣은 뒤 서버가 닫으면 통과, 늦으면 실패(시간에 따라 갈림).
+    여기서는 '본문을 늦게 보냄'을 일부러 만들어 결정적으로 재현한다: 서버가 응답 뒤 남은 본문을 읽어 버려야(drain) 통과."""
+    m = srv.login('g6d')
+    n = 2_100_000                                       # 디자인 한도(2MB) 초과 -> 읽기 전에 413
+    err, line = _late_body(srv, m, '/api/designs', n, 0.3)
+    assert err is None and ' 413 ' in line, (err, line)
+    # 같은 원리로: 그림 업로드 권리 확인 없음(403)·JSON 한도 초과(413)도 본문을 읽고 닫는다
+    err, line = _late_body(srv, m, '/api/jobs', 200_000, 0.3)
+    assert err is None and (' 413 ' in line or ' 403 ' in line), (err, line)
+
+
 def test_101st_design_rejected(srv):
     m = srv.login('g7')
     small = {'app': 'ds-editor', 'version': 2, 'mode': 'free', 'canvas': {}}
