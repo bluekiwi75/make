@@ -2,7 +2,7 @@
 
 예약, 취소, 대기, 수강권 횟수 차감. 설계는 `../design/`.
 
-배포: Render(`../render.yaml`, 안내 `../ops/deploy-render.md`). 대비 경로는 `../ops/deploy-dipa.md`.
+배포: Render(`../render.yaml`, 안내 `../ops/deploy-render.md`). 대비 경로는 `../ops/deploy-dipa.md`. 새 스튜디오 추가는 `../ops/onboarding.md`, 문의 대응은 `../ops/support.md`. 이용약관 초안 `public/terms.html`(아직 화면에 연결하지 않음).
 
 ## 실행
 ```bash

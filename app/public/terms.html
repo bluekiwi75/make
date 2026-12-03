@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>이용약관(초안) · 스튜디오메이트</title>
+<meta name="robots" content="noindex">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;700&display=swap">
+<link rel="stylesheet" href="guide.css"></head>
+<body><main>
+<a class="back" href="/">← 예약 화면으로</a>
+<div class="warn"><b>초안</b>입니다. 대표 승인 전이며 아직 효력이 없습니다. 로그인 화면에는 연결하지 않았습니다.</div>
+<h1>이용약관</h1>
+<p class="lead">스튜디오메이트 예약 서비스(이하 "서비스")를 이용하는 데 필요한 약속입니다.</p>
+
+<section><h2>1. 서비스</h2>
+<p>서비스는 스튜디오가 등록한 수업의 예약, 대기, 취소와 수강권 횟수 관리를 돕습니다. 수업 자체(내용, 장소, 환불 규정)는 각 스튜디오가 정하고 책임집니다.</p></section>
+
+<section><h2>2. 이용자</h2>
+<ul><li>스튜디오가 등록한 회원만 이용할 수 있어요. 로그인 링크와 인증번호는 본인만 써야 하고 다른 사람에게 넘기면 안 돼요.</li>
+<li>링크가 다른 사람에게 갔다면 스튜디오에 재발급을 요청하세요. 예전 링크는 바로 못 쓰게 돼요.</li></ul></section>
+
+<section><h2>3. 예약과 취소</h2>
+<ul><li>예약은 화면에 "예약됨"이 보여야 끝난 거예요. 예약하면 수강권 1회가 줄어요.</li>
+<li>자리가 없으면 대기할 수 있고, 빈자리가 생기면 순서대로 자동 확정되며 그때 1회가 줄어요.</li>
+<li>스튜디오가 정한 취소 마감 전에 취소하면 횟수가 돌아오고, 마감 뒤 취소는 돌아오지 않아요.</li>
+<li>스튜디오가 수업을 폐강하거나 대신 취소하면 횟수를 돌려드려요.</li>
+<li>예약 오픈 시각, 정원, 취소 마감은 스튜디오가 정해요.</li></ul></section>
+
+<section><h2>4. 수강권</h2>
+<p>수강권의 횟수와 기간은 스튜디오가 정하고 지급·조정해요. 조정 내역은 사유와 함께 "수강권" 화면에 남아요. 결제와 환불은 서비스 밖에서 스튜디오와 직접 해요.</p></section>
+
+<section><h2>5. 서비스 변경과 중단</h2>
+<p>점검이나 장애로 서비스가 잠시 멈출 수 있어요. 그동안 예약은 스튜디오에 전화나 메신저로 해 주세요. 미리 알 수 있는 중단은 앱이나 스튜디오를 통해 알려 드려요.</p></section>
+
+<section><h2>6. 이용 중지</h2>
+<p>회원을 그만두거나 약관을 어기면 스튜디오가 이용을 중지할 수 있어요. 중지하면 로그인이 끊기고 앞으로의 예약은 취소되며 횟수는 돌려드려요. 기록은 <a href="/privacy.html">개인정보 안내</a>에 따라 보관하거나 지워요.</p></section>
+
+<section><h2>7. 책임</h2>
+<p>운영자는 서비스를 안정적으로 제공하려고 노력해요. 서비스 오류로 예약이 잘못되면 스튜디오와 함께 바로잡아요. 수업 내용과 스튜디오 운영에 관한 책임은 스튜디오에 있어요.</p></section>
+
+<section><h2>8. 문의</h2>
+<div class="tip">운영: <b data-k="operator">[운영자]</b><br>문의: <b data-k="contact">[연락처]</b><br>시행일: [대표 확정]</div></section>
+</main>
+<script>
+fetch('/auth/config').then((r) => r.json()).then((c) => {
+  for (const el of document.querySelectorAll('[data-k]')) if (c[el.dataset.k]) el.textContent = c[el.dataset.k];
+}).catch(() => {});
+</script>
+</body></html>
