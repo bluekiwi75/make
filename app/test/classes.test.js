@@ -147,3 +147,33 @@ test('출석: 대기 예약·다른 스튜디오·회원 토큰·잘못된 값�
   const { rows: [x] } = await pool.query('select status, attendance from reservations where id = $1', [conf.id]);
   assert.deepEqual(x, { status: 'CANCELED', attendance: null });
 });
+
+/* ---------- 예약 오픈 시각 ---------- */
+test('오픈 시각: 오픈 전 409(예약 없음), 오픈 후 예약, null은 즉시, 시작 이후 오픈은 400', async () => {
+  const mk = (opensAt) => call('POST', '/admin/classes', { token: admin, body: { name: '오픈', instructor: '지윤', startsAt: hours(30), endsAt: hours(31), capacity: 3, opensAt } });
+  assert.equal((await mk(hours(31))).status, 400);
+  const c = (await mk(hours(2))).body; assert.equal(c.open, false); assert.ok(c.opensAt);
+  const a = await member();
+  const listed = (await call('GET', `/classes?from=${hours(0)}&to=${hours(48)}`, { token: a })).body.classes.find((x) => x.id === c.id);
+  assert.equal(listed.open, false);
+  const r = await reserve(a, c.id); assert.equal(r.status, 409); assert.equal(r.body.code, 'NOT_OPEN_YET');
+  const { rows: [z] } = await pool.query('select count(*)::int n from reservations where class_id = $1', [c.id]); assert.equal(z.n, 0);
+  assert.equal(await left(a), 10);
+  // 오픈을 앞당기기
+  const p = await call('PATCH', `/admin/classes/${c.id}`, { token: admin, body: { opensAt: hours(-1) } });
+  assert.equal(p.body.open, true);
+  assert.equal((await reserve(a, c.id)).status, 201);
+  // 없애기(null)와 시작 이후로 옮기기
+  assert.equal((await call('PATCH', `/admin/classes/${c.id}`, { token: admin, body: { opensAt: null } })).body.opensAt, null);
+  assert.equal((await call('PATCH', `/admin/classes/${c.id}`, { token: admin, body: { opensAt: hours(40) } })).status, 400);
+  const d = (await mk(null)).body; assert.equal(d.open, true); assert.equal((await reserve(await member(), d.id)).status, 201);
+});
+
+test('오픈 시각: 같은 멱등 키 재요청은 오픈 여부와 상관없이 처음 결과', async () => {
+  const c = (await call('POST', '/admin/classes', { token: admin, body: { name: '멱등', instructor: '지윤', startsAt: hours(30), endsAt: hours(31), capacity: 3 } })).body;
+  const a = await member(); const key = randomUUID();
+  const r1 = await call('POST', '/reservations', { token: a, body: { classId: c.id }, idem: key });
+  await call('PATCH', `/admin/classes/${c.id}`, { token: admin, body: { opensAt: hours(5) } });
+  const r2 = await call('POST', '/reservations', { token: a, body: { classId: c.id }, idem: key });
+  assert.equal(r1.status, 201); assert.equal(r2.status, 200, "재응답"); assert.equal(r2.body.reservationId, r1.body.reservationId);
+});

@@ -140,7 +140,7 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
     need(!isNaN(Date.parse(from)) && !isNaN(Date.parse(to)));
     const rows = await q(`
       select c.id, c.name, c.instructor, c.starts_at, c.ends_at, c.capacity, c.confirmed_count,
-             c.cancel_cutoff_minutes,
+             c.cancel_cutoff_minutes, c.opens_at,
              (select count(*)::int from reservations w where w.class_id = c.id and w.status = 'WAITLISTED') as waitlist_count,
              r.id as my_reservation_id, r.status as my_status
       from classes c
@@ -260,9 +260,11 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
     need(Date.parse(body.endsAt) > Date.parse(body.startsAt));   // 둘 다 날짜이고 끝이 시작보다 뒤
     const cutoff = body.cancelCutoffMinutes ?? 120;
     need(Number.isInteger(cutoff) && cutoff >= 0);
-    const [c] = await q(`insert into classes (studio_id, name, instructor, starts_at, ends_at, capacity, cancel_cutoff_minutes)
-                         values ($1,$2,$3,$4,$5,$6,$7) returning *`,
-      [user.studio, body.name.trim(), body.instructor.trim(), body.startsAt, body.endsAt, body.capacity, cutoff]);
+    const opensAt = body.opensAt ?? null;
+    need(opensAt === null || Date.parse(opensAt) < Date.parse(body.startsAt));   // 오픈은 시작보다 앞
+    const [c] = await q(`insert into classes (studio_id, name, instructor, starts_at, ends_at, capacity, cancel_cutoff_minutes, opens_at)
+                         values ($1,$2,$3,$4,$5,$6,$7,$8) returning *`,
+      [user.studio, body.name.trim(), body.instructor.trim(), body.startsAt, body.endsAt, body.capacity, cutoff, opensAt]);
     return { status: 201, body: classDto(c) };
   }, A);
 
@@ -279,14 +281,16 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
         name: body.name ?? c.name, instructor: body.instructor ?? c.instructor,
         starts_at: body.startsAt ?? c.starts_at, ends_at: body.endsAt ?? c.ends_at,
         capacity: body.capacity ?? c.capacity,
+        opens_at: 'opensAt' in body ? body.opensAt : c.opens_at,
       };
       need(Number.isInteger(next.capacity) && next.capacity > 0);
       need(typeof next.name === 'string' && next.name.trim() && typeof next.instructor === 'string' && next.instructor.trim());
       need(new Date(next.ends_at) > new Date(next.starts_at));
+      need(next.opens_at === null || new Date(next.opens_at) < new Date(next.starts_at));
       next.name = next.name.trim(); next.instructor = next.instructor.trim();
       if (next.capacity < c.confirmed_count) throw new ApiError('CAPACITY_BELOW_CONFIRMED');
-      await client.query(`update classes set name=$2, instructor=$3, starts_at=$4, ends_at=$5, capacity=$6 where id=$1`,
-        [c.id, next.name, next.instructor, next.starts_at, next.ends_at, next.capacity]);
+      await client.query(`update classes set name=$2, instructor=$3, starts_at=$4, ends_at=$5, capacity=$6, opens_at=$7 where id=$1`,
+        [c.id, next.name, next.instructor, next.starts_at, next.ends_at, next.capacity, next.opens_at]);
       if (new Date(next.starts_at).getTime() !== new Date(c.starts_at).getTime()) {
         await client.query(`insert into notifications (member_id, type, class_id, reservation_id, data)
           select r.member_id, 'CLASS_CHANGED', r.class_id, r.id, jsonb_build_object('oldStartsAt', $2::timestamptz)
@@ -481,6 +485,7 @@ function classDto(c) {
     id: c.id, name: c.name, instructor: c.instructor,
     startsAt: c.starts_at, endsAt: c.ends_at, capacity: c.capacity,
     confirmedCount: c.confirmed_count, cancelCutoffMinutes: c.cancel_cutoff_minutes,
+    opensAt: c.opens_at ?? null, open: !c.opens_at || new Date(c.opens_at).getTime() <= Date.now(),
     ...(c.canceled_at ? { canceled: true } : {}),
     ...(c.waitlist_count != null ? { waitlistCount: c.waitlist_count } : {}),
     ...('my_status' in c ? { myStatus: c.my_status ?? null, myReservationId: c.my_reservation_id ?? null } : {}),

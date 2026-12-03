@@ -92,6 +92,8 @@
 
 수업은 지우지 않고 **폐강**한다. `cancel_class()`가 수업 행을 잠근 뒤 확정 예약마다 `REFUND`를 남기고 확정·대기 예약을 모두 `CANCELED`로 바꾼다. 취소 마감 시간과 상관없이 환급한다. 폐강된 수업은 회원 `GET /classes`에서 빠지고, 예약하면 `CLASS_CANCELED`(409), `GET /me/reservations`에서는 `classCanceled: true`로 표시된다.
 
+수업에는 `opensAt`(null = 등록 즉시)과 서버 시계로 판정한 `open`이 붙는다. `POST`/`PATCH /admin/classes`는 `opensAt`을 받고, 시작 시각보다 늦으면 400. 오픈 전 예약은 `NOT_OPEN_YET`.
+
 ## 오류
 HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른다.
 
@@ -100,6 +102,8 @@ HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른�
 | `CLASS_NOT_FOUND` | 404 | 수업을 찾을 수 없어요 |
 | `CLASS_STARTED` | 409 | 이미 시작한 수업이에요 |
 | `CLASS_CANCELED` | 409 | 폐강된 수업이에요 |
+| `NOT_OPEN_YET` | 409 | 아직 예약이 열리지 않았어요 |
+| `ATTENDANCE_TOO_EARLY` | 409 | 수업 시작 30분 전부터 체크할 수 있어요 |
 | `ALREADY_RESERVED` | 409 | 이미 예약한 수업이에요 |
 | `NO_PASS` | 402 | 사용할 수 있는 수강권이 없어요 |
 | `WRONG_STUDIO` | 403 | 다른 스튜디오의 수업이에요 |

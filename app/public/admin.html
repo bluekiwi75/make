@@ -36,7 +36,7 @@ async function today() {
 function classCard(c) {
   const card = el('div', 'card' + (c.canceled ? ' off' : '')); card.dataset.id = c.id;
   card.append(el('span', 'time', fmtTime(c.startsAt)));
-  const mid = el('div'); mid.append(el('div', 'nm', c.name), el('div', 'sub', c.canceled ? `${c.instructor} · 폐강됨` : `${c.instructor} · ${c.confirmedCount} / ${c.capacity}명 · 대기 ${c.waitlistCount}`)); card.append(mid);
+  const mid = el('div'); mid.append(el('div', 'nm', c.name), el('div', 'sub', c.canceled ? `${c.instructor} · 폐강됨` : `${c.instructor} · ${c.confirmedCount} / ${c.capacity}명 · 대기 ${c.waitlistCount}${c.open ? '' : ` · 예약 오픈 ${fmtDay(c.opensAt)} ${fmtTime(c.opensAt)}`}`)); card.append(mid);
   const free = c.capacity - c.confirmedCount;
   card.append(c.canceled ? el('span', 'chip bad', '폐강') : el('span', 'chip ' + (free === 0 ? 'warn' : ''), free === 0 ? '마감' : `여유 ${free}`));
   if (c.canceled) return card;
@@ -54,6 +54,7 @@ function editClass(card, c, act) {
   const nm = mk('수업 이름', 'e-name', { value: c.name }), ins = mk('강사', 'e-ins', { value: c.instructor }),
     st = mk('시작', 'e-start', { type: 'datetime-local', value: local(new Date(c.startsAt)) }), en = mk('끝', 'e-end', { type: 'datetime-local', value: local(new Date(c.endsAt)) }),
     cap = mk(`정원 (지금 확정 ${c.confirmedCount}명보다 적게는 못 줄여요)`, 'e-cap', { type: 'number', min: Math.max(1, c.confirmedCount), value: c.capacity });
+  const opl = el('label', null, '예약 오픈 (비우면 지금 바로 열림)'); const op = Object.assign(el('input'), { type: 'datetime-local', value: c.opensAt ? local(new Date(c.opensAt)) : '' }); op.className = 'e-open'; opl.append(op); f.append(opl);
   const moved = c.confirmedCount + c.waitlistCount > 0;
   if (moved) f.append(el('p', 'muted note', '시간을 바꾸면 예약한 회원의 앱 \'알림\'에 표시돼요. 정원을 늘리면 대기자가 순서대로 확정되고 알림이 가요.'));
   const row = el('div', 'row'); const save = el('button', null, '저장'); save.type = 'submit'; const no = el('button', 'ghost', '닫기'); no.type = 'button';
@@ -61,7 +62,7 @@ function editClass(card, c, act) {
   f.onsubmit = async (e) => { e.preventDefault();
     if (new Date(en.value) <= new Date(st.value)) return toast('끝 시간이 시작보다 늦어야 해요', 'bad');
     save.disabled = true;
-    try { const r = await api('PATCH', `/admin/classes/${c.id}`, { name: nm.value, instructor: ins.value, startsAt: new Date(st.value).toISOString(), endsAt: new Date(en.value).toISOString(), capacity: +cap.value });
+    try { const r = await api('PATCH', `/admin/classes/${c.id}`, { name: nm.value, instructor: ins.value, startsAt: new Date(st.value).toISOString(), endsAt: new Date(en.value).toISOString(), capacity: +cap.value, opensAt: op.value ? new Date(op.value).toISOString() : null });
       toast(r.promoted ? `저장했어요. 대기자 ${r.promoted}명이 확정됐어요` : '저장했어요'); today(); }
     catch (err) { toast(err.message, 'bad'); save.disabled = false; } };
   card.insertBefore(f, act);
@@ -116,6 +117,16 @@ function addClass() {
     st = mk('첫 수업 시작', 'cstart', { type: 'datetime-local', value: local(start) }), en = mk('첫 수업 끝', 'cend', { type: 'datetime-local', value: local(new Date(+start + 3600e3)) }),
     cap = mk('정원', 'ccap', { type: 'number', min: 1, value: 6 }), cut = mk('취소 마감(분 전)', 'ccut', { type: 'number', min: 0, value: 120 });
   // 반복: 요일과 주 수. 기본은 첫 수업 요일 하나, 1주(= 한 번만)
+  const ofs = el('fieldset', 'rep'); ofs.append(el('legend', null, '예약 오픈'));
+  const omode = el('select'); omode.id = 'copen'; omode.append(Object.assign(el('option', null, '등록하면 바로'), { value: 'now' }), Object.assign(el('option', null, '수업 며칠 전 정해진 시각에'), { value: 'before' }));
+  const orow = el('div', 'row'); orow.hidden = true;
+  const odays = Object.assign(el('input'), { id: 'copendays', type: 'number', min: 0, max: 60, value: 7 }); odays.style.width = '90px';
+  const otime = Object.assign(el('input'), { id: 'copentime', type: 'time', value: '09:00' }); otime.style.width = '130px';
+  orow.append('수업', odays, '일 전', otime);
+  omode.onchange = () => { orow.hidden = omode.value === 'now'; };
+  ofs.append(omode, orow); f.append(ofs);
+  const opensFor = (d) => { if (omode.value === 'now') return null; const o = new Date(d); o.setDate(o.getDate() - (+odays.value || 0));
+    const [hh, mm] = (otime.value || '09:00').split(':'); o.setHours(+hh, +mm, 0, 0); return o < d ? o.toISOString() : null; };
   const rep = el('fieldset', 'rep'); rep.append(el('legend', null, '반복'));
   const DAYS = ['일', '월', '화', '수', '목', '금', '토']; const boxes = [];
   const dayRow = el('div', 'row');
@@ -145,7 +156,7 @@ function addClass() {
     go.disabled = true; let ok = 0; const fail = [];
     for (const [s1, e1] of ds) {
       go.textContent = `등록 중… ${ok + fail.length + 1}/${ds.length}`;
-      try { await api('POST', '/admin/classes', { name: name.value, instructor: ins.value, startsAt: s1.toISOString(), endsAt: e1.toISOString(), capacity: +cap.value, cancelCutoffMinutes: +cut.value }); ok++; }
+      try { await api('POST', '/admin/classes', { name: name.value, instructor: ins.value, startsAt: s1.toISOString(), endsAt: e1.toISOString(), capacity: +cap.value, cancelCutoffMinutes: +cut.value, opensAt: opensFor(s1) }); ok++; }
       catch (err) { fail.push(`${fmtDay(s1.toISOString())}: ${err.message}`); }
     }
     go.disabled = false; go.textContent = '등록';

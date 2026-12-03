@@ -43,4 +43,8 @@ where c.confirmed_count < c.capacity and c.canceled_at is null
 
 union all
 select 'ATTENDANCE_NOT_CONFIRMED', r.id::text, '확정이 아닌 예약에 출석 기록'
-from reservations r where r.attendance is not null and r.status <> 'CONFIRMED';
+from reservations r where r.attendance is not null and r.status <> 'CONFIRMED'
+
+union all
+select 'OPENS_AFTER_START', c.id::text, '예약 오픈이 수업 시작보다 늦음'
+from classes c where c.opens_at is not null and c.opens_at >= c.starts_at;

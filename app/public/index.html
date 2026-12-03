@@ -66,6 +66,10 @@ function renderClasses() {
   const list = state.classes.filter((c) => dayKey(c.startsAt) === state.day);
   if (!list.length) return app.append(el('p', 'empty', '이 날은 수업이 없어요.'));
   for (const c of list) app.append(classCard(c));
+  // 1시간 안에 열리는 수업이 있으면 그 시각에 목록을 새로 받는다
+  clearTimeout(state.openTimer);
+  const next = state.classes.filter((c) => !c.open).map((c) => new Date(c.opensAt) - Date.now()).filter((ms) => ms > 0 && ms < 3600e3).sort((a, b) => a - b)[0];
+  if (next) state.openTimer = setTimeout(() => { if (state.tab === 'classes') refresh(); }, next + 1500);
 }
 
 function classCard(c) {
@@ -78,6 +82,7 @@ function classCard(c) {
   if (over) slot.append(el('span', 'chip gray', '종료'));
   else if (c.myStatus === 'CONFIRMED') slot.append(el('span', 'chip', '예약됨'));
   else if (c.myStatus === 'WAITLISTED') slot.append(el('span', 'chip warn', '대기 중'));
+  else if (!c.open) slot.append(el('span', 'chip gray', `${fmtDay(c.opensAt)} ${fmtTime(c.opensAt)} 오픈`));
   else { const full = c.confirmedCount >= c.capacity; const b = el('button', full ? 'warn' : '', full ? '대기' : '예약');
     b.disabled = state.busy.has(c.id); if (b.disabled) b.textContent = '처리 중…';
     b.onclick = () => reserve(c); slot.append(b); }
@@ -89,7 +94,7 @@ async function reserve(c) {
   try {
     const r = await api('POST', '/reservations', { classId: c.id }, { 'idempotency-key': crypto.randomUUID() });
     toast(r.status === 'CONFIRMED' ? '예약 완료' : `대기 ${r.waitlistPosition}번으로 등록했어요`);
-  } catch (e) { toast(e.code === 'NO_PASS' ? '사용할 수 있는 수강권이 없어요. 스튜디오에 문의해 주세요.' : e.message, 'bad'); }
+  } catch (e) { toast(e.code === 'NO_PASS' ? '사용할 수 있는 수강권이 없어요. 스튜디오에 문의해 주세요.' : e.message, 'bad'); }   // NOT_OPEN_YET 등은 아래 새로고침으로 반영
   finally { state.busy.delete(c.id); await refresh(); }         // 화면은 서버 상태로 다시 그림
 }
 
