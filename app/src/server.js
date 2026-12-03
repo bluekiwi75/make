@@ -462,8 +462,11 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
         try {
           const { rows: [m] } = await c.query(`insert into members (studio_id, name, phone) values ($1, $2, $3)
                                                returning id, name, phone`, [user.studio, name, phone]);
-          if (count !== null) await c.query('select grant_pass($1, $2, $3, $4)',
-            [m.id, String(x.passName ?? '').trim() || `${count}회권`, count, x.expiresOn]);
+          if (count !== null) {
+            const { rows: [g] } = await c.query('select grant_pass($1, $2, $3, $4) as id',
+              [m.id, String(x.passName ?? '').trim() || `${count}회권`, count, x.expiresOn]);
+            await c.query(`update pass_ledger set created_by = $2 where pass_id = $1 and type = 'GRANT'`, [g.id, user.sub]);
+          }
           const issued = await issueCode(c, secret, { memberId: m.id, issuedBy: user.sub, revokeSessions: false });
           await c.query('release savepoint imp');
           results.push({ row, status: 'created', member: m, link: issued.link, code: issued.code });
@@ -483,7 +486,41 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
     const m = await q('select 1 from members where id = $1 and studio_id = $2', [params.id, user.studio]);
     if (!m.length) throw new ApiError('NOT_FOUND');
     const [r] = await q('select grant_pass($1, $2, $3, $4) as id', [params.id, body.name.trim(), body.count, body.expiresOn]);
+    await q(`update pass_ledger set created_by = $2 where pass_id = $1 and type = 'GRANT'`, [r.id, user.sub]);
     return { status: 201, body: { passId: r.id } };
+  }, A);
+
+  // 수강권이 이 관리자의 스튜디오 것인지 확인하고, 회원의 수강권 전부를 id 순으로 잠근다(예약과 같은 순서 → 교착 없음).
+  const lockPass = async (c, passId, studio) => {
+    const { rows: [p] } = await c.query(`select p.id, p.member_id, to_char(p.starts_on, 'YYYY-MM-DD') starts_on, to_char(p.expires_on, 'YYYY-MM-DD') expires_on
+      from passes p join members m on m.id = p.member_id where p.id = $1 and m.studio_id = $2`, [passId, studio]);
+    if (!p) throw new ApiError('NOT_FOUND');
+    await c.query('select 1 from passes where member_id = $1 order by id for update', [p.member_id]);
+    return p;
+  };
+  // 횟수 조정(+ 보상, − 회수). 사유는 회원의 수강권 내역에 그대로 보인다.
+  route('POST', '/admin/passes/:id/adjust', async ({ user, params, body }) => {
+    need(isUuid(params.id) && Number.isInteger(body.delta) && body.delta !== 0 && Math.abs(body.delta) <= 500);
+    const note = String(body.note ?? '').trim(); need(note.length >= 1 && note.length <= 100);
+    return tx(async (c) => {
+      await lockPass(c, params.id, user.studio);
+      const { rows: [b] } = await c.query('select coalesce(sum(delta), 0)::int n from pass_ledger where pass_id = $1', [params.id]);
+      if (b.n + body.delta < 0) throw new ApiError('BALANCE_BELOW_ZERO');
+      await c.query(`insert into pass_ledger (pass_id, type, delta, note, created_by) values ($1, 'ADJUST', $2, $3, $4)`,
+        [params.id, body.delta, note, user.sub]);
+      return { status: 201, body: { remaining: b.n + body.delta } };
+    });
+  }, A);
+  // 만료일 변경. 원장에는 남지 않으므로 서버 로그에 한 줄 남긴다.
+  route('PATCH', '/admin/passes/:id', async ({ user, params, body }) => {
+    need(isUuid(params.id) && validDate(body.expiresOn));
+    return tx(async (c) => {
+      const p = await lockPass(c, params.id, user.studio);
+      need(body.expiresOn >= p.starts_on);
+      await c.query('update passes set expires_on = $2 where id = $1', [params.id, body.expiresOn]);
+      console.log(`[audit] pass ${params.id} expires_on ${p.expires_on} -> ${body.expiresOn} by ${user.sub}`);
+      return { body: { id: params.id, expiresOn: body.expiresOn } };
+    });
   }, A);
 
   route('DELETE', '/admin/reservations/:id', async ({ user, params }) => {

@@ -136,3 +136,54 @@ test('권한과 범위', async () => {
   assert.deepEqual(r.body.passes, await hist(a.token));
   assert.ok(!(await hist(a.token)).some((p) => p.id === b.passId));
 });
+
+test('횟수 조정: +/− 가 사유와 함께 내역에 보이고, 0·사유 없음 400, 남은 것보다 많이 빼면 409, 남의 스튜디오 404', async () => {
+  const m = await member(3);
+  const adj = (body, token = admin, id = m.passId) => call('POST', `/admin/passes/${id}/adjust`, { token, body });
+  const plus = await adj({ delta: 2, note: '보상 2회' });
+  assert.equal(plus.status, 201); assert.equal(plus.body.remaining, 5);
+  assert.equal((await adj({ delta: -1, note: '중복 지급 회수' })).body.remaining, 4);
+  const p = (await hist(m.token))[0];
+  assert.deepEqual(p.entries.slice(0, 2).map((e) => [e.kind, e.delta, e.note]), [['ADJUST', -1, '중복 지급 회수'], ['ADJUST', 2, '보상 2회']]);
+  assert.equal((await adj({ delta: 0, note: 'x' })).status, 400);
+  assert.equal((await adj({ delta: 1, note: '  ' })).status, 400);
+  assert.equal((await adj({ delta: 1.5, note: 'x' })).status, 400);
+  const over = await adj({ delta: -5, note: '회수' });
+  assert.equal(over.status, 409); assert.equal(over.body.code, 'BALANCE_BELOW_ZERO');
+  assert.equal((await adj({ delta: -4, note: '전부 회수' })).body.remaining, 0);
+  assert.equal((await adj({ delta: 1, note: 'x' }, otherAdmin)).status, 404);
+  assert.equal((await adj({ delta: 1, note: 'x' }, m.token)).status, 403);
+  const { rows: [l] } = await pool.query(`select created_by from pass_ledger where pass_id = $1 and type = 'ADJUST' limit 1`, [m.passId]);
+  assert.ok(l.created_by);
+});
+
+test('만료일 변경: 만료된 수강권을 연장하면 다시 예약 가능, 시작일보다 앞은 400', async () => {
+  const m = await member(2);
+  await pool.query(`update passes set starts_on = current_date - 30, expires_on = current_date - 1 where id = $1`, [m.passId]);
+  const c = await newClass(3);
+  assert.equal((await reserve(m.token, c)).body.code, 'NO_PASS');
+  const ext = (expiresOn, token = admin) => call('PATCH', `/admin/passes/${m.passId}`, { token, body: { expiresOn } });
+  const orig = console.log; console.log = () => {};
+  try {
+    assert.equal((await ext('2000-01-01')).status, 400);
+    assert.equal((await ext('2099-02-30')).status, 400);
+    assert.equal((await ext('2099-06-30', otherAdmin)).status, 404);
+    const r = await ext('2099-06-30'); assert.equal(r.status, 200); assert.equal(r.body.expiresOn, '2099-06-30');
+  } finally { console.log = orig; }
+  assert.equal((await reserve(m.token, c)).status, 201);
+});
+
+test('조정과 예약이 동시에 와도 잔여가 음수가 되지 않음', async () => {
+  const m = await member(1);
+  const classes = await Promise.all([1, 2, 3].map((i) => newClass(5, 30 + i * 2)));
+  const rs = await Promise.all([
+    call('POST', `/admin/passes/${m.passId}/adjust`, { token: admin, body: { delta: -1, note: '회수' } }),
+    ...classes.map((c) => reserve(m.token, c))]);
+  const ok = rs.filter((r) => r.status === 201).length;
+  assert.equal(ok, 1);
+  const { rows: [b] } = await pool.query('select remaining from pass_balance where pass_id = $1', [m.passId]);
+  assert.equal(b.remaining, 0);
+  const { readFile } = await import('node:fs/promises');
+  const sql = await readFile(new URL('../../ops/consistency.sql', import.meta.url), 'utf8');
+  assert.deepEqual((await pool.query(sql)).rows, []);
+});

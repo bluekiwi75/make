@@ -33,13 +33,14 @@ export const PASS_KIND = { GRANT: '수강권 지급', USE: '예약 차감', USE_
   REFUND: '취소 환급', REFUND_ADMIN: '관리자 취소 환급', REFUND_CLASS_CANCELED: '폐강 환급', ADJUST: '횟수 조정' };
 
 // 수강권 내역(회원, 관리자 같은 모양). passes: /me/pass/history 응답
-export function passHistoryView(passes, emptyText) {
+export function passHistoryView(passes, emptyText, tools = null) {
   if (!passes.length) return [el('p', 'empty', emptyText)];
   return passes.map((p) => {
     const box = el('div', 'panel hist'); const hd = el('div', 'hd');
     hd.append(el('b', null, p.name), el('span', 'muted', `남은 ${p.remaining}회 · ${p.expiresOn}까지`));
     if (p.expired) hd.append(el('span', 'chip gray', '만료'));
     box.append(hd);
+    if (tools) box.append(...tools(p));
     for (const e of p.entries) {
       const row = el('div', 'hrow'); const left = el('div'), right = el('div');
       let sub = `${fmtDay(e.at)} ${fmtTime(e.at)}`;

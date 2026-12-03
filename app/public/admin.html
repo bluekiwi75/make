@@ -7,7 +7,7 @@
 <script type="module">
 import { $, el, api, getToken, setToken, useKey, fmtTime, fmtDay, dayKey, toast, baseCss, passHistoryView, linkLogin } from './common.js';
 useKey('studiomate.admin');
-$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard textarea{width:100%;font:inherit;font-size:13px;padding:8px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--fg)}.codecard .nm{font-weight:700}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}.acts{grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end}.edit,.confirm{grid-column:1/-1;border-top:1px dashed var(--line);padding-top:10px;display:flex;flex-direction:column;gap:10px}.confirm p{margin:0}.card.off{opacity:.65}.card.off .nm{text-decoration:line-through}.dayh{margin-top:8px;font-size:14px;color:var(--muted)}.rep{border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:10px;margin:0}.rep legend{font-size:13px;color:var(--muted);padding:0 4px}label.day{flex-direction:row;align-items:center;gap:4px;font-size:14px;color:var(--fg);border:1px solid var(--line);border-radius:99px;padding:6px 10px}label.day input{width:auto;margin:0}.att{display:flex;gap:6px}.att button[aria-pressed="true"]{background:var(--accent);color:var(--surface)}.att button[data-v="NO_SHOW"][aria-pressed="true"]{background:var(--bad);border-color:var(--bad)}.histbox{display:flex;flex-direction:column;gap:8px}.histbox .panel{border:0;border-top:1px dashed var(--line);border-radius:0;padding:10px 0 0}.seg{display:flex;gap:6px}.seg button[aria-pressed="true"]{background:var(--accent);color:var(--surface)}.tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.tile{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px}.tile b{display:block;font-size:26px;font-variant-numeric:tabular-nums}.tile span{font-size:13px;color:var(--muted)}table.days{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}table.days th,table.days td{padding:7px 4px;border-bottom:1px solid var(--line);text-align:right}table.days th:first-child,table.days td:first-child{text-align:left}table.days th{color:var(--muted);font-weight:500}.tip{color:var(--muted);font-size:13px;margin:0}details.bulk{display:flex;flex-direction:column;gap:10px}details.bulk summary{font-weight:700;cursor:pointer}details.bulk[open]>*+*{margin-top:10px}details.bulk textarea{width:100%;box-sizing:border-box;font:inherit;font-size:14px;padding:8px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--fg)}td.bad{color:var(--bad)}table.bulkt{font-size:13px}table.bulkt td,table.bulkt th{text-align:left!important;white-space:nowrap}table.bulkt td:last-child{white-space:normal}.bulkout{overflow-x:auto}.bulkout{display:flex;flex-direction:column;gap:10px}';
+$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard textarea{width:100%;font:inherit;font-size:13px;padding:8px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--fg)}.codecard .nm{font-weight:700}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}.acts{grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end}.edit,.confirm{grid-column:1/-1;border-top:1px dashed var(--line);padding-top:10px;display:flex;flex-direction:column;gap:10px}.confirm p{margin:0}.card.off{opacity:.65}.card.off .nm{text-decoration:line-through}.dayh{margin-top:8px;font-size:14px;color:var(--muted)}.rep{border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:10px;margin:0}.rep legend{font-size:13px;color:var(--muted);padding:0 4px}label.day{flex-direction:row;align-items:center;gap:4px;font-size:14px;color:var(--fg);border:1px solid var(--line);border-radius:99px;padding:6px 10px}label.day input{width:auto;margin:0}.att{display:flex;gap:6px}.att button[aria-pressed="true"]{background:var(--accent);color:var(--surface)}.att button[data-v="NO_SHOW"][aria-pressed="true"]{background:var(--bad);border-color:var(--bad)}.histbox{display:flex;flex-direction:column;gap:8px}.histbox .panel{border:0;border-top:1px dashed var(--line);border-radius:0;padding:10px 0 0}.seg{display:flex;gap:6px}.seg button[aria-pressed="true"]{background:var(--accent);color:var(--surface)}.tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.tile{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px}.tile b{display:block;font-size:26px;font-variant-numeric:tabular-nums}.tile span{font-size:13px;color:var(--muted)}table.days{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}table.days th,table.days td{padding:7px 4px;border-bottom:1px solid var(--line);text-align:right}table.days th:first-child,table.days td:first-child{text-align:left}table.days th{color:var(--muted);font-weight:500}.tip{color:var(--muted);font-size:13px;margin:0}details.bulk{display:flex;flex-direction:column;gap:10px}details.bulk summary{font-weight:700;cursor:pointer}details.bulk[open]>*+*{margin-top:10px}details.bulk textarea{width:100%;box-sizing:border-box;font:inherit;font-size:14px;padding:8px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--fg)}td.bad{color:var(--bad)}table.bulkt{font-size:13px}table.bulkt td,table.bulkt th{text-align:left!important;white-space:nowrap}table.bulkt td:last-child{white-space:normal}.bulkout{overflow-x:auto}.ptools{display:flex;gap:6px}.ptools button{padding:6px 10px;font-size:13px}.pform{display:flex;flex-direction:column;gap:8px;border-top:1px dashed var(--line);padding-top:8px}.bulkout{display:flex;flex-direction:column;gap:10px}';
 const app = $('#app'), nav = $('#nav'); let tab = 'today';
 const local = (d) => { const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
 
@@ -241,6 +241,34 @@ function bulkResult(sent, res, clientBad) {
   const done = el('button', 'ghost', '회원 목록으로'); done.onclick = () => members(); app.append(done);
 }
 
+// 수강권 내역의 각 수강권: 횟수 조정, 만료일 변경
+function passTools(p) {
+  const bar = el('div', 'ptools'); const form = el('div', 'pform'); form.hidden = true;
+  const adjB = el('button', 'ghost', '횟수 조정'), expB = el('button', 'ghost', '만료일 변경'); bar.append(adjB, expB);
+  const reload = () => { toast('바꿨어요'); members(); };
+  adjB.onclick = () => {
+    const d = Object.assign(el('input'), { type: 'number', step: 1, value: 1, className: 'p-delta' });
+    const n = Object.assign(el('input'), { maxLength: 100, placeholder: '예: 수업 취소 보상', className: 'p-note' });
+    const l1 = el('label', null, '더하거나 뺄 횟수(빼려면 -1처럼)'); l1.append(d); const l2 = el('label', null, '사유(필수)'); l2.append(n);
+    const go = el('button', null, '조정'), no = el('button', 'ghost', '닫기'); const row = el('div', 'acts'); row.append(no, go);
+    form.replaceChildren(l1, l2, el('p', 'tip', `지금 남은 ${p.remaining}회. 회원의 수강권 내역에 사유와 함께 남아요.`), row); form.hidden = false;
+    no.onclick = () => { form.hidden = true; };
+    go.onclick = async () => { const delta = Math.trunc(+d.value);
+      if (!delta) return toast('0이 아닌 숫자를 넣어 주세요', 'bad'); if (!n.value.trim()) return toast('사유를 적어 주세요', 'bad');
+      go.disabled = true; try { await api('POST', `/admin/passes/${p.id}/adjust`, { delta, note: n.value.trim() }); reload(); }
+      catch (e) { toast(e.message, 'bad'); go.disabled = false; } };
+  };
+  expB.onclick = () => {
+    const d = Object.assign(el('input'), { type: 'date', value: p.expiresOn, min: p.startsOn, className: 'p-exp' });
+    const l = el('label', null, `만료일 (지금 ${p.expiresOn})`); l.append(d);
+    const go = el('button', null, '변경'), no = el('button', 'ghost', '닫기'); const row = el('div', 'acts'); row.append(no, go);
+    form.replaceChildren(l, row); form.hidden = false; no.onclick = () => { form.hidden = true; };
+    go.onclick = async () => { go.disabled = true;
+      try { await api('PATCH', `/admin/passes/${p.id}`, { expiresOn: d.value }); reload(); } catch (e) { toast(e.message, 'bad'); go.disabled = false; } };
+  };
+  return [bar, form];
+}
+
 async function members() {
   app.replaceChildren(el('h1', null, '회원과 수강권'));
   const help = el('a', 'muted', '관리자 사용 안내'); help.href = '/admin-guide.html'; app.append(help);
@@ -282,7 +310,7 @@ async function members() {
       const had = c.querySelector('.histbox'); if (had) return had.remove();
       hb.disabled = true;
       try { const { passes } = await api('GET', `/admin/members/${m.id}/pass/history`);
-        const box = el('div', 'full histbox'); box.append(...passHistoryView(passes, '지급한 수강권이 없어요.')); c.insertBefore(box, act); }
+        const box = el('div', 'full histbox'); box.append(...passHistoryView(passes, '지급한 수강권이 없어요.', passTools)); c.insertBefore(box, act); }
       catch (err) { toast(err.message, 'bad'); } finally { hb.disabled = false; }
     };
     re.onclick = () => {

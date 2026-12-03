@@ -24,7 +24,7 @@ AUTH_MODE=admin_code npm start                            # http://localhost:300
 
 ## 테스트
 ```bash
-npm test     # 임시 PostgreSQL 16을 띄워 테스트 75개(예약, 부하·보안, 인증번호·링크 로그인, 수업 수정·폐강, 수강권 내역, 운영 경로, 지표, 일괄 등록, 알림, 마이그레이션) 실행. root 권한 필요(postgres 계정 사용)
+npm test     # 임시 PostgreSQL 16을 띄워 테스트 78개(예약, 부하·보안, 인증번호·링크 로그인, 수업 수정·폐강, 수강권 내역, 운영 경로, 지표, 일괄 등록, 알림, 마이그레이션) 실행. root 권한 필요(postgres 계정 사용)
 ```
 
 ## 구조
@@ -33,4 +33,4 @@ npm test     # 임시 PostgreSQL 16을 띄워 테스트 75개(예약, 부하·�
 - `public/index.html` 회원 화면, `public/admin.html` 관리자 화면
 
 ## 아직 없는 것
-문자 인증 업체 연동(`src/codes.js`의 발급 경로를 그대로 쓰고 `POST /auth/code/request`만 추가), 푸시·문자 알림, 결제, 횟수 수동 조정(보상은 1회권 지급으로), 캘린더 연동.
+문자 인증 업체 연동(`src/codes.js`의 발급 경로를 그대로 쓰고 `POST /auth/code/request`만 추가), 푸시·문자 알림, 결제, 캘린더 연동.

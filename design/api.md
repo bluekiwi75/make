@@ -140,7 +140,7 @@ HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른�
 - 대기에 들어가려면 사용할 수 있는 수강권이 있어야 하고, 대기 중에는 차감하지 않는다. 승급 시점에 수강권이 없으면 건너뛰고 다음 대기자를 승급한다.
 - 알림(푸시, 문자)은 넣지 않았다. 승급된 회원은 앱의 "내 예약"에서 확인한다. `cancel_reservation`이 `promotedReservationId`를 돌려주므로 알림은 이 값에 붙이면 된다.
 - 수강권은 만료가 가까운 것부터 차감한다.
-- 횟수 수동 조정(ADJUST)은 화면이 없다. 보상은 1회권 지급으로 한다. 내역은 ADJUST 행이 있으면 표시한다.
+- 횟수 조정(ADJUST)은 관리자 화면의 수강권 내역에서 사유와 함께 한다(아래 "수강권 조정·만료일").
 
 ## 아직 정하지 못한 것
 - 서버 언어와 프레임워크, 앱 형태(웹 또는 네이티브). 스키마는 PostgreSQL 기준이라 어떤 스택에서도 쓸 수 있다.
@@ -166,4 +166,13 @@ HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른�
 | POST | `/admin/members/import` | `{rows:[{name, phone, passName?, count?, expiresOn?}]}` (1~200행) → 201 `{results:[{row, status:'created'\|'duplicate'\|'invalid', reason?, member?, link?, code?}], created, skipped}` |
 
 행마다 savepoint를 둡니다. 이미 있는 번호(같은 목록 안의 중복 포함)는 `duplicate`로 건너뛰고 수강권도 주지 않습니다. `count`가 있으면 `expiresOn`이 필요하고 `passName` 기본값은 `${count}회권`입니다.
+
+## 수강권 조정·만료일 (migration 004: `pass_ledger.created_by`)
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| POST | `/admin/passes/:id/adjust` | `{delta: 정수≠0(±500), note: 1~100자}` → 201 `{remaining}`. 잔여가 음수가 되면 409 `BALANCE_BELOW_ZERO` |
+| PATCH | `/admin/passes/:id` | `{expiresOn: YYYY-MM-DD}` (시작일 이후) → `{id, expiresOn}`. 서버 로그에 `[audit]` 한 줄 |
+
+조정은 회원의 수강권 전부를 id 순으로 잠그므로(예약과 같은 순서) 동시 예약과 겹쳐도 잔여가 음수가 되지 않습니다. 관리자 지급·조정 행에는 `created_by`가 남습니다.
 
