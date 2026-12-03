@@ -1,0 +1,143 @@
+<title>스튜디오메이트 오픈 점검</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700&family=IBM+Plex+Mono:wght@500&display=swap">
+<style>
+/* 레이아웃: 한 컬럼 보고서. 결론 → 바꿀 것(전·후 비교) → 오픈 전 8개 → 위험 → 일정 → 대표님 할 일 */
+:root{--bg:#f2f6f5;--surface:#fff;--fg:#13201f;--muted:#566866;--line:#d5e0de;--accent:#0b7a70;--accent-soft:#d8efeb;--warn:#9a5300;--warn-soft:#fbe9cf;--bad:#b3261e;--bad-soft:#fadcd8;
+--sans:"Noto Sans KR",system-ui,sans-serif;--mono:"IBM Plex Mono",ui-monospace,monospace}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0c1514;--surface:#13201f;--fg:#e3efed;--muted:#9bb1ae;--line:#26403d;--accent:#4fd1c0;--accent-soft:#123f3a;--warn:#f0b35c;--warn-soft:#3a2a10;--bad:#ff8d85;--bad-soft:#41201d;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0c1514;--surface:#13201f;--fg:#e3efed;--muted:#9bb1ae;--line:#26403d;--accent:#4fd1c0;--accent-soft:#123f3a;--warn:#f0b35c;--warn-soft:#3a2a10;--bad:#ff8d85;--bad-soft:#41201d;color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font:400 15px/1.7 var(--sans)}
+main{max-width:760px;margin:0 auto;padding-block:28px 56px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:flex;flex-direction:column;gap:28px}
+h1{font-size:26px;line-height:1.3;margin:0;text-wrap:balance}
+h2{font-size:18px;margin:0 0 10px;text-wrap:balance}
+p{margin:0}
+.eyebrow{font:500 12px var(--mono);letter-spacing:.08em;color:var(--accent)}
+.muted{color:var(--muted);font-size:13px}
+section{display:flex;flex-direction:column;gap:10px}
+.verdict{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px 20px;display:flex;flex-direction:column;gap:10px}
+.verdict ul{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px}
+.tbl{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;min-width:560px;font-size:14px}
+th,td{padding:10px 12px;text-align:left;vertical-align:top;border-top:1px solid var(--line)}
+th{font-weight:700;background:var(--accent-soft);border-top:0}
+td.k{font-weight:700;white-space:nowrap}
+.good{color:var(--accent);font-weight:500}
+.change{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px}
+.box{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.box h3{margin:0;font-size:15px}
+.tag{align-self:flex-start;font:500 12px/1 var(--mono);padding:5px 9px;border-radius:99px;background:var(--accent-soft);color:var(--accent)}
+.tag.w{background:var(--warn-soft);color:var(--warn)}
+ol.steps{margin:0;padding-left:22px;display:flex;flex-direction:column;gap:8px}
+ol.steps li::marker{font:500 13px var(--mono);color:var(--accent)}
+.risk{display:flex;flex-direction:column;gap:8px}
+.risk div{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;background:var(--surface);border:1px solid var(--line);border-left:4px solid var(--bad);border-radius:10px;padding:10px 14px}
+.risk b{grid-column:2}.risk span.n{grid-row:1/3;font:500 14px var(--mono);color:var(--bad)}
+.risk div:nth-child(n+3){border-left-color:var(--warn)}.risk div:nth-child(n+3) span.n{color:var(--warn)}
+.timeline{display:flex;flex-direction:column;gap:0;border-left:2px solid var(--line);margin-left:6px}
+.timeline div{position:relative;padding:0 0 14px 18px}
+.timeline div::before{content:"";position:absolute;left:-7px;top:7px;width:12px;height:12px;border-radius:50%;background:var(--surface);border:2px solid var(--accent)}
+.timeline .when{font:500 13px var(--mono);color:var(--accent)}
+.todo{background:var(--accent-soft);border-radius:14px;padding:18px 20px;display:flex;flex-direction:column;gap:10px}
+.todo ol{margin:0;padding-left:22px;display:flex;flex-direction:column;gap:8px}
+.note{background:var(--warn-soft);color:var(--fg);border-radius:10px;padding:10px 14px;font-size:13px}
+code{font:500 13px var(--mono);background:var(--accent-soft);padding:1px 5px;border-radius:5px;overflow-wrap:anywhere}
+</style>
+
+<main>
+  <header style="display:flex;flex-direction:column;gap:6px">
+    <span class="eyebrow">FABLE 점검 · 2026-12-03 · 기준: 간편하고 빠른 실오픈</span>
+    <h1>앱은 오픈할 수 있습니다. 바꿀 것은 배포 방식과 로그인 전달 방식입니다.</h1>
+  </header>
+
+  <div class="verdict">
+    <ul>
+      <li><b>12/7(월) 오픈 일정은 유지할 수 있습니다.</b> 막힌 곳은 코드가 아니라 배포 경로, 로그인 전달 방식, 아직 정하지 않은 스튜디오입니다.</li>
+      <li><b>디파 서버에 같이 올리는 방식은 대비책으로 내립니다.</b> 관리형 서비스(Render)로 바꾸면 배포와 매일 점검을 이 세션이 직접 하고, 대표님이 다른 세션에 붙여 넣을 일이 없어집니다.</li>
+      <li><b>로그인은 6자리 번호 대신 "개인 링크 한 번 누르기"로 바꿉니다.</b> 지금 방식은 카카오톡에서 열면 번호가 소진되고, 나중에 다른 브라우저에서 열면 다시 로그인해야 해서 재발급 문의가 몰립니다.</li>
+      <li><b>새 기능은 여기서 멈춥니다.</b> 오픈 전에 손볼 것은 8개, 작업 3~4시간입니다.</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>1. 서버: 디파 서버 → Render</h2>
+    <div class="tbl"><table>
+      <tr><th></th><th>디파 서버 (지금 계획)</th><th>Render (권고)</th></tr>
+      <tr><td class="k">오늘 밤 작업</td><td>10단계 안내를 디파 세션에 붙여 넣고 결과를 다시 가져오기</td><td class="good">가입하고 클릭 몇 번, 나머지는 이 세션이 함</td></tr>
+      <tr><td class="k">HTTPS·주소</td><td>무료 주소 + 인증서, 될지 미확인</td><td class="good">자동 HTTPS, 주소 고정</td></tr>
+      <tr><td class="k">백업</td><td>자동 실행 설정과 PC 복사를 직접</td><td class="good">유료 DB의 시점 복구</td></tr>
+      <tr><td class="k">매일 점검</td><td>대표님이 매일 한 줄 붙여 넣기</td><td class="good">이 세션이 자동 확인, 문제 있을 때만 알림</td></tr>
+      <tr><td class="k">위험</td><td>다른 사업의 운영 서버에 회원 개인정보가 섞임</td><td>해외(싱가포르) 보관이라 개인정보 안내에 적어야 함</td></tr>
+      <tr><td class="k">비용</td><td>0원</td><td>월 2만원 안팎 (무료 요금제는 잠들고 DB가 만료돼서 안 씀)</td></tr>
+    </table></div>
+    <p class="note">Render 요금, 백업 범위, 프록시 동작은 기억에 기댄 수치입니다. 가입 화면에서 확인한 뒤 확정합니다. 카드 결제나 가입이 막히면 디파 서버 안내(<code>ops/deploy-dipa.md</code>)를 그대로 씁니다.</p>
+    <p class="muted">검토하고 뺀 안: Supabase로 다시 만들기(지금 서버와 테스트 51개를 버림), Fly·Railway(클릭이 줄지 않음), 국내 VPS(서버 관리 부담 그대로). 도메인은 파일럿 동안 사지 않습니다. 사려면 회원에게 주소를 알리기 전에만 가능합니다.</p>
+  </section>
+
+  <section>
+    <h2>2. 로그인: 번호 → 개인 링크</h2>
+    <div class="change">
+      <div class="box"><span class="tag w">지금</span><h3>6자리 번호, 24시간, 한 번만</h3>
+        <p>카톡에서 링크를 누르면 카톡 안 브라우저에서 로그인되고 번호가 소진됩니다. 나중에 사파리나 홈 화면 아이콘으로 열면 로그아웃 상태인데 번호는 이미 쓴 상태입니다. 로그인 유지도 30일이라 파일럿이 끝나면 모두 다시 받아야 합니다.</p></div>
+      <div class="box"><span class="tag">바꿈</span><h3>개인 링크, 30일 동안 다시 눌러도 됨</h3>
+        <p>회원 등록 때 "안내 문구 복사"가 개인 링크를 복사합니다. 회원은 카톡에서 누르면 바로 로그인됩니다. 어디서 풀려도 같은 카톡 메시지를 다시 누르면 되고, 재발급하면 예전 링크는 무효입니다. 로그인 유지는 180일, 대면 등록용 6자리 번호는 7일로 늘립니다.</p></div>
+    </div>
+    <p class="muted">검토하고 뺀 안: 카카오 로그인(앱 등록·검수에 며칠), 문자 인증(업체 계약·발신번호 등록에 며칠), 회원 비밀번호(분실 처리 흐름을 새로 만들어야 함).</p>
+  </section>
+
+  <section>
+    <h2>3. 오픈 전에 할 것 8개</h2>
+    <ol class="steps">
+      <li><b>자동 초기화</b>: 처음 켜질 때 DB를 만들고 스튜디오·관리자를 생성. DB 시간대를 한국으로 고정(지금은 수강권 만료가 최대 9시간 어긋날 수 있음).</li>
+      <li><b>운영용 주소 2개</b>: 상태 점검, 관리자 인증번호 발급. 서버 접속 없이 이 세션이 처리.</li>
+      <li><b>개인 링크 로그인</b> (2번 내용).</li>
+      <li><b>접속 IP 처리</b>: 서버 앞단 IP를 회원 IP로 잘못 읽으면 회원 전체가 로그인 실패 제한 하나를 같이 써서 한꺼번에 막힐 수 있음. 배포 직후 확인하고 고침.</li>
+      <li><b>개인정보 안내</b>: 지금 앱 어디에도 없음. 수집 항목(이름·전화번호), 목적, 보관 기간, 해외 보관, 문의처를 로그인 화면과 안내에 넣고 공지 문구에 동의 한 줄 추가.</li>
+      <li><b>수업 반복 등록</b>: 지금은 한 건씩만 됨. 요일 선택과 "N주 반복"을 넣어 관리자 수고를 줄임.</li>
+      <li><b>실제 폰 확인 5분</b>: 아이폰 사파리와 카톡 안 브라우저에서 로그인, 예약, 취소, 다시 열기. 지금까지는 크롬 계열로만 시험함.</li>
+      <li><b>시범 운영 키트 문구 수정</b>: "홈 화면에 추가" 대신 "카톡 메시지를 다시 누르세요", 주소와 일정 반영.</li>
+    </ol>
+    <p class="muted">미룰 것: 문자·알림, 출석 체크, 결제, 예약 오픈 시각, 도메인, 기존 회원 일괄 가져오기(20명은 손으로 20분), 회원 자체 가입.</p>
+  </section>
+
+  <section>
+    <h2>4. 운영과 문서</h2>
+    <div class="change">
+      <div class="box"><h3>매일 점검</h3><p>이 세션이 하루 한 번 자동으로 상태를 확인하고 문제가 있을 때만 알립니다. 백업은 Render 시점 복구에 맡깁니다. 파일럿 동안은 전화 예약을 같이 받으므로 최악의 경우에도 기존 방식으로 돌아갈 수 있습니다.</p></div>
+      <div class="box"><h3>문서 정리</h3><p>계속 관리: 앱 설명서, DB 설계, 테스트, 운영 문서, 점검 쿼리, 시범 운영 키트, 앱 안 안내 2개. 더 고치지 않음: 로드맵, 개선안, 시안, API 문서, 백업 연습, 디파 배포 안내. 진행 상황은 시범 운영 키트 하나로만 봅니다.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>5. 위험 5가지</h2>
+    <div class="risk">
+      <div><span class="n">1</span><b>스튜디오 미정</b><span>일정의 진짜 병목. 12/4 오전까지 정해지지 않으면 오픈을 12/14로 한 주 미룹니다.</span></div>
+      <div><span class="n">2</span><b>로그인이 풀려 재발급 문의가 몰림</b><span>개인 링크 재사용, 로그인 180일 유지, 실제 폰 확인으로 막습니다.</span></div>
+      <div><span class="n">3</span><b>개인정보 안내·동의 없음, 해외 보관</b><span>안내문과 공지 문구로 처리합니다. 다른 사업의 서버에 섞지 않습니다.</span></div>
+      <div><span class="n">4</span><b>알림 없는 대기 자동 확정</b><span>회원이 모르는 사이 1회가 차감돼 분쟁 소지가 있습니다. 파일럿 동안은 관리자가 카톡으로 알리고 수강권 내역으로 설명합니다. 알림은 파일럿 뒤 1순위입니다.</span></div>
+      <div><span class="n">5</span><b>운영 손이 닿지 않음</b><span>로그인 제한 공유, 관리자 잠김, 장애를 늦게 앎. 운영용 주소, 자동 점검, IP 처리 수정으로 막습니다.</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>6. 바뀐 일정</h2>
+    <div class="timeline">
+      <div><span class="when">12/3 목 밤</span><br>이 세션: 8개 중 코드 작업 구현·테스트. 대표님: Render 가입과 승인. 시험 데이터로 주소 확인.</div>
+      <div><span class="when">12/4 금</span><br>대표님 실제 폰 5분 확인, 스튜디오 확정과 생성, 관리자 교육 30분, 수업 반복 등록.</div>
+      <div><span class="when">12/4 ~ 12/6</span><br>회원 등록, 개인 링크를 카톡으로 전달, 수강권 지급.</div>
+      <div><span class="when">12/7 월</span><br>오픈. 12/13 중간 점검, 12/21 계속 쓸지 판정.</div>
+    </div>
+  </section>
+
+  <div class="todo">
+    <h2 style="margin:0">대표님이 하실 일 5가지</h2>
+    <ol>
+      <li><b>스튜디오 1곳 확정</b>: 스튜디오 이름, 관리자 이름, 관리자 휴대폰 번호 (12/4 오전까지).</li>
+      <li><b>Render 가입과 배포</b>: render.com에 GitHub로 가입 → 카드 등록 → 이 세션이 안내하는 대로 클릭 → API 키를 보안 입력창에 붙여 넣기 (승인 팝업 2번).</li>
+      <li><b>실제 폰 확인</b>: 아이폰과 카카오톡에서 받은 링크로 로그인, 예약, 취소를 5분.</li>
+      <li><b>개인정보 안내문</b>: 운영 주체 이름과 문의 연락처를 알려 주시고 문구 승인.</li>
+      <li><b>12/6(일) 저녁 오픈 여부 결정.</b></li>
+    </ol>
+  </div>
+</main>
