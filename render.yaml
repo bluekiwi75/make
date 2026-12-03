@@ -31,6 +31,8 @@ services:
         sync: false
       - key: OPERATOR_CONTACT   # 개인정보 안내에 나오는 문의 연락처
         sync: false
+      - key: ALERT_WEBHOOK_URL  # 500 오류 알림을 받을 주소(슬랙 등). 비우면 보내지 않음
+        sync: false
       - key: DATABASE_URL
         fromDatabase:
           name: studiomate-db

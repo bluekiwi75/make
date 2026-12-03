@@ -23,6 +23,6 @@ pool.on('connect', (c) => { c.query(`set timezone to '${STUDIO_TZ.replace(/'/g, 
 await ensureSchema(pool);
 
 createServer(pool, { secret: SECRET || randomBytes(32).toString('hex'), authMode: AUTH_MODE, tz: STUDIO_TZ,
-  trustProxy: Number(env.TRUST_PROXY) || 0, opsToken: env.OPS_TOKEN || '',
+  trustProxy: Number(env.TRUST_PROXY) || 0, opsToken: env.OPS_TOKEN || '', alertWebhook: env.ALERT_WEBHOOK_URL || '',
   info: { operator: env.OPERATOR_NAME, contact: env.OPERATOR_CONTACT, dataRegion: env.DATA_REGION } })
   .listen(Number(PORT), () => console.log(`http://localhost:${PORT}  (auth: ${AUTH_MODE})`));

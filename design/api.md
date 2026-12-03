@@ -40,6 +40,7 @@
 |---|---|---|
 | GET | `/ops/health` | `{ok, problems, counts, seenIp, forwardedFor}`. `problems`는 `ops/consistency.sql` 결과 |
 | POST | `/ops/studios` | `{name, adminName, adminPhone}` → 스튜디오·관리자 생성, 관리자 링크·번호 |
+| GET | `/ops/metrics?studioId=&from=&to=` | 기간(수업 시작 기준, 기본 최근 14일)의 스튜디오별 지표 + `latency`(예약 처리 p50/p95, 최근 1000건) |
 | POST | `/ops/admin-link` | `{phone, studioId?}` → 관리자 링크·번호 재발급(기존 로그인 끊김) |
 
 `OPS_TOKEN`이 없으면 404, 틀리면 403.
@@ -145,3 +146,15 @@ HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른�
 - 서버 언어와 프레임워크, 앱 형태(웹 또는 네이티브). 스키마는 PostgreSQL 기준이라 어떤 스택에서도 쓸 수 있다.
 - 휴대폰 인증 방식(문자 발송 업체).
 - 기존 스튜디오메이트 회원과 수강권을 옮길지.
+
+## 관리자 현황
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| GET | `/admin/stats?days=7\|30` | 자기 스튜디오 지표(`/ops/metrics`와 같은 항목) + `byDay:[{date, reservations, confirmedSeats, capacity}]`, `fillRate` |
+
+지표 정의: `canceledByMember`는 회원이 직접 취소(폐강·관리자 취소 제외), `canceledLate`는 그중 차감이 유지된 늦은 취소,
+`promotions`는 대기→확정 알림 수, `unchecked`는 시작한 수업의 확정 예약 중 출석 미체크, `noShowRate`는 결석/(출석+결석),
+`fillRate`는 확정 좌석/정원(폐강 제외), `overbooked`는 확정이 정원보다 많은 수업 수(0이어야 정상).
+
+500 오류가 나면 `ALERT_WEBHOOK_URL`로 `{text:"[studiomate] 500 METHOD PATH: message"}`를 보냅니다(5분에 1번, 개인정보 없음).

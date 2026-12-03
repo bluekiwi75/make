@@ -34,3 +34,19 @@ psql studiomate_restored -At -f ops/consistency.sql      # 문제 없는지 확�
 - 관리자 코드 분실: `node src/issue-code.js <휴대폰번호> [studioId]`
 - 폰 분실·도난: 재발급하면 그 회원의 기존 로그인이 바로 끊긴다.
 - 로그인 실패는 서버 로그에 `login failed phone=*뒤4자리 ip=...`로 남는다. 같은 IP에서 몰리면 차단(429) 상태인지 본다.
+
+## 지표 보기 (12/21 판정용)
+
+```bash
+curl -s "$BASE/ops/metrics?from=2026-12-07T00:00:00%2B09:00&to=2026-12-21T00:00:00%2B09:00" -H "x-ops-token: $OPS_TOKEN"
+```
+
+| 판정에 쓰는 숫자 | 보는 법 |
+|---|---|
+| 회원 참여 | `membersLoggedIn / members`, `membersBooked / members` |
+| 대기 자동 확정 | `promotions`(0보다 크면 대기 기능이 실제로 쓰였다) |
+| 노쇼 | `noShowRate`, `unchecked`(크면 출석 체크가 안 되고 있다) |
+| 안정성 | `overbooked`는 반드시 0, `latency.p95Ms`는 1000 미만 |
+
+관리자는 화면의 `현황` 탭에서 7일/30일 숫자를 직접 봅니다. `latency`는 서버를 재시작하면 0부터 다시 쌓입니다.
+

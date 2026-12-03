@@ -7,7 +7,7 @@
 <script type="module">
 import { $, el, api, getToken, setToken, useKey, fmtTime, fmtDay, dayKey, toast, baseCss, passHistoryView, linkLogin } from './common.js';
 useKey('studiomate.admin');
-$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard textarea{width:100%;font:inherit;font-size:13px;padding:8px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--fg)}.codecard .nm{font-weight:700}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}.acts{grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end}.edit,.confirm{grid-column:1/-1;border-top:1px dashed var(--line);padding-top:10px;display:flex;flex-direction:column;gap:10px}.confirm p{margin:0}.card.off{opacity:.65}.card.off .nm{text-decoration:line-through}.dayh{margin-top:8px;font-size:14px;color:var(--muted)}.rep{border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:10px;margin:0}.rep legend{font-size:13px;color:var(--muted);padding:0 4px}label.day{flex-direction:row;align-items:center;gap:4px;font-size:14px;color:var(--fg);border:1px solid var(--line);border-radius:99px;padding:6px 10px}label.day input{width:auto;margin:0}.att{display:flex;gap:6px}.att button[aria-pressed="true"]{background:var(--accent);color:var(--surface)}.att button[data-v="NO_SHOW"][aria-pressed="true"]{background:var(--bad);border-color:var(--bad)}.histbox{display:flex;flex-direction:column;gap:8px}.histbox .panel{border:0;border-top:1px dashed var(--line);border-radius:0;padding:10px 0 0}';
+$('#css').textContent = baseCss + '.bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;grid-column:1/-1}.bar i{display:block;height:100%;background:var(--accent)}.roster{grid-column:1/-1;display:flex;flex-direction:column;gap:6px;border-top:1px dashed var(--line);padding-top:8px}.roster div{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px}form.f{display:flex;flex-direction:column;gap:10px}.codecard{background:var(--surface);border:2px solid var(--accent);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}.codecard textarea{width:100%;font:inherit;font-size:13px;padding:8px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--fg)}.codecard .nm{font-weight:700}.codecard .code{font:700 44px/1 ui-monospace,monospace;letter-spacing:.18em;color:var(--accent);font-variant-numeric:tabular-nums}.acts{grid-column:1/-1;display:flex;gap:8px;justify-content:flex-end}.edit,.confirm{grid-column:1/-1;border-top:1px dashed var(--line);padding-top:10px;display:flex;flex-direction:column;gap:10px}.confirm p{margin:0}.card.off{opacity:.65}.card.off .nm{text-decoration:line-through}.dayh{margin-top:8px;font-size:14px;color:var(--muted)}.rep{border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:10px;margin:0}.rep legend{font-size:13px;color:var(--muted);padding:0 4px}label.day{flex-direction:row;align-items:center;gap:4px;font-size:14px;color:var(--fg);border:1px solid var(--line);border-radius:99px;padding:6px 10px}label.day input{width:auto;margin:0}.att{display:flex;gap:6px}.att button[aria-pressed="true"]{background:var(--accent);color:var(--surface)}.att button[data-v="NO_SHOW"][aria-pressed="true"]{background:var(--bad);border-color:var(--bad)}.histbox{display:flex;flex-direction:column;gap:8px}.histbox .panel{border:0;border-top:1px dashed var(--line);border-radius:0;padding:10px 0 0}.seg{display:flex;gap:6px}.seg button[aria-pressed="true"]{background:var(--accent);color:var(--surface)}.tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.tile{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px}.tile b{display:block;font-size:26px;font-variant-numeric:tabular-nums}.tile span{font-size:13px;color:var(--muted)}table.days{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}table.days th,table.days td{padding:7px 4px;border-bottom:1px solid var(--line);text-align:right}table.days th:first-child,table.days td:first-child{text-align:left}table.days th{color:var(--muted);font-weight:500}.tip{color:var(--muted);font-size:13px;margin:0}';
 const app = $('#app'), nav = $('#nav'); let tab = 'today';
 const local = (d) => { const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; };
 
@@ -237,13 +237,36 @@ async function members() {
   }
 }
 
+let statDays = 7;
+async function stats() {
+  const s = await api('GET', '/admin/stats?days=' + statDays);
+  app.replaceChildren(el('h1', null, '현황'));
+  const seg = el('div', 'seg');
+  for (const d of [7, 30]) { const b = el('button', 'ghost', `최근 ${d}일`); b.setAttribute('aria-pressed', String(d === statDays));
+    b.onclick = () => { statDays = d; stats().catch((e) => toast(e.message, 'bad')); }; seg.append(b); }
+  const pct = (x) => (x == null ? '–' : Math.round(x * 100) + '%');
+  const checked = s.attended + s.noShow;
+  const tiles = el('div', 'tiles');
+  for (const [v, t] of [[s.reservations, '예약'], [s.canceledByMember, `회원 취소${s.canceledLate ? ` (늦은 취소 ${s.canceledLate})` : ''}`],
+    [s.promotions, '대기 → 확정'], [pct(checked ? s.attended / checked : null), `출석률${s.unchecked ? ` (미체크 ${s.unchecked})` : ''}`],
+    [s.noShow, '결석'], [pct(s.fillRate), '좌석 채움률']]) {
+    const tl = el('div', 'tile'); tl.append(el('b', null, String(v)), el('span', null, t)); tiles.append(tl); }
+  const tip = el('p', 'tip', `수업 시작 시각 기준, ${fmtDay(new Date(s.from))}부터 지금까지. 폐강 ${s.classCanceled}개, 관리자 취소 ${s.adminCanceled}건.`);
+  const tbl = el('table', 'days'); const hd = el('tr');
+  for (const h of ['날짜', '예약', '확정 / 정원']) hd.append(el('th', null, h)); tbl.append(hd);
+  for (const d of [...s.byDay].reverse()) { const tr = el('tr');
+    const [y, m, dd] = d.date.split('-').map(Number);
+    tr.append(el('td', null, fmtDay(new Date(y, m - 1, dd))), el('td', null, String(d.reservations)), el('td', null, `${d.confirmedSeats} / ${d.capacity}`)); tbl.append(tr); }
+  app.append(seg, tiles, tip, s.byDay.length ? tbl : el('p', 'empty', '이 기간에 수업이 없어요'));
+}
+
 async function show() {
   nav.replaceChildren();
-  for (const [k, t] of [['today', '수업'], ['add', '수업 등록'], ['members', '회원'], ['out', '로그아웃']]) {
+  for (const [k, t] of [['today', '수업'], ['add', '수업 등록'], ['members', '회원'], ['stats', '현황'], ['out', '로그아웃']]) {
     const b = el('button', null, t); if (k === tab) b.setAttribute('aria-current', 'page');
     b.onclick = () => { if (k === 'out') { setToken(null); return login(); } tab = k; show(); }; nav.append(b); }
   nav.hidden = false;
-  try { await ({ today, add: addClass, members }[tab])(); } catch (e) { if (e.status === 403) { setToken(null); login(); toast('관리자 계정이 아니에요', 'bad'); } else toast(e.message, 'bad'); }
+  try { await ({ today, add: addClass, members, stats }[tab])(); } catch (e) { if (e.status === 403) { setToken(null); login(); toast('관리자 계정이 아니에요', 'bad'); } else toast(e.message, 'bad'); }
 }
 function start() { getToken() ? show() : login(); }
 (async () => {

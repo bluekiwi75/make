@@ -18,12 +18,13 @@ AUTH_MODE=admin_code npm start                            # http://localhost:300
 - 관리자 인증번호를 잃어버리면 서버에서 `node src/issue-code.js 010-1234-5678` (기존 로그인은 끊김).
 - `AUTH_MODE`: `off`(기본, 로그인 막힘) · `admin_code`(파일럿) · `sms`(업체 연동 후) · `dev`(개발용 `000000`, 운영에서는 시작 거부).
 - 운영에서는 `NODE_ENV=production`, `SECRET`, HTTPS가 필요하다. 프록시 뒤라면 `TRUST_PROXY=<프록시 개수>`.
-- `OPS_TOKEN`(24자 이상)을 주면 `/ops/*` 운영 경로가 열린다: 상태 점검, 스튜디오 생성, 관리자 링크 재발급. 서버 접속 없이 운영할 수 있다.
+- `ALERT_WEBHOOK_URL`을 주면 500 오류 때 그 주소로 한 줄 알림을 보낸다(5분에 1번, 개인정보 없음).
+- `OPS_TOKEN`(24자 이상)을 주면 `/ops/*` 운영 경로가 열린다: 상태 점검, 지표, 스튜디오 생성, 관리자 링크 재발급. 서버 접속 없이 운영할 수 있다.
 - 개인정보 안내(`/privacy.html`)에 나오는 값: `OPERATOR_NAME`, `OPERATOR_CONTACT`, `DATA_REGION`.
 
 ## 테스트
 ```bash
-npm test     # 임시 PostgreSQL 16을 띄워 테스트 69개(예약, 부하·보안, 인증번호·링크 로그인, 수업 수정·폐강, 수강권 내역, 운영 경로, 알림, 마이그레이션) 실행. root 권한 필요(postgres 계정 사용)
+npm test     # 임시 PostgreSQL 16을 띄워 테스트 72개(예약, 부하·보안, 인증번호·링크 로그인, 수업 수정·폐강, 수강권 내역, 운영 경로, 지표, 알림, 마이그레이션) 실행. root 권한 필요(postgres 계정 사용)
 ```
 
 ## 구조

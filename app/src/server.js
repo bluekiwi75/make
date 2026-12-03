@@ -7,6 +7,7 @@ import { sign, verify, normalizePhone } from './auth.js';
 import { ApiError, toResponse } from './errors.js';
 import { issueCode, verifyCode } from './codes.js';
 import { renderNotification } from './notify.js';
+import { studioStats, latencyRing, alerter } from './stats.js';
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css' };
@@ -15,7 +16,9 @@ const TOKEN_DAYS = 180;
 // authMode: 'off'(로그인 막음) | 'dev'(000000, 개발용) | 'admin_code'(관리자가 발급한 코드) | 'sms'(업체 연동 후)
 // otpMode 는 예전 이름. otpMode:'dev' 는 authMode:'dev' 와 같다.
 export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'Asia/Seoul',
-  loginLimit = { max: 10, windowMs: 15 * 60e3 }, trustProxy = false, opsToken = '', info = {} } = {}) {
+  loginLimit = { max: 10, windowMs: 15 * 60e3 }, trustProxy = false, opsToken = '', info = {}, alertWebhook = '', alertIntervalMs } = {}) {
+  const latency = latencyRing(1000);
+  const alert = alerter(alertWebhook, alertIntervalMs ? { intervalMs: alertIntervalMs } : {});
   // trustProxy: 앞단 프록시 개수. X-Forwarded-For 오른쪽에서 이 번째 값을 회원 IP로 본다(nginx 하나면 1).
   const hops = trustProxy === true ? 1 : Number(trustProxy) || 0;
   if (!secret) throw new Error('secret is required');
@@ -94,6 +97,24 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       [normalizePhone(body.phone), isUuid(body.studioId ?? '') ? body.studioId : null]);
     if (rows.length !== 1) throw new ApiError(rows.length ? 'BAD_REQUEST' : 'NOT_FOUND');
     return tx(async (c) => ({ status: 201, body: await issueCode(c, secret, { memberId: rows[0].id }) }));
+  }, OPS);
+
+  // 지표: 기간(수업 시작 시각 기준, 기본 최근 14일)의 스튜디오별 숫자 + 예약 처리 시간
+  const range = (query, defDays) => {
+    const to = query.get('to') ? new Date(query.get('to')) : new Date();
+    const from = query.get('from') ? new Date(query.get('from')) : new Date(to.getTime() - defDays * 86400e3);
+    need(!isNaN(from) && !isNaN(to) && from < to && to - from <= 400 * 86400e3);
+    return { from, to };
+  };
+  route('GET', '/ops/metrics', async ({ headers, query }) => {
+    opsOk(headers);
+    const { from, to } = range(query, 14);
+    const sid = query.get('studioId');
+    need(!sid || isUuid(sid));
+    const studios = await q('select id, name from studios where ($1::uuid is null or id = $1::uuid) order by created_at', [sid || null]);
+    const out = [];
+    for (const s of studios) out.push({ id: s.id, name: s.name, ...(await studioStats(q, s.id, from, to)) });
+    return { body: { from, to, studios: out, latency: latency.summary() } };
   }, OPS);
 
   route('POST', '/auth/signup', async ({ body }) => {
@@ -366,6 +387,13 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
     return { body: { member, passes: await passHistory(member.id) } };
   }, A);
 
+  route('GET', '/admin/stats', async ({ user, query }) => {
+    const days = Number(query.get('days') || 7);
+    need([7, 30].includes(days));
+    const to = new Date(); const from = new Date(to.getTime() - days * 86400e3);
+    return { body: { days, from, to, ...(await studioStats(q, user.studio, from, to, { byDay: true })) } };
+  }, A);
+
   route('GET', '/admin/members', async ({ user }) => {
     const rows = await q(`
       select m.id, m.name, m.phone, m.role, m.last_login_at,
@@ -435,6 +463,8 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       res.end(JSON.stringify(body));
     };
+    const t0 = performance.now();
+    if (req.method === 'POST' && url.pathname === '/reservations') res.on('finish', () => latency.add(performance.now() - t0));
     try {
       const rt = routes.find((r) => r.method === req.method && r.re.test(url.pathname));
       if (!rt) {
@@ -473,7 +503,7 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       send(out.status ?? 200, out.body);
     } catch (e) {
       const r = toResponse(e);
-      if (r.status === 500) console.error(e);
+      if (r.status === 500) { console.error(e); alert(req.method, url.pathname, e); }
       send(r.status, r.body);
     }
   });
