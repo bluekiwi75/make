@@ -755,7 +755,7 @@ def pdf_facts(pdf):
     from pypdf import PdfReader
     r = PdfReader(pdf); p = r.pages[0]
     f = {'colorspaces': set(), 'rgb_ops': 0, 'rgb_ops_in_forms': 0, 'trans': [], 'spots': set(), 'version': r.pdf_header.replace('%PDF-', ''),
-         'forms': 0, 'inline_rgb': 0}
+         'forms': 0, 'inline_rgb': 0, 'images': 0, 'image_widths': []}
     seen = set()
 
     def cs_name(cs, depth=0):
@@ -817,6 +817,8 @@ def pdf_facts(pdf):
             seen.add(key)
             x = ref.get_object()
             if x.get('/Subtype') == '/Image':
+                f['images'] += 1
+                f['image_widths'].append(int(x.get('/Width', 0)))
                 if x.get('/ColorSpace') is not None: f['colorspaces'].add(cs_name(x['/ColorSpace']))
                 if x.get('/SMask') is not None or x.get('/SMaskInData'): f['trans'].append('그림 SMask')
             elif x.get('/Subtype') == '/Form':
@@ -1086,12 +1088,16 @@ def main():
                             marks={'text': mtext} if marks else None, cfg=cfg)
             # x1a: 투명도가 있으면 Ghostscript가 페이지를 평탄화한다(PDF 1.3) — 그 해상도를 정한다
             flat = None
-            if cfg['pdfx'] == 'x1a' and pdf_facts(laid)['trans']:
+            lf = pdf_facts(laid)
+            if cfg['pdfx'] == 'x1a' and lf['trans']:
                 long_in = max(g['page']) / 72.0
                 flat = int(max(72, min(cfg['flatten_ppi'], cfg['flatten_max_px'] / long_in)))
-                warns.append('투명도가 있어 페이지 전체를 %dppi 그림으로 평탄화했습니다(PDF/X-1a 조건, 글자·벡터도 그림이 됨)' % flat)
             final = os.path.join(work, 'print.pdf')
             to_cmyk(laid, final, None, cfg['outline_text'], cfg['pdf_compat'], cfg['gs_timeout'], flatten_ppi=flat)
+            if flat and any(wd >= 0.9 * g['page'][0] / 72.0 * flat for wd in pdf_facts(final)['image_widths']):
+                warns.append('투명도가 있어 페이지 전체를 %dppi 그림으로 평탄화했습니다(PDF/X-1a 조건, 글자·벡터도 그림이 됨)' % flat)
+            else:
+                flat = None             # 쓰이지 않는 투명도 자원만 있었던 경우: Ghostscript가 평탄화하지 않음
             finalize_pdf(final, trim_mm, bleed_mm, jid, now, boxes=g, intent=intent)
             size_b = os.path.getsize(final)
             if size_b > cfg['max_output_mb'] * (1 << 20):

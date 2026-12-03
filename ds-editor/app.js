@@ -1582,6 +1582,8 @@
       if (r.status !== 200 || !r.data || !r.data.doc) throw userErr(serverMsg(r, '디자인을 불러오지 못했습니다'));
       var d = r.data;
       /* 브라우저에 아직 못 보낸 변경이 있으면 그것을 살린다 */
+      /* 창을 닫을 때 보낸 마지막 저장이 서버에 닿았으면 브라우저 사본과 서버 내용이 같다 -> 충돌 아님 */
+      if (local && local.dirty && local.doc && JSON.stringify(local.doc) === JSON.stringify(d.doc)) local = null;
       if (local && local.design_id === id && local.dirty && local.doc) {
         srv.designId = id; srv.name = d.name;
         if (local.rev === d.rev) {

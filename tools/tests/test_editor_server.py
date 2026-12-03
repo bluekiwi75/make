@@ -115,13 +115,15 @@ def test_closed_tab_unsaved_change_recovered(member, stub):
     fill_field(pg, '텍스트 2', 'A안')
     wait_state(pg, 'saved', 8000)
     did = pg.evaluate('window.__ds.server().designId')
-    member.ctx.set_offline(True)
+    stub.fail_saves = 10                                  # 창을 닫을 때의 마지막 저장 시도(keepalive)도 실패시킴
     fill_field(pg, '텍스트 2', 'B안')
     pg.wait_for_timeout(300)
     pg.close()
-    member.ctx.set_offline(False)
+    stub.fail_saves = 0
+    assert doc_texts(stub.designs[did]) == {'텍스트 2': 'A안'}
     pg2 = member.page('?design=' + did)
     assert pg2.evaluate('window.__ds.getEdits()')['texts'] == [{'name': '텍스트 2', 'text': 'B안'}]
+    assert '되살렸' in pg2.inner_text('#toast')
     wait_state(pg2, 'saved', 8000)
     assert doc_texts(stub.designs[did]) == {'텍스트 2': 'B안'}
 
@@ -141,7 +143,7 @@ def test_conflict_two_windows(member, stub):
     pb.wait_for_selector('#dlg-conflict[open]', timeout=5000)
     assert status(pb) == 'conflict' and '다른' in pb.inner_text('#dlg-conflict')
     shot(pb, 'srv-conflict')
-    put409 = [x for x in stub.calls('PUT') if x[3] and x[3].get('rev') == 2]
+    put409 = [x for x in stub.calls('PUT') if x[3] and x[3].get('rev') == 1 and 'B창' in json.dumps(x[3], ensure_ascii=False)]
     assert put409
     # 덮어쓰기 -> B 내용이 서버에
     pb.click('#conflict-overwrite')

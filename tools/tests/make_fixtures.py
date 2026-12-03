@@ -129,9 +129,10 @@ def make_ai(path, margin_mm=0.0, lines=None, font_name='NanumGothic', transparen
         b'<< /Type /Catalog /Pages 2 0 R /Metadata 9 0 R >>',
         b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
         ('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.3f %.3f] /ArtBox %s /TrimBox %s '
-         '/Resources << /Font << /C0_0 5 0 R >> /ExtGState << /GS0 << /Type /ExtGState /ca 0.5 /CA 0.5 >> >> >> /Contents 4 0 R '
+         '/Resources << /Font << /C0_0 5 0 R >> %s>> /Contents 4 0 R '
          '/PieceInfo << /Illustrator << /LastModified (D:20160125150609) /Private << /AIMetaData %s /RoundTripVersion 16 >> >> >> >>'
-         % (W, H, box, box, _pdf_str_utf16(SECRET_PATH))).encode('latin1'),
+         % (W, H, box, box, '/ExtGState << /GS0 << /Type /ExtGState /ca 0.5 /CA 0.5 >> >> ' if transparent else '',
+            _pdf_str_utf16(SECRET_PATH))).encode('latin1'),
         _stream(content),
         ('<< /Type /Font /Subtype /Type0 /BaseFont /%s /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>' % font_name).encode('latin1'),
         ('<< /Type /Font /Subtype /CIDFontType2 /BaseFont /%s /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> '

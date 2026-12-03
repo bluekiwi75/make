@@ -131,3 +131,8 @@ def pdf_page(pdf):
 def n_images(pdf):
     out = subprocess.run(['pdfimages', '-list', pdf], stdout=subprocess.PIPE).stdout.decode()
     return len([l for l in out.splitlines()[2:] if l.split()[2:3] == ['image']])
+
+
+def pdf_fonts_of(pdf):
+    out = subprocess.run(['pdffonts', pdf], stdout=subprocess.PIPE).stdout.decode('utf8', 'replace')
+    return [l for l in out.splitlines()[2:] if l.strip()]
