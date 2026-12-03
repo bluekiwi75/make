@@ -105,3 +105,20 @@ def ds_token(member_no, tier, tier_exp=None):
 - **위즈홈이 할 일**: `recheck_url` 주소에서 로그인 상태를 확인하고, 1절과 같은 방법으로 **새 토큰**을 만들어 `/auth/handoff`로 넘깁니다(`next`에 돌아갈 디스 경로). 새 토큰을 받으면 세션의 등급 정보가 새로 시작합니다. 이 주소는 아직 위즈홈에 없으므로 만들어야 합니다(B01).
 - `tier_exp`는 등급이 끝나는 시각(유닉스 초)을 넣어 주세요. 없으면(`null`) 디스는 "1시간 안에 확인한 등급"만 봅니다.
 - 발급 한도(프리미엄 월 30·하루 10, 골드 월 100·하루 30, 잠정 D23)는 디스가 회원 번호(`sub`)별로 셉니다. 등급이 바뀌면 바뀐 등급의 한도가 같은 달 건수에 적용됩니다.
+
+## 7. 알림 메일을 위즈홈과 나누는 방법 (A29, D21) — 둘 중 하나를 위즈홈이 제공
+
+디스는 회원 이메일을 저장하지 않습니다. 알림은 "보낼 편지함"(`outbox` 표)에 회원 번호(`sub`)로만 쌓이고, 발송기 `tools/ds_notify.py`가 보낼 때 아래 둘 중 하나로 처리합니다. **어느 쪽을 쓸지 위즈홈 확인이 필요합니다(D21 확인 질문).** 정해지기 전 기본은 `log`(실제로 보내지 않고 파일에만 기록)입니다.
+
+**가. 위즈홈이 대신 보냄 (권장, 개인정보가 디스로 넘어오지 않음)** — `DS_NOTIFY_ADAPTER=webhook`
+- 디스가 `POST DS_NOTIFY_WEBHOOK_URL`(https), 본문 `{"id","kind","audience":"member"|"ops","sub","subject","text"}`(UTF-8 JSON).
+- 머리말 `X-DS-Timestamp: <유닉스 초>`, `X-DS-Signature: sha256=<hex>` = HMAC-SHA256(`DS_NOTIFY_WEBHOOK_KEY`, `타임스탬프 + "." + 본문 바이트`), `Idempotency-Key: ds-outbox-<id>`(같은 알림을 다시 보낼 수 있으므로 위즈홈은 이 값으로 중복을 거를 것).
+- 위즈홈 응답: 2xx = 보냄, 400·404·410·422 = 보낼 수 없음(다시 보내지 않음), 그 밖 = 1·5·15분 뒤 다시(3회 뒤 포기).
+- 위즈홈은 서명과 타임스탬프(예: 5분 이내)를 확인한 뒤 `sub`의 메일 주소로 보내고, 회원이 수신 거부한 경우 보내지 않으면 됩니다.
+
+**나. 디스가 직접 SMTP로 보냄** — `DS_NOTIFY_ADAPTER=smtp` + `DS_MEMBER_LOOKUP_URL`(https), `DS_MEMBER_LOOKUP_KEY`
+- 보내는 순간에만 `GET DS_MEMBER_LOOKUP_URL?sub=<회원번호>`, `Authorization: Bearer <DS_MEMBER_LOOKUP_KEY>` → `{"email": "…"}`. 없거나 수신 거부면 404(또는 `email: null`).
+- 디스는 받은 주소를 그 메일 한 통에만 쓰고 DB·로그에 남기지 않습니다(오류 기록에도 주소 대신 오류 종류만).
+- SMTP 계정: `DS_SMTP_HOST`, `DS_SMTP_PORT`, `DS_SMTP_TLS`(starttls|ssl), `DS_SMTP_USER`, `DS_SMTP_PASSWORD`, `DS_SMTP_FROM`, 운영자 주소 `DS_OPS_EMAIL`. 모두 환경변수로만(B04).
+
+두 키(`DS_NOTIFY_WEBHOOK_KEY`, `DS_MEMBER_LOOKUP_KEY`)는 32자 이상, 다른 비밀값과 다른 값으로 둡니다. 메일 내용은 발급 완료·만료 하루 전·실패·보류 안내뿐이며 광고 문구는 넣지 않습니다. 메일의 링크는 로그인이 필요한 다운로드 확인 화면(`/d/…`)입니다.

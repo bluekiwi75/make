@@ -325,6 +325,39 @@ def test_failed_reissue_does_not_block_next_reissue(env, monkeypatch):
     assert len(fq.fails) == 2 and fq.uploads[-1]['sha'] == fq.uploads[0]['sha'] and env.renders() == 1
 
 
+def test_reissue_req_serial_separates_requests_and_claim_announces_features(env):
+    fq = env.fq([job(kind='new')], upload=(200, 409))
+    w = env.worker(fq)
+    w.run(once=True)
+    fq.jobs.append(job(kind='reissue', reissue=1, reissue_req=1))
+    w.run(once=True)                              # 요청 1: 업로드 409 → 실패
+    assert len(fq.fails) == 1
+    fq.upload_codes = [200]
+    fq.jobs.append(job(kind='reissue', reissue=1, reissue_req=2))
+    w.run(once=True)                              # 요청 2(같은 차수, 다른 일련번호): 시간 추정 없이 새 요청으로 처리
+    assert len(fq.fails) == 1 and fq.uploads[-1]['sha'] == fq.uploads[0]['sha'] and env.renders() == 1
+    body = json.loads(fq.claim_bodies[0])          # claim 본문에 이름·기능을 알림(대기열이 reissue_req를 넣어 줌)
+    assert body == {'worker': w.name, 'features': ['reissue_req']}
+
+
+def test_worker_name_is_ascii_for_queue(env, monkeypatch):
+    monkeypatch.setenv('DS_WORKER_NAME', '렌더 장비 1')
+    fq = env.fq([])
+    w = env.worker(fq)
+    assert all(0x21 <= ord(c) <= 0x7e for c in w.name) and 1 <= len(w.name) <= 64
+    assert w.heartbeat([]) == 'ok' and fq.beats[-1]['worker'] == w.name
+
+
+def test_heartbeat_interval_capped_by_lease_and_server_lease_adopted(env, monkeypatch):
+    monkeypatch.setenv('DS_LEASE_SEC', '600')
+    monkeypatch.setenv('DS_WORKER_HEARTBEAT_SEC', '300')
+    fq = env.fq([])
+    w = env.worker(fq)
+    assert w.hb_interval() == 200                  # 점유 제한의 1/3
+    fq.lease = 30                                  # 대기열이 알려 준 점유 제한을 따른다(설정이 어긋나도 안전)
+    assert w.heartbeat([]) == 'ok' and w.lease == 30 and w.hb_interval() == 10
+
+
 def test_bad_claim_fields_rejected(env):
     fq = env.fq([job(kind='weird'), job('DS-20261203-0000000000AA', kind='reissue', reissue=True)])
     env.worker(fq).run(once=True)

@@ -41,6 +41,9 @@ API (회원 쓰기 요청은 쿠키 + X-CSRF-Token 헤더. /d/ 화면의 폼은 
   PUT  /api/worker/<id>/result    작업기: 결과 PDF 업로드 (Content-Length 필수, X-Content-SHA256 권장, 옛 X-Meta도 받음)
   POST /api/worker/<id>/fail      작업기: 실패 보고 {"error","hold"}
   GET  /api/worker/assets/<id>    작업기: 처리 중인 작업이 쓰는 회원 그림(인쇄용 사본). X-Content-SHA256 헤더
+  GET  /api/templates/<상품>       회원: 편집기 템플릿 JSON (A24, wave2-E 계약). 하루 서로 다른 템플릿 DS_TEMPLATE_DAY_MAX개
+  GET  /api/templates/<상품>/assets/<파일>   회원(그 템플릿을 연 회원): 레이어 그림
+  GET  /api/templates/<상품>/preview         공개: 작은 미리보기
   /admin …                        관리자 화면(A30). DS_ADMIN_KEY(32자 이상)가 있을 때만. 관리자가 아니면 404
     GET|POST /admin/login, GET /admin, GET /admin/jobs/<id>, POST /admin/jobs/<id>/reveal|requeue,
     POST /admin/outbox/<n>/retry, GET /admin/audit, POST /admin/logout  (POST는 모두 csrf 필드)
@@ -73,21 +76,24 @@ MAX_IMAGES = 20
 MAX_NAME = 100
 TIERS = ('none', 'standard', 'premium', 'gold')
 TIER_KO = {'none': '일반', 'standard': '스탠다드', 'premium': '프리미엄', 'gold': '골드'}
-ID_RE = re.compile(r'^(?:DS-\d{8}-[0-9A-F]{12}|J\d{8}-[0-9A-F]{8})$', re.A)   # 새 형식 + 옛 형식
-SUB_RE = re.compile(r'^[A-Za-z0-9_.-]{1,64}$', re.A)
-PRODUCT_RE = re.compile(r'^[A-Za-z0-9_-]{1,40}$', re.A)
-DESIGN_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$', re.A)       # 접수 명세의 design_id (참고용 값)
-ASSET_RE = re.compile(r'^A[0-9A-F]{24}$', re.A)              # 서버가 만든 그림 번호 (ds_spec.ASSET_ID_RE 안에 듦)
+ID_RE = re.compile(r'^(?:DS-\d{8}-[0-9A-F]{12}|J\d{8}-[0-9A-F]{8})\Z', re.A)   # 새 형식 + 옛 형식
+SUB_RE = re.compile(r'^[A-Za-z0-9_.-]{1,64}\Z', re.A)
+PRODUCT_RE = re.compile(r'^(?!.*\.\.)[0-9A-Za-z][0-9A-Za-z_.-]{0,39}\Z', re.A)   # ds_spec.PRODUCT_ID_RE와 같게, '..'는 거부
+DESIGN_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}\Z', re.A)       # 접수 명세의 design_id (참고용 값)
+ASSET_RE = re.compile(r'^A[0-9A-F]{24}\Z', re.A)              # 서버가 만든 그림 번호 (ds_spec.ASSET_ID_RE 안에 듦)
 ASSET_SCAN_RE = re.compile(r'(?<![0-9A-Za-z])A[0-9A-F]{24}(?![0-9A-Za-z])', re.A)
-DESIGN_ID_RE = re.compile(r'^D[0-9A-F]{24}$', re.A)          # 서버가 만든 디자인 번호 (ds_spec.DESIGN_ID_RE 안에 듦)
-JTI_RE = re.compile(r'^[\x21-\x7e]{1,128}$', re.A)
-B64URL_RE = re.compile(r'^[A-Za-z0-9_-]*$', re.A)
-SHA_RE = re.compile(r'^[0-9a-f]{64}$', re.A)
-DIGITS_RE = re.compile(r'^[0-9]{1,15}$', re.A)
+DESIGN_ID_RE = re.compile(r'^D[0-9A-F]{24}\Z', re.A)          # 서버가 만든 디자인 번호 (ds_spec.DESIGN_ID_RE 안에 듦)
+JTI_RE = re.compile(r'^[\x21-\x7e]{1,128}\Z', re.A)
+B64URL_RE = re.compile(r'^[A-Za-z0-9_-]*\Z', re.A)
+SHA_RE = re.compile(r'^[0-9a-f]{64}\Z', re.A)
+DIGITS_RE = re.compile(r'^[0-9]{1,15}\Z', re.A)
 # 디자인 본문에 그림을 직접 넣는 data: 주소 (D19: 그림은 asset_id로만). "metadata:" 같은 낱말 속이나 "data: 2024" 같은 글은 걸리지 않음
 DATA_URI_RE = re.compile(r'(?<![A-Za-z0-9+.-])data\s*:\s*[A-Za-z0-9.+-]*(?:/[A-Za-z0-9.+-]+)?\s*[;,]', re.I)
 SECRET_ENVS = ('DS_WORKER_TOKEN', 'DS_WIZHOME_KEY', 'DS_SESSION_KEY', 'DS_LINK_KEY')
-WORKER_NAME_RE = re.compile(r'^[\x21-\x7e]{1,64}$', re.A)     # 작업기 이름(호스트 이름 등), 출력할 수 있는 ASCII
+WORKER_NAME_RE = re.compile(r'^[\x21-\x7e]{1,64}\Z', re.A)     # 작업기 이름(호스트 이름 등), 출력할 수 있는 ASCII
+TPL_PID_RE = PRODUCT_RE                                       # 템플릿 상품 번호(편집기 계약과 같음)
+LAYERS_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}\Z', re.A)
+TPL_FILE_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}\.(?:png|jpe?g)\Z', re.A)
 CLAIM_FEATURES = {'reissue_req'}                              # 작업기가 claim 본문 features로 요청해야 응답에 넣는 항목
 PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
 JPEG_MAGIC = b'\xff\xd8\xff'
@@ -239,7 +245,7 @@ def parse_link(tok):
             return None
         parts = body.split('.')
         n = 0
-        if len(parts) == 3 and re.match(r'^r[1-9][0-9]{0,3}$', parts[2]):
+        if len(parts) == 3 and re.match(r'^r[1-9][0-9]{0,3}\Z', parts[2]):
             n = int(parts[2][1:])
             parts = parts[:2]
         if len(parts) != 2:
@@ -400,6 +406,7 @@ def init_db():
     # 작업기별 마지막 응답 시각 (heartbeat·claim), 운영 경보 상태(같은 사건을 두 번 알리지 않게), 관리자 감사 기록
     con.execute('CREATE TABLE IF NOT EXISTS workers(name TEXT PRIMARY KEY, first_seen REAL, last_seen REAL, jobs INTEGER DEFAULT 0)')
     con.execute('CREATE TABLE IF NOT EXISTS ops_state(key TEXT PRIMARY KEY, active INTEGER, since REAL)')
+    con.execute('CREATE TABLE IF NOT EXISTS template_views(sub TEXT, day REAL, pid TEXT, PRIMARY KEY(sub, day, pid))')
     con.execute('CREATE TABLE IF NOT EXISTS admin_audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, who TEXT, action TEXT, target TEXT, ip TEXT)')
     ds_notify.init_schema(con)
     con.commit(); con.close()
@@ -568,6 +575,7 @@ def expire_sweep(now=None):
         notify_sweep(con, now)
         con.execute("DELETE FROM outbox WHERE status IN ('sent','dead') AND created<?", (now - CFG['outbox_keep_days'] * 86400,))
         con.execute('DELETE FROM admin_audit WHERE ts<?', (now - CFG['record_keep_days'] * 86400,))
+        con.execute('DELETE FROM template_views WHERE day<?', (now - 3 * 86400,))
         return files, [p for a in gone for p in (a['print_path'], a['preview_path'])]
     files, asset_files = q(run)
     for fp in files:   # 파일 삭제는 잠금 밖에서
@@ -1148,6 +1156,8 @@ class H(BaseHTTPRequestHandler):
                 self.rate('ip:' + self.client_ip(), CFG['rate_ip'])
                 raise HTTPErr(401, '작업기 인증 실패')
             return self.worker_routes(m, p)
+        if p[:2] == ['api', 'templates'] and len(p) >= 4 and p[3] == 'assets':
+            return self.template_routes(m, p)     # 템플릿 그림은 한 번에 여러 장이라 따로 센다(아래 template_routes)
         # 요청 속도 제한 (A15): IP별, 로그인 회원별
         self.rate('ip:' + self.client_ip(), CFG['rate_ip'])
         s = self.member()
@@ -1159,6 +1169,8 @@ class H(BaseHTTPRequestHandler):
             return self.admin_routes(m, p)
         if p[:2] == ['api', 'notifications']:
             return self.notification_routes(m, p)
+        if p[:2] == ['api', 'templates']:
+            return self.template_routes(m, p)
         if p[:1] == ['d']:
             return self.d_routes(m, p)
         if m == 'GET' and p == ['api', 'me']:
@@ -1324,6 +1336,115 @@ class H(BaseHTTPRequestHandler):
         if st == 'queued':
             out['ahead'] = q(lambda con: con.execute("SELECT COUNT(*) FROM jobs WHERE status='queued' AND created<?", (r['created'],)).fetchone()[0])
         return self.send(200, out)
+
+    # ---- 편집기 템플릿 (A24, docs/notes/wave2-E.md 계약). 회원이 보낸 값은 경로가 되지 않는다:
+    #      상품 번호 -> 공개 카탈로그의 layers_id(형식 검사) -> DS_TEMPLATE_DIR/layers/<id>.json, assets/<id>/<파일>, preview/<id>.png
+    def template_entry(self, pid):
+        """-> (상품 번호, layers_id). 기능이 꺼져 있거나 없는 상품이면 404."""
+        cat, tdir = CFG.get('catalog'), CFG.get('template_dir')
+        if not cat or not tdir or not isinstance(pid, str) or not TPL_PID_RE.match(pid) or '..' in pid:
+            raise HTTPErr(404, '템플릿을 찾을 수 없습니다', code='not_found')
+        item = cat.get(pid)
+        lid = item.get('layers_id') if isinstance(item, dict) else None
+        if not isinstance(lid, str) or not LAYERS_ID_RE.match(lid):
+            raise HTTPErr(404, '템플릿을 찾을 수 없습니다', code='not_found')
+        return item, lid
+
+    def template_file(self, *parts):
+        """DS_TEMPLATE_DIR 아래의 일반 파일 경로. 링크(심볼릭)를 거치거나 밖으로 나가면 None."""
+        root = os.path.realpath(CFG['template_dir'])
+        want = os.path.join(root, *parts)
+        rp = os.path.realpath(want)
+        if rp != os.path.normpath(want) or not rp.startswith(root + os.sep) or not os.path.isfile(rp):
+            return None
+        return rp
+
+    def template_routes(self, m, p):
+        if m != 'GET' or len(p) < 3:
+            raise HTTPErr(404, '없는 주소')
+        pid = p[2]
+        if len(p) == 4 and p[3] == 'preview':       # 공개: 작은 미리보기 한 장 (비로그인 안내 화면용)
+            _, lid = self.template_entry(pid)
+            fp = self.template_file('preview', lid + '.png')
+            if not fp:
+                raise HTTPErr(404, '미리보기가 없습니다', code='not_found')
+            return self.send_file(fp, CFG['template_dir'], [('Content-Type', 'image/png'), ('Cache-Control', 'public, max-age=3600'),
+                                                             ('Content-Security-Policy', "default-src 'none'; sandbox")])
+        if len(p) >= 4 and p[3] == 'assets':
+            return self.template_asset(pid, p[4:])
+        if len(p) != 3:
+            raise HTTPErr(404, '없는 주소')
+        s = self.need_member()
+        item, lid = self.template_entry(pid)
+        self.rate('tpl:' + s['sub'], CFG['rate_template'], '템플릿 요청')
+        now = time.time()
+        day0 = period_starts(now)[0]
+
+        def view(con):    # 하루에 열 수 있는 서로 다른 템플릿 수 (대량 수집 방지, PLAN 6절 보안 4)
+            if con.execute('SELECT 1 FROM template_views WHERE sub=? AND day=? AND pid=?', (s['sub'], day0, pid)).fetchone():
+                return True
+            if CFG['template_day_max'] and con.execute('SELECT COUNT(*) FROM template_views WHERE sub=? AND day=?', (s['sub'], day0)).fetchone()[0] >= CFG['template_day_max']:
+                return False
+            con.execute('INSERT INTO template_views(sub,day,pid) VALUES(?,?,?)', (s['sub'], day0, pid))
+            return True
+        if not q(view):
+            raise HTTPErr(429, '오늘 열 수 있는 템플릿 수(%d개)를 넘었습니다. 내일 다시 시도해 주세요' % CFG['template_day_max'],
+                          headers=[('Retry-After', str(int(period_starts(now)[2] - now) + 1))], code='template_day_limit')
+        fp = self.template_file('layers', lid + '.json')
+        if not fp:
+            raise HTTPErr(404, '템플릿을 찾을 수 없습니다', code='not_found')
+        if os.path.getsize(fp) > CFG['template_max_bytes']:
+            raise HTTPErr(404, '템플릿을 찾을 수 없습니다', code='not_found')
+        try:
+            with open(fp, encoding='utf8') as fh:
+                data = strict_json(fh.read())
+        except (OSError, ValueError):
+            raise HTTPErr(404, '템플릿을 찾을 수 없습니다', code='not_found')
+        if not isinstance(data, dict) or not isinstance(data.get('layers'), list):
+            raise HTTPErr(404, '템플릿을 찾을 수 없습니다', code='not_found')
+        layers = []
+        for l in data['layers'][:2000]:
+            if not isinstance(l, dict):
+                continue
+            l = dict(l)
+            if 'src' in l:     # 그림은 이 서버의 assets/<파일> 상대 주소만. 그 밖(데이터·외부 주소, 다른 폴더)은 버림
+                src = l['src'] if isinstance(l['src'], str) else ''
+                parts = src.split('/')
+                if len(parts) == 3 and parts[0] == 'assets' and parts[1] == lid and TPL_FILE_RE.match(parts[2]):
+                    l['src'] = 'assets/' + parts[2]
+                elif len(parts) == 2 and parts[0] == 'assets' and TPL_FILE_RE.match(parts[1]):
+                    l['src'] = src
+                else:
+                    del l['src']
+            layers.append(l)
+        ed = item.get('editable') if isinstance(item.get('editable'), dict) else {}
+        out = {'product_id': pid, 'w': data.get('w'), 'h': data.get('h'), 'trim_mm': item.get('trim_mm'), 'category': item.get('category'),
+               'sizes_mm': item.get('sizes_mm'), 'bleed_default_mm': item.get('bleed_default_mm'),
+               'editable': {'texts': ed.get('texts') or [], 'images': ed.get('images') or []}, 'layers': layers,
+               'font_substituted': (data.get('font_substituted') is True) or (item.get('font_substituted') is True)}
+        return self.send(200, out)
+
+    def template_asset(self, pid, rest):
+        """GET /api/templates/<상품>/assets/<파일> (또는 assets/<layers_id>/<파일>). 회원만, 오늘(또는 어제) 그 템플릿을 연 회원만."""
+        s = self.member()
+        if not s:
+            self.rate('ip:' + self.client_ip(), CFG['rate_ip'])
+            raise HTTPErr(401, '로그인이 필요합니다', code='login_required')
+        self.rate('tpa:' + s['sub'], CFG['rate_template_asset'], '템플릿 그림 요청')
+        _, lid = self.template_entry(pid)
+        if len(rest) == 2 and rest[0] == lid:
+            rest = rest[1:]
+        if len(rest) != 1 or not TPL_FILE_RE.match(rest[0]):
+            raise HTTPErr(404, '없습니다', code='not_found')
+        day0 = period_starts(time.time())[0]
+        if not q(lambda con: con.execute('SELECT 1 FROM template_views WHERE sub=? AND pid=? AND day>=?', (s['sub'], pid, day0 - 86400)).fetchone()):
+            raise HTTPErr(404, '없습니다', code='not_found')        # 템플릿을 열지 않고 그림만 긁어 가는 요청
+        fp = self.template_file('assets', lid, rest[0])
+        if not fp:
+            raise HTTPErr(404, '없습니다', code='not_found')
+        ct = 'image/png' if rest[0].endswith('.png') else 'image/jpeg'
+        return self.send_file(fp, CFG['template_dir'], [('Content-Type', ct), ('Cache-Control', 'private, max-age=3600'),
+                                                         ('Content-Security-Policy', "default-src 'none'; sandbox")])
 
     # ---- 사이트 안 알림 (A29, D21 ①: 내 작업함)
     def notification_routes(self, m, p):
@@ -2314,6 +2435,12 @@ SETTINGS = [
     ('DS_ADMIN_SUBS', 'admin_subs', '', str, None, '(선택) 관리자 회원 번호(쉼표). 있으면 관리자 키 + 이 회원으로 로그인한 세션 둘 다 필요'),
     ('DS_ADMIN_TTL', 'admin_ttl', 7200, int, 60, '관리자 세션 수명 초'),
     ('DS_ADMIN_LOGIN_PER_MIN', 'admin_login_rate', 5, int, 1, 'IP별 분당 관리자 로그인 시도 수'),
+    # A24 편집기 템플릿. DS_TEMPLATE_DIR(ds_batch 결과 폴더: layers/, assets/, preview/)와 DS_CATALOG_PUBLIC이 둘 다 있어야 켜짐
+    ('DS_TEMPLATE_DIR', 'template_dir', '', str, None, '템플릿 폴더(ds_batch run의 출력, layers/·assets/·preview/)'),
+    ('DS_RATE_TEMPLATE_PER_MIN', 'rate_template', 20, int, 0, '회원별 분당 템플릿 JSON 요청 수(0=끔)'),
+    ('DS_RATE_TEMPLATE_ASSET_PER_MIN', 'rate_template_asset', 600, int, 0, '회원별 분당 템플릿 그림 요청 수(일반 요청 수와 따로, 0=끔)'),
+    ('DS_TEMPLATE_DAY_MAX', 'template_day_max', 300, int, 0, '회원이 하루에 열 수 있는 서로 다른 템플릿 수(0=끔)'),
+    ('DS_TEMPLATE_MAX_BYTES', 'template_max_bytes', 30_000_000, int, 1024, '템플릿 레이어 JSON 최대 바이트'),
 ]
 
 
@@ -2378,6 +2505,8 @@ def load_config(data):
         if st[k] and (not st[k].startswith('https://') or any(ord(c) < 0x21 or ord(c) > 0x7e for c in st[k])):
             sys.exit('DS_%s 는 https:// 로 시작하는 주소여야 합니다' % k.upper())
     st['issue_tiers'] = tiers
+    if st['template_dir'] and not os.path.isdir(st['template_dir']):
+        sys.exit('DS_TEMPLATE_DIR 폴더가 없습니다')
     subs = tuple(x.strip() for x in st['admin_subs'].split(',') if x.strip())
     if any(not SUB_RE.match(x) for x in subs):
         sys.exit('DS_ADMIN_SUBS 형식 오류(회원 번호를 쉼표로)')

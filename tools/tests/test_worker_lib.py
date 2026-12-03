@@ -101,6 +101,7 @@ class FakeQueue:
         self.assets, self.asset_gets = dict(assets or {}), []
         self.uploading = threading.Event()
         self.slow_put, self.partial = False, []
+        self.claim_bodies, self.lease = [], None
         fq = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -123,7 +124,7 @@ class FakeQueue:
                 if self.headers.get('Authorization') != 'Bearer ' + 'w' * 40:
                     return self.reply(401, {'error': 'auth'})
                 if p == ['api', 'worker', 'claim']:
-                    self.body()
+                    fq.claim_bodies.append(self.body())
                     if fq.jobs:
                         return self.reply(200, fq.jobs.pop(0))
                     return self.reply(204)
@@ -136,7 +137,7 @@ class FakeQueue:
                         return self.reply(200, {'status': 'whatever'})
                     lost = d['jobs'] if ((fq.hb == 'lost' and len(fq.beats) > 1)
                                          or (fq.hb == 'lost_on_upload' and fq.uploading.is_set())) else []
-                    return self.reply(200, {'ok': True, 'lost': lost})
+                    return self.reply(200, dict({'ok': True, 'lost': lost}, **({'lease': fq.lease} if fq.lease else {})))
                 if len(p) == 4 and p[3] == 'meta':
                     fq.metas.append(json.loads(self.body()))
                     code = fq.meta_codes.pop(0) if len(fq.meta_codes) > 1 else fq.meta_codes[0]
