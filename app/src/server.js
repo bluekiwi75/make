@@ -317,10 +317,31 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
   /* ---------- 관리자 ---------- */
   const A = { admin: true };
 
+  // 스튜디오 설정(이름과 수업 등록 기본값)
+  const studioDto = (r) => ({ name: r.name, defaultCapacity: r.default_capacity, defaultCancelCutoffMinutes: r.default_cancel_cutoff_minutes,
+    defaultOpenDaysBefore: r.default_open_days_before, defaultOpenTime: r.default_open_time ? r.default_open_time.slice(0, 5) : null });
+  route('GET', '/admin/studio', async ({ user }) => {
+    const [r] = await q('select * from studios where id = $1', [user.studio]);
+    return { body: studioDto(r) };
+  }, A);
+  route('PATCH', '/admin/studio', async ({ user, body }) => {
+    const sets = []; const vals = [user.studio];
+    const put = (col, v) => { vals.push(v); sets.push(`${col} = $${vals.length}`); };
+    const int = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
+    if ('name' in body) { const n = String(body.name ?? '').trim(); need(n.length >= 1 && n.length <= 50); put('name', n); }
+    if ('defaultCapacity' in body) { need(int(body.defaultCapacity, 1, 200)); put('default_capacity', body.defaultCapacity); }
+    if ('defaultCancelCutoffMinutes' in body) { need(int(body.defaultCancelCutoffMinutes, 0, 10080)); put('default_cancel_cutoff_minutes', body.defaultCancelCutoffMinutes); }
+    if ('defaultOpenDaysBefore' in body) { need(body.defaultOpenDaysBefore === null || int(body.defaultOpenDaysBefore, 0, 60)); put('default_open_days_before', body.defaultOpenDaysBefore); }
+    if ('defaultOpenTime' in body) { need(body.defaultOpenTime === null || /^([01]\d|2[0-3]):[0-5]\d$/.test(body.defaultOpenTime)); put('default_open_time', body.defaultOpenTime); }
+    need(sets.length);
+    const [r] = await q(`update studios set ${sets.join(', ')} where id = $1 returning *`, vals);
+    return { body: studioDto(r) };
+  }, A);
+
   route('POST', '/admin/classes', async ({ user, body }) => {
     need(body.name?.trim() && body.instructor?.trim() && Number.isInteger(body.capacity) && body.capacity > 0);
     need(Date.parse(body.endsAt) > Date.parse(body.startsAt));   // 둘 다 날짜이고 끝이 시작보다 뒤
-    const cutoff = body.cancelCutoffMinutes ?? 120;
+    const cutoff = body.cancelCutoffMinutes ?? (await q('select default_cancel_cutoff_minutes n from studios where id = $1', [user.studio]))[0].n;
     need(Number.isInteger(cutoff) && cutoff >= 0);
     const opensAt = body.opensAt ?? null;
     need(opensAt === null || Date.parse(opensAt) < Date.parse(body.startsAt));   // 오픈은 시작보다 앞

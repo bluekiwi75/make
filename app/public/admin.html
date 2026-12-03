@@ -109,13 +109,15 @@ async function roster(card, c, btn) {
   card.insertBefore(box, btn);
 }
 
-function addClass() {
+async function addClass() {
+  let d = { defaultCapacity: 6, defaultCancelCutoffMinutes: 120, defaultOpenDaysBefore: null, defaultOpenTime: null };
+  try { d = await api('GET', '/admin/studio'); } catch {}
   app.replaceChildren(el('h1', null, '수업 등록'));
   const f = el('form', 'f'); const start = new Date(); start.setHours(start.getHours() + 24, 0, 0, 0);
   const mk = (label, id, attrs) => { const l = el('label', null, label); l.append(Object.assign(el('input'), { id, required: true, ...attrs })); f.append(l); return l.firstElementChild; };
   const name = mk('수업 이름', 'cname', { value: '매트 필라테스' }), ins = mk('강사', 'cins', {}),
     st = mk('첫 수업 시작', 'cstart', { type: 'datetime-local', value: local(start) }), en = mk('첫 수업 끝', 'cend', { type: 'datetime-local', value: local(new Date(+start + 3600e3)) }),
-    cap = mk('정원', 'ccap', { type: 'number', min: 1, value: 6 }), cut = mk('취소 마감(분 전)', 'ccut', { type: 'number', min: 0, value: 120 });
+    cap = mk('정원', 'ccap', { type: 'number', min: 1, value: d.defaultCapacity }), cut = mk('취소 마감(분 전)', 'ccut', { type: 'number', min: 0, value: d.defaultCancelCutoffMinutes });
   // 반복: 요일과 주 수. 기본은 첫 수업 요일 하나, 1주(= 한 번만)
   const ofs = el('fieldset', 'rep'); ofs.append(el('legend', null, '예약 오픈'));
   const omode = el('select'); omode.id = 'copen'; omode.append(Object.assign(el('option', null, '등록하면 바로'), { value: 'now' }), Object.assign(el('option', null, '수업 며칠 전 정해진 시각에'), { value: 'before' }));
@@ -124,6 +126,7 @@ function addClass() {
   const otime = Object.assign(el('input'), { id: 'copentime', type: 'time', value: '09:00' }); otime.style.width = '130px';
   orow.append('수업', odays, '일 전', otime);
   omode.onchange = () => { orow.hidden = omode.value === 'now'; };
+  if (d.defaultOpenDaysBefore !== null) { omode.value = 'before'; odays.value = d.defaultOpenDaysBefore; otime.value = d.defaultOpenTime || '09:00'; orow.hidden = false; }
   ofs.append(omode, orow); f.append(ofs);
   const opensFor = (d) => { if (omode.value === 'now') return null; const o = new Date(d); o.setDate(o.getDate() - (+odays.value || 0));
     const [hh, mm] = (otime.value || '09:00').split(':'); o.setHours(+hh, +mm, 0, 0); return o < d ? o.toISOString() : null; };
@@ -379,7 +382,30 @@ async function stats() {
   for (const d of [...s.byDay].reverse()) { const tr = el('tr');
     const [y, m, dd] = d.date.split('-').map(Number);
     tr.append(el('td', null, fmtDay(new Date(y, m - 1, dd))), el('td', null, String(d.reservations)), el('td', null, `${d.confirmedSeats} / ${d.capacity}`)); tbl.append(tr); }
-  app.append(seg, tiles, tip, s.byDay.length ? tbl : el('p', 'empty', '이 기간에 수업이 없어요'));
+  app.append(seg, tiles, tip, s.byDay.length ? tbl : el('p', 'empty', '이 기간에 수업이 없어요'), await studioSettings());
+}
+
+// 스튜디오 설정: 이름과 수업 등록 폼의 기본값
+async function studioSettings() {
+  const d = await api('GET', '/admin/studio');
+  const box = el('details', 'panel bulk'); box.id = 'settings'; box.append(el('summary', null, '스튜디오 설정'));
+  const f = el('div', 'f'); const mk = (t, attrs) => { const l = el('label', null, t); const i = Object.assign(el('input'), attrs); l.append(i); f.append(l); return i; };
+  const name = mk('스튜디오 이름', { value: d.name, id: 'sname', maxLength: 50 });
+  const cap = mk('기본 정원', { type: 'number', min: 1, max: 200, value: d.defaultCapacity, id: 'scap' });
+  const cut = mk('기본 취소 마감(분 전)', { type: 'number', min: 0, value: d.defaultCancelCutoffMinutes, id: 'scut' });
+  const mode = el('select'); mode.id = 'sopen';
+  mode.append(Object.assign(el('option', null, '등록하면 바로'), { value: 'now' }), Object.assign(el('option', null, '수업 며칠 전 정해진 시각에'), { value: 'before' }));
+  const ml = el('label', null, '기본 예약 오픈'); ml.append(mode); f.append(ml);
+  const row = el('div', 'row'); const days = Object.assign(el('input'), { type: 'number', min: 0, max: 60, value: d.defaultOpenDaysBefore ?? 7, id: 'sdays' }); days.style.width = '90px';
+  const time = Object.assign(el('input'), { type: 'time', value: d.defaultOpenTime || '09:00', id: 'stime' }); time.style.width = '130px';
+  row.append('수업', days, '일 전', time); f.append(row);
+  mode.value = d.defaultOpenDaysBefore === null ? 'now' : 'before'; row.hidden = mode.value === 'now'; mode.onchange = () => { row.hidden = mode.value === 'now'; };
+  const save = el('button', null, '저장'); f.append(el('p', 'tip', '"수업 등록" 화면의 처음 값이 여기서 정해져요. 이미 만든 수업은 바뀌지 않아요.'), save);
+  save.onclick = async () => { save.disabled = true;
+    try { await api('PATCH', '/admin/studio', { name: name.value, defaultCapacity: +cap.value, defaultCancelCutoffMinutes: +cut.value,
+        defaultOpenDaysBefore: mode.value === 'now' ? null : +days.value, defaultOpenTime: mode.value === 'now' ? null : time.value });
+      toast('저장했어요'); } catch (e) { toast(e.message, 'bad'); } finally { save.disabled = false; } };
+  box.append(f); return box;
 }
 
 async function show() {

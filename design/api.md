@@ -206,3 +206,12 @@ HTTP 상태와 `code`를 함께 돌려준다. 앱은 `code`로 문구를 고른�
 - 발송기: `SMS_PROVIDER` = `none`(기본) | `console` | 업체. `AUTH_MODE=sms`인데 `none`이면 서버가 뜨지 않는다.
 - 발송함(`src/outbox.js`): 발송기가 있으면 30초마다 `notifications.sent_at is null`이고 1시간 안의 알림을 20건씩 문자로 보낸다(`skip locked`, 실패는 다음 주기, 1시간 지나면 포기).
 
+
+## 스튜디오 설정 (migration 006)
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| GET | `/admin/studio` | `{name, defaultCapacity, defaultCancelCutoffMinutes, defaultOpenDaysBefore, defaultOpenTime}` (오픈 null = 등록하면 바로) |
+| PATCH | `/admin/studio` | 같은 키 일부. 정원 1~200, 마감 0~10080분, 오픈 0~60일 또는 null, 시각 `HH:MM` 또는 null |
+
+`POST /admin/classes`에서 `cancelCutoffMinutes`를 빼면 스튜디오 기본값을 쓴다. 정원·오픈 기본값은 관리자 화면의 수업 등록 폼 초기값으로만 쓴다.

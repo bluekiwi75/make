@@ -177,3 +177,20 @@ test('오픈 시각: 같은 멱등 키 재요청은 오픈 여부와 상관없�
   const r2 = await call('POST', '/reservations', { token: a, body: { classId: c.id }, idem: key });
   assert.equal(r1.status, 201); assert.equal(r2.status, 200, "재응답"); assert.equal(r2.body.reservationId, r1.body.reservationId);
 });
+
+test('스튜디오 설정: 조회·수정, 검증 400, 다른 스튜디오에 영향 없음, 취소 마감 기본값이 새 수업에 반영', async () => {
+  const g = await call('GET', '/admin/studio', { token: admin });
+  assert.equal(g.status, 200);
+  assert.deepEqual(g.body, { name: '수업점', defaultCapacity: 6, defaultCancelCutoffMinutes: 120, defaultOpenDaysBefore: null, defaultOpenTime: null });
+  const p = await call('PATCH', '/admin/studio', { token: admin, body: { defaultCapacity: 8, defaultCancelCutoffMinutes: 240, defaultOpenDaysBefore: 7, defaultOpenTime: '21:00' } });
+  assert.equal(p.status, 200);
+  assert.deepEqual(p.body, { name: '수업점', defaultCapacity: 8, defaultCancelCutoffMinutes: 240, defaultOpenDaysBefore: 7, defaultOpenTime: '21:00' });
+  for (const bad of [{}, { defaultCapacity: 0 }, { defaultCancelCutoffMinutes: -1 }, { defaultOpenTime: '25:00' }, { name: ' ' }, { defaultOpenDaysBefore: 1.5 }])
+    assert.equal((await call('PATCH', '/admin/studio', { token: admin, body: bad })).status, 400, JSON.stringify(bad));
+  assert.equal((await call('GET', '/admin/studio', { token: otherAdmin })).body.defaultCancelCutoffMinutes, 120);
+  const id = await newClass(3);
+  const c = (await call('GET', `/admin/classes?from=${hours(0)}&to=${hours(48)}`, { token: admin })).body.classes.find((x) => x.id === id);
+  assert.equal(c.cancelCutoffMinutes, 240);
+  assert.equal((await call('PATCH', '/admin/studio', { token: admin, body: { defaultOpenDaysBefore: null, defaultOpenTime: null, defaultCancelCutoffMinutes: 120 } })).status, 200);
+  assert.equal((await call('GET', '/admin/studio', { token: await member() })).status, 403);
+});
