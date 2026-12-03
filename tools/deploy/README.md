@@ -45,7 +45,7 @@
    ```bash
    sudo install -d -o root -g root -m 755 /etc/ds
    sudo install -o root -g root -m 600 /opt/ds/tools/deploy/ds-worker.env.example /etc/ds/worker.env
-   sudoedit /etc/ds/worker.env               # DS_SERVER, DS_WORKER_TOKEN(웹서버와 같은 값), DS_LEASE_SEC(웹서버와 같은 값), DS_ICC(필수)
+   sudoedit /etc/ds/worker.env               # DS_SERVER, DS_WORKER_TOKEN(웹서버와 같은 값), DS_LEASE_SEC(웹서버와 같은 값), DS_ICC(필수), DS_ICC_SHA256(필수: sha256sum 값)
    sudo install -d -o root -g root -m 755 /opt/ds/icc
    sudo install -o root -g root -m 644 인쇄소_CMYK.icc /opt/ds/icc/printer_CMYK.icc   # 경로는 DS_ICC와 같게
    sudo install -o root -g ds-worker -m 640 catalog.json /etc/ds/catalog.json
@@ -63,6 +63,8 @@
    ```
    **시작 점검**: `DS_ICC`가 없거나, 파일이 없거나, 작업기 계정이 읽을 수 없거나, CMYK 프로파일이 아니면 작업기는 작업을 하나도 가져오지 않고
    "DS_ICC …" 한 줄을 남기고 끝납니다(그대로 두면 모든 렌더가 실패해 회원 작업이 실패로 끝나므로). 시험용 `DS_ALLOW_NO_ICC=1`은 운영에서 쓰지 않습니다.
+   **ICC 해시 고정(D29)**: `DS_ICC_SHA256`이 비어 있거나 파일 해시와 다르거나, `DS_ICC`가 Ghostscript 기본(시험용) 프로파일이면 역시 시작하지 않습니다.
+   해시는 파일을 놓은 뒤 `sha256sum /opt/ds/icc/printer_CMYK.icc`로 구합니다. 개발·시험 장비에서만 `DS_ICC_DEV=1`로 이 검사를 풉니다.
    (토큰이 명령줄·셸 기록에 남지 않도록 환경 파일로 넘깁니다. `--server`에는 환경 파일의 `DS_SERVER`와 같은 주소를 적습니다.)
    (종료 코드 0 = 대기 작업 없음까지 처리, 1 = 서버에 닿지 못함.)
 8. 서비스 파일 설치·문법 확인·켜기:

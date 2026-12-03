@@ -23,7 +23,7 @@ import argparse, datetime, hashlib, json, os, subprocess, sys, time
 RES = os.environ.get('STUB_RESULT') == '1'
 ap = argparse.ArgumentParser()
 ap.add_argument('job'); ap.add_argument('--out', default='endprintfile'); ap.add_argument('--work')
-if RES: ap.add_argument('--result-json')
+if RES: ap.add_argument('--result-json'); ap.add_argument('--preview', action='store_true')
 a = ap.parse_args()
 if os.environ.get('STUB_COUNT'):
     with open(os.environ['STUB_COUNT'], 'a') as f: f.write('x\n')
@@ -49,6 +49,19 @@ if mode.startswith('sleep:'):
 if mode == 'crash':
     os.kill(os.getpid(), 9)
 jid = job['job_id']
+if RES and a.preview:               # 미리보기: PNG + 결과 JSON만(결과 폴더 없음)
+    os.makedirs(a.out, exist_ok=True)
+    png = os.path.join(a.out, jid + '.preview.png')
+    if mode == 'ok':
+        from PIL import Image
+        Image.new('RGB', (120, 20), (200, 30, 30)).save(png)
+    ok = mode == 'ok'
+    json.dump({'job_id': jid, 'kind': 'preview', 'status': 'preview' if ok else 'fail', 'preview_png': png if ok else None,
+               'png_w': 120, 'png_h': 20, 'dpi': 16.9, 'trim_px': [0, 0, 120, 20], 'fields': {'텍스트 2': {'box_px': [1, 2, 30, 10], 'box_mm': [1, 2, 3, 4]}},
+               'overlaps': [{'name': '텍스트 2', 'reason': 'overflow', 'detail': "넘침 '/원본/비밀/a.ai'", 'box_px': [1, 2, 30, 10]}] if ok else [],
+               'blocking': [], 'warnings': ['경고 하나'], 'error': None if ok else (os.environ.get('STUB_ERR') or 'JobError: 미리보기 실패'),
+               'retryable': mode == 'failtmp', 'seconds': 0.1, 'render_version': 'stub'}, open(a.result_json, 'w', encoding='utf8'))
+    sys.exit(0 if ok else 2)
 now = datetime.datetime.now().astimezone()
 folder = os.path.join(a.out, now.strftime('%Y'), now.strftime('%m'), jid)
 os.makedirs(folder, exist_ok=True)
@@ -110,6 +123,7 @@ class FakeQueue:
         self.uploading = threading.Event()
         self.slow_put, self.partial = False, []
         self.claim_bodies, self.lease = [], None
+        self.preview_metas, self.previews, self.preview_codes = [], [], {'meta': 200, 'png': 200}
         fq = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -150,6 +164,10 @@ class FakeQueue:
                     fq.metas.append(json.loads(self.body()))
                     code = fq.meta_codes.pop(0) if len(fq.meta_codes) > 1 else fq.meta_codes[0]
                     return self.reply(code, {'ok': code == 200})
+                if len(p) == 4 and p[3] == 'preview_meta':          # 미리보기 정보(A40 계약)
+                    fq.preview_metas.append((p[2], json.loads(self.body())))
+                    code = fq.preview_codes['meta']
+                    return self.reply(code, {'ok': code == 200})
                 if len(p) == 4 and p[3] == 'fail':
                     fq.fails.append((p[2], json.loads(self.body())))
                     return self.reply(200, {'ok': True})
@@ -185,6 +203,12 @@ class FakeQueue:
             def do_PUT(self):
                 p = self.path.strip('/').split('/')
                 fq.calls.append(('PUT', self.path))
+                if len(p) == 4 and p[3] == 'preview':               # 미리보기 PNG(A40 계약)
+                    data = self.body()
+                    fq.previews.append({'id': p[2], 'ctype': self.headers.get('Content-Type'), 'sha_hdr': self.headers.get('X-Content-SHA256'),
+                                        'sha': hashlib.sha256(data).hexdigest(), 'head': data[:8], 'len': len(data)})
+                    code = fq.preview_codes['png']
+                    return self.reply(code, {'ok': code == 200})
                 fq.uploading.set()
                 if fq.slow_put:                         # 천천히 받기(보내는 도중 점유를 잃는 시험)
                     n, got = int(self.headers.get('Content-Length') or 0), 0

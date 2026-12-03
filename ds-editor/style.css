@@ -186,3 +186,6 @@ body.tpl .modelabel{background:#1f7a4d}
 .job-detail{margin:0;line-height:1.6;white-space:pre-line}
 #dlg-jobs .designs li[data-status=failed] .info span,#dlg-jobs .designs li[data-status=hold] .info span{color:var(--danger)}
 .dlg button:disabled{opacity:.45;cursor:default}
+/* ---------- 그림 칸 잠금 (wave5: me.image_edits === false) ---------- */
+.fields li.locked{background:#fafbfc}
+.fields button:disabled{opacity:.45;cursor:not-allowed}

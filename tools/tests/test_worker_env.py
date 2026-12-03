@@ -29,8 +29,8 @@ def rgb_icc(path):
 # ------------------------------------------------------------ 시작 점검
 @needs_icc
 def test_check_render_env_cases(tmp_path):
-    ok, w = DW.check_render_env({'DS_ICC': GS_CMYK_ICC})
-    assert ok['icc'] == GS_CMYK_ICC and w == []
+    ok, w = DW.check_render_env({'DS_ICC': GS_CMYK_ICC, 'DS_ICC_DEV': '1'})
+    assert ok['icc'] == GS_CMYK_ICC and len(w) == 1 and 'DS_ICC_DEV=1' in w[0]          # A38: 해시 고정 없음 경고
     cases = [({}, 'DS_ICC 가 설정되지 않았습니다'),
              ({'DS_ICC': str(tmp_path / 'none.icc')}, 'DS_ICC 파일이 없습니다'),
              ({'DS_ICC': str(rgb_icc(tmp_path / 'srgb.icc'))}, 'CMYK 프로파일이 아닙니다'),
@@ -41,8 +41,8 @@ def test_check_render_env_cases(tmp_path):
         with pytest.raises(SystemExit) as ei:
             DW.check_render_env(e)
         assert msg in str(ei.value), (e, ei.value)
-    # 시험용 허용: 경고만
-    cfg, w = DW.check_render_env({'DS_ALLOW_NO_ICC': '1'})
+    # 시험용 허용: 경고만(D29: DS_ICC_DEV=1과 함께일 때만)
+    cfg, w = DW.check_render_env({'DS_ALLOW_NO_ICC': '1', 'DS_ICC_DEV': '1'})
     assert cfg['icc'] is None and w and '시험용' in w[0]
     # pdfx none이면 ICC가 필요 없다(render_job과 같은 조건)
     assert DW.check_render_env({'DS_PDFX': 'none'})[1] == []
@@ -232,3 +232,46 @@ def test_orphan_children_of_finished_render_are_killed(env, monkeypatch):
             break
         time.sleep(0.1)
     assert not alive
+
+
+# ------------------------------------------------------------ A38(D29): ICC 해시 고정과 시작 점검
+def renamed_icc(path):
+    """기본 CMYK 프로파일의 설명 글자 'Artifex'를 바꾼 사본(시험용 표식이 없는 '운영용 같은' 프로파일)"""
+    d = Path(GS_CMYK_ICC).read_bytes().replace(b'Artifex', b'TestPrn')
+    path.write_bytes(d)
+    return path
+
+
+@needs_icc
+def test_icc_pin_start_check(tmp_path):
+    import hashlib
+    prod = str(renamed_icc(tmp_path / 'prod.icc'))
+    good = hashlib.sha256(Path(prod).read_bytes()).hexdigest()
+    # 고정 해시가 맞으면 경고 없이 시작
+    cfg, w = DW.check_render_env({'DS_ICC': prod, 'DS_ICC_SHA256': good.upper()})
+    assert cfg['icc_sha256'] == good and w == []
+    cases = [({'DS_ICC': prod, 'DS_ICC_SHA256': '0' * 64}, 'DS_ICC_SHA256과 다릅니다'),                 # 다름
+             ({'DS_ICC': prod}, 'DS_ICC_SHA256이 설정되지 않았습니다'),                               # 운영인데 고정 없음
+             ({'DS_ICC': GS_CMYK_ICC}, 'Ghostscript 기본(시험용)'),                                   # 시험 프로파일, 개발 표시 없음
+             ({'DS_ICC': GS_CMYK_ICC, 'DS_ICC_SHA256': hashlib.sha256(Path(GS_CMYK_ICC).read_bytes()).hexdigest()},
+              'Ghostscript 기본(시험용)'),                                                            # 해시를 맞춰도 운영에는 못 씀
+             ({'DS_ICC': prod, 'DS_ICC_SHA256': 'xyz'}, '렌더 설정 오류'),                             # 형식 오류
+             ({'DS_ALLOW_NO_ICC': '1'}, '렌더 설정 오류')]                                            # 시험용 허용은 개발 표시와 함께만
+    for e, msg in cases:
+        with pytest.raises(SystemExit) as ei:
+            DW.check_render_env(e)
+        assert msg in str(ei.value), (e, ei.value)
+    # 개발 표시가 있어도 고정 해시가 다르면 거부
+    with pytest.raises(SystemExit) as ei:
+        DW.check_render_env({'DS_ICC': prod, 'DS_ICC_DEV': '1', 'DS_ICC_SHA256': 'a' * 64})
+    assert 'DS_ICC_SHA256과 다릅니다' in str(ei.value)
+
+
+@needs_icc
+def test_worker_with_wrong_icc_hash_claims_nothing(env, monkeypatch):
+    monkeypatch.setenv('DS_ICC_SHA256', 'b' * 64)
+    fq = env.fq([job()])
+    with pytest.raises(SystemExit) as ei:
+        env.worker(fq)
+    assert 'DS_ICC_SHA256과 다릅니다' in str(ei.value)
+    assert fq.calls == [] and env.renders() == 0

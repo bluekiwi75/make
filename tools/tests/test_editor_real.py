@@ -9,8 +9,14 @@ from test_editor_stub import Ctx, Stub, browser, fill_field, status, wait_state,
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
+# 편집기 실서버 시험은 서버 기본값대로 그림 권리 확인을 켠다(test_queue_lib.QServer는 다른 시험을 위해 끔: wave5-Q).
+# 상태 조회 간격 힌트는 시험 시간을 줄이려고 1초로.
+EDITOR_ENV = {'DS_REQUIRE_RIGHTS_ACK': 1, 'DS_POLL_RENDERING_SEC': 1, 'DS_POLL_QUEUED_SEC': 1, 'DS_POLL_PER_AHEAD_SEC': 0}
+
+
 def start_queue(tmp_path, **env):
     """실제 ds_queue.py를 띄운다. 작업 사본이 시작되지 않으면(다른 담당이 고치는 중) 마지막 커밋 판으로 띄우고 그 사실을 출력한다."""
+    env = dict(EDITOR_ENV, **env)
     try:
         import test_queue_lib as ql
     except Exception as e:  # pragma: no cover
@@ -129,6 +135,7 @@ def pick_image(pg, name, data, rights):
     if rights:
         pg.wait_for_selector('#dlg-rights[open]')
         pg.check('#rights-check'); pg.click('#rights-yes')
+        pg.wait_for_function("!document.getElementById('dlg-rights').open", timeout=5000)
     pg.set_input_files('#tpl-img', files=[{'name': name, 'mimeType': 'image/png', 'buffer': data}])
 
 
@@ -153,9 +160,12 @@ def test_real_upload_issue_download(browser, tmp_path):
         assert pg.evaluate('window.__ds.server().on') is True
         # 깨진 PNG(머리는 정상): 실제 서버가 거부한 사유가 보인다
         good = png_bytes(300, 300)
+        assert m.jreq('GET', '/api/rights').json()['acked'] is False
         pick_image(pg, 'broken.png', good[:60] + bytes(200), rights=True)
         pg.wait_for_function("document.querySelector('#tpl-fields li[data-name=\"Layer 4\"] .msg.err')", timeout=8000)
         assert '서버가 그림을 받지 않았습니다' in slot_msg(pg) and '(400)' in slot_msg(pg)
+        rs = m.jreq('GET', '/api/rights').json()                                  # 권리 확인이 실제 서버에 기록됨(POST /api/rights)
+        assert rs['required'] is True and rs['acked'] is True and rs['acked_version'] == 'draft-0'
         # 정상 PNG
         pick_image(pg, 'ok.png', png_bytes(900, 1400, (20, 140, 90)), rights=False)
         pg.wait_for_function('window.__ds.getEdits().images.length === 1', timeout=10000)
@@ -194,10 +204,31 @@ def test_real_upload_issue_download(browser, tmp_path):
         assert jid in body and '단추를 눌러야 횟수가 줄어듭니다' in body                 # 실제 확인 화면(A16), 횟수 불변
         shot(dp, 'real-download-page')
         assert m.status(jid).json()['downloads'] == 0
-        # 내 작업함에서 실제 상태
-        pg.click('#iss-close'); pg.click('#my-jobs')
+        # 내 작업함: 실제 GET /api/jobs 목록(다른 기기 = 이 브라우저 기록을 지워도 보임)
+        pg.click('#iss-close')
+        pg.evaluate("localStorage.removeItem('ds-jobs-v1')")
+        pg.click('#my-jobs')
         pg.wait_for_function("(id) => (document.querySelector('#jobs-list li[data-id=\"' + id + '\"]') || {}).dataset?.status === 'ready'", arg=jid, timeout=8000)
+        assert '다른 기기' in pg.inner_text('#jobs-msg')
+        assert any(x[2].startswith('/api/jobs?limit=') for x in st.calls('GET'))
         assert not pg.errors
+        pg.click('#jobs-close')
+        # A41: 자유 모드 그림을 실제 서버에 올리고 그림 주소로 저장(실제 서버는 data:를 거부하므로 저장 성공 = 변환됨)
+        pf = c.page()
+        pf.evaluate("localStorage.removeItem('ds-editor-v2')")
+        pf.goto(st.url + 'index.html'); pf.wait_for_function("document.body.dataset.ready === '1'")
+        assert pf.evaluate('window.__ds.getMode()') == 'free'
+        pf.set_input_files('#img-file', files=[{'name': 'f.png', 'mimeType': 'image/png', 'buffer': png_bytes(500, 300, (240, 200, 0))}])
+        pf.wait_for_function("window.__ds.canvas.getObjects().some(o => o.dsAssetId)", timeout=10000)
+        assert not pf.evaluate("document.getElementById('dlg-rights').open")              # 서버 기록이 있어 다시 묻지 않음
+        pf.evaluate('window.__ds.flushSave()'); wait_state(pf, 'saved', 8000)
+        fid = pf.evaluate('window.__ds.server().designId')
+        fdoc = m.jreq('GET', '/api/designs/' + fid).json()['doc']
+        faid = pf.evaluate("window.__ds.canvas.getObjects().find(o => o.dsAssetId).dsAssetId")
+        assert 'data:' not in json.dumps(fdoc) and '/api/assets/%s/preview' % faid in json.dumps(fdoc)
+        assert m.jreq('GET', '/api/assets/' + faid).json()['w'] == 500
+        shot(pf, 'real-free-asset')
+        assert not pf.errors
     finally:
         c.close(); st.close(); q.stop()
 
@@ -211,17 +242,13 @@ def test_real_issue_rejections(browser, tmp_path):
         m = q.login('2004', 'premium')
         c = member_ctx(browser, st, m, FAST)
         pg = c.page('?product=' + PID)
-        pick_image(pg, 'ok.png', png_bytes(900, 1400), rights=True)
-        pg.wait_for_function('window.__ds.getEdits().images.length === 1', timeout=10000)
+        # 실제 서버의 me.image_edits === false: 그림 칸을 처음부터 안내와 함께 잠금(접수 때 400을 받기 전에)
+        btn = pg.locator('#tpl-fields li[data-name="Layer 4"] button.pick')
+        assert btn.is_disabled() and '잠갔습니다' in slot_msg(pg)
+        shot(pg, 'real-image-closed')
         fill_field(pg, 'dream', 'ONE')
         open_issue(pg)
         assert '남은 발급 2건' in pg.inner_text('#iss-quota')
-        pg.check('#iss-agree'); pg.click('#iss-submit')
-        pg.wait_for_selector('#iss-stop:not([hidden])', timeout=8000)
-        assert pg.inner_text('#stop-title') == '그림을 바꾼 인쇄 파일은 아직 만들 수 없습니다'
-        shot(pg, 'real-image-closed')
-        pg.locator('#stop-actions button', has_text='원래대로').click()
-        pg.wait_for_function("document.getElementById('iss-form').dataset.ready === '1'")
         pg.check('#iss-agree'); pg.click('#iss-submit')
         pg.wait_for_function("document.getElementById('job-state').textContent.startsWith('대기 중')", timeout=8000)
         first = pg.inner_text('#job-id')

@@ -24,7 +24,11 @@ def test_free_mode_basics(ctx, static):
     assert pg.is_visible('nav.tools') and not pg.is_visible('#p-tpl')
     # 글꼴 목록은 fonts.json에서
     fonts = json.load(open(os.path.join(os.path.dirname(__file__), '..', '..', 'ds-editor', 'fonts.json'), encoding='utf8'))
-    assert pg.eval_on_selector_all('#font option', 'els => els.map(e => e.value)') == [f['family'] for f in fonts['fonts']]
+    picks = []
+    for f in fonts['fonts']:                                  # version 2: 선택 목록은 pick이 거짓이 아닌 항목(같은 글꼴은 한 번)
+        if f.get('pick') is not False and f['family'] not in picks:
+            picks.append(f['family'])
+    assert pg.eval_on_selector_all('#font option', 'els => els.map(e => e.value)') == picks
     # 글자 추가 -> 실행 취소 -> 다시
     pg.click('[data-add=text]'); pg.wait_for_timeout(400)
     assert n_objs(pg) == 4

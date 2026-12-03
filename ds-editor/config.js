@@ -8,13 +8,17 @@
    숫자(밀리초·바이트)는 DECISIONS D19, D20의 값입니다.
    발급 화면(A28):
    termsVersion : 발급 요청에 싣는 약관 판 번호(영문·숫자·._- 20자 이하). 'draft-0'은 자리 표시 — 약관 확정(B05) 때 바꾸세요.
+                  ''(빈 값)이면 요청에서 terms_version을 뺍니다(서버가 DS_TERMS_REQUIRED=1이면 만들기가 막힘).
+   rightsVersion: 그림 권리 확인 문구 판(POST /api/rights). 서버가 DS_RIGHTS_TERMS_VERSION으로 판을 정하면 서버 값을 씁니다.
    termsText    : 발급 화면에 보일 약관 본문(글자 그대로 표시). null이면 "자리 표시" 문구가 보입니다. 사용자·법률 검토 전 문구를 넣지 마세요.
    termsUrl     : 약관 전문 주소(https 또는 같은 사이트 경로). contactUrl: 문의 주소(같은 조건). 없으면 링크를 만들지 않습니다.
-   pollMs       : 작업 상태 조회 간격(PLAN A28: 5초).
+   pollMs       : 작업 상태 조회 간격(PLAN A28: 5초). 서버가 poll_after_sec(또는 Retry-After)를 주면 그 값을 따릅니다.
    minUploadPpi : 그림 칸의 유효 해상도 경고 기준(D20: 150ppi).
    bleedChoices, bleedMaxMm, sizeMinPct, sizeMaxPct, sizeMaxLongMm, pageMaxMm, marksSlugMm :
-                  서버(tools/ds_config.py: bleed_max_mm, size_min_pct, size_max_pct, size_max_long_mm, page_max_mm, marks_slug_mm)와
-                  같은 값이어야 합니다. 편집기는 이 범위 안의 크기·도련만 고르게 하고, 최종 판단은 서버가 합니다. */
+                  로그인 회원은 서버(/api/me의 limits), 비로그인 템플릿 모드는 /api/config 값이 이 값을 덮어씁니다.
+                  여기 값은 서버가 한도를 주지 않을 때(옛 서버·서버 없음)의 기본값입니다. 최종 판단은 서버가 합니다.
+   designMaxBytes, designMaxAssets : 디자인 1개 크기와 그림 수(D19, D20). 서버 limits가 있으면 그 값.
+   freeUpload   : false면 자유 모드 그림을 서버에 올리지 않습니다(D28 되돌리기: 그림이 든 자유 디자인은 브라우저에만). */
 window.DS_CONFIG = Object.assign({
   apiBase: '',
   useServer: true,
@@ -42,5 +46,9 @@ window.DS_CONFIG = Object.assign({
   sizeMaxPct: 2000,
   sizeMaxLongMm: 10000,
   pageMaxMm: 5000,
-  marksSlugMm: 5
+  marksSlugMm: 5,
+  rightsVersion: 'draft-0',
+  designMaxBytes: 2000000,
+  designMaxAssets: 20,
+  freeUpload: true
 }, window.DS_CONFIG || {});

@@ -239,6 +239,17 @@ CMYK_C100_BOX = (60, 50, 260, 200)       # (left, top, right, bottom) px: C100 �
 CMYK_TEXT_INK = (0, 255, 0, 0)            # CMYK PSD 글자 레이어 화소 색 = M100
 
 
+def make_psd_transparent(path, opacity=128):
+    """make_psd와 같되 글자 레이어(title)의 불투명도가 opacity/255 — Chromium이 그린 글자에 투명도(ExtGState ca<1)가 생긴다(A37 시험용)."""
+    from psd_tools import PSDImage
+    make_psd(path)
+    psd = PSDImage.open(path)
+    for l in psd.descendants():
+        if l.name == 'title': l.opacity = opacity
+    psd.save(path)
+    return path
+
+
 def make_cmyk_psd(path, with_text=True):
     """CMYK PSD (600x300px, 300ppi): 흰 바탕 + C100 단색 레이어 'cyan' + (선택) 글자 레이어 'title'(저장된 화소 M100)
     + 그림 레이어 'photo'(C20 Y60, 회원 그림 교체 칸). 반환: 글자 레이어 생성 여부."""

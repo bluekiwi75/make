@@ -135,7 +135,8 @@ def test_x1a_items_and_flatten(fx, tmp_path):
     rc, out, meta, folder = run_render(job, tmp_path / 'x4', env={'DS_PDFX': 'x4', 'DS_PDF_COMPAT': '1.6'})
     assert rc == 0, out
     assert pf(meta, '투명도 없음') is None and '불투명도' in pf(meta, '투명도')['detail']
-    assert meta['flattened_ppi'] is None and meta['pdfx'] is None
+    # wave5(A37): x4도 조건 자체 검사를 하고 이름을 남긴다(전에는 None)
+    assert meta['flattened_ppi'] is None and meta['pdfx'] == 'x4-조건충족(선언 없음)'
 
 
 @needs_gs

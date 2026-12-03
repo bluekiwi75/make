@@ -139,8 +139,10 @@ def test_template_mode_offline_sample(offline, static):
     assert pg2.evaluate('window.__ds.getMode()') == 'free' and pg2.is_visible('nav.tools')
     assert pg2.evaluate('window.__ds.canvas.getObjects().every(o => o.selectable && !o.lockMovementX)')
     assert not pg.errors and not pg2.errors
-    # 정적 서버(API 없음): 비로그인이라 공개 미리보기를 한 번 물어보고(404) 묶인 샘플로 연다. 그 밖의 API 호출 없음
-    assert [c[2] for c in static.calls()] == ['/api/templates/677252W/preview']
+    # 정적 서버(API 없음): 비로그인이라 공개 미리보기를 한 번 물어보고(404) 묶인 샘플로 연다.
+    # 템플릿 모드에서는 공개 한도(GET /api/config, wave5)를 한 번 묻고(404 -> config.js 값). 그 밖의 API 호출 없음
+    calls = [c[2] for c in static.calls()]
+    assert [c for c in calls if c != '/api/config'] == ['/api/templates/677252W/preview'] and '/api/config' in calls
 
 
 def test_template_image_slot_offline(offline):

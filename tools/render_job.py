@@ -60,6 +60,10 @@ class JobError(Exception):
     pass
 
 
+class _PreviewDone(Exception):
+    """미리보기(--preview) PNG를 다 만들었음: 최종 PDF 단계(문서 정보·검사)로 가지 않는다"""
+
+
 class RetryableError(JobError):
     """자원 한도(시간·메모리)로 멈춘 경우: 작업기가 다시 시도할 수 있다."""
 
@@ -189,12 +193,14 @@ def render_ai(job, work, warns, checks, cfg):
     min_scale = cfg['text_min_scale_pct']
     pol = cfg['overlap_action']
     new_boxes = {}
+    issues = []                         # A40: 칸별 문제(넘침·겹침·글자 없음·지원 안 함) — 미리보기가 위치와 함께 보여 준다
     align_override = (job.get('source') or {}).get('text_align') or {}     # D31: 운영자가 칸마다 정한 정렬(카탈로그 -> 작업기)
     for n, e in edits.items():
         l = texts[n]
         why = ds_spec.text_edit_block(l, cfg)
         if why:                                 # 색을 못 읽음, 경로 위 글자, (설정) RGB·회전 글자: 틀리게 그리지 않고 보류(D31 5번)
             checks.append(('글자 편집 가능', 'fail', '%s: 지원하지 않는 글자 속성(%s)' % (n, '; '.join(why))))
+            issues.append({'name': n, 'reason': 'unsupported', 'detail': '지원하지 않는 글자 속성(%s)' % '; '.join(why)})
         fam, ttf, subst = resolve_font(l['font'])
         if not ttf:                         # 표에는 있으나 TTF가 아닌 글꼴(예: Noto CJK OTF) -> 정해진 대체 글꼴
             fam, ttf, subst = FALLBACK[0], _find_ttf(FALLBACK[1] if is_bold(l['font']) else FALLBACK[2]), True
@@ -209,6 +215,7 @@ def render_ai(job, work, warns, checks, cfg):
         miss = sorted({ch for ch in txt if not ch.isspace() and ord(ch) not in cmap})
         if miss:
             checks.append(('글꼴에 없는 글자', 'fail', '%s: %s (%s)' % (n, ' '.join('U+%04X' % ord(ch) for ch in miss[:8]), fam)))
+            issues.append({'name': n, 'reason': 'missing_glyph', 'detail': '글꼴에 없는 글자 %s' % ' '.join('U+%04X' % ord(ch) for ch in miss[:8])})
         lines = txt.split('\n')
         # 원래 글자 행렬(크기·가로 배율·회전, R4)과 자간(Tc)을 그대로 쓴다. 옛 변환 결과(행렬 없음)는 크기만.
         mtx = l.get('matrix') or [l['size_pt'], 0, 0, l['size_pt'], l['ox'], l['oy']]
@@ -234,6 +241,7 @@ def render_ai(job, work, warns, checks, cfg):
             scale = max(min_scale, 100.0 * avail / wid)   # 원본 글자 폭보다 길면 가로로 줄임(최대 min_scale%)
         if avail > 0 and wid * scale / 100 > avail * 1.02:
             checks.append(('글자 넘침', 'fail', '%s: %.0f%%로 줄여도 원래 폭의 %.0f%%' % (n, scale, 100.0 * wid * scale / 100 / avail)))
+            issues.append({'name': n, 'reason': 'overflow', 'detail': '%.0f%%로 줄여도 원래 폭의 %.0f%%' % (scale, 100.0 * wid * scale / 100 / avail)})
         k = [float(v) for v in l['cmyk']]
         if len(k) == 4: c.setFillColorCMYK(*k)
         elif len(k) == 1: c.setFillGray(k[0])                  # 회색 1값(R5)
@@ -276,7 +284,7 @@ def render_ai(job, work, warns, checks, cfg):
         if not any(x[0] == '글꼴에 없는 글자' for x in checks): checks.append(('글꼴에 없는 글자', 'ok', '없음'))
         # 글자 겹침(D30): 바꾼 글자의 새 상자가 다른 글자 상자와 겹치거나 재단선 안쪽 안전 여백 밖으로 나가는지.
         # 원본에서 이미 겹쳐 있던 만큼은 빼고, 편집 때문에 새로 생기거나 늘어난 면적이 새 상자 면적의 overlap_min_pct%를 넘으면 문제.
-        if pol != 'off':
+        if True:                            # 겹침은 늘 계산한다(미리보기용). 검사 항목은 설정(pol)대로
             orig = {nm: [tuple(b) for b in (texts[nm].get('boxes') or [])] for nm in texts}
             now = dict(orig); now.update(new_boxes)
             m_ = cfg['safe_margin_mm'] * MM
@@ -293,11 +301,17 @@ def render_ai(job, work, warns, checks, cfg):
                     grow = sum(inter(p, q) for p in bs for q in now[nm]) - sum(inter(p, q) for p in orig[n] for q in orig[nm])
                     if grow > lim and (nm not in new_boxes or n < nm):
                         msg.append('%s ↔ %s (늘어난 겹침 %.0f%%)' % (n, nm, 100.0 * grow / A))
+                        issues.append({'name': n, 'reason': 'overlap', 'other': nm, 'pct': round(100.0 * grow / A, 1),
+                                       'detail': '%s와 겹침(늘어난 면적 %.0f%%)' % (nm, 100.0 * grow / A)})
                 out_new = sum(area(q) - inter(q, safe) for q in bs)
                 out_old = sum(area(q) - inter(q, safe) for q in orig[n])
                 if out_new - out_old > lim:
                     msg.append('%s: 안전 여백(%gmm) 밖 %.0f%%' % (n, cfg['safe_margin_mm'], 100.0 * (out_new - out_old) / A))
-            if msg:
+                    issues.append({'name': n, 'reason': 'safe_margin', 'pct': round(100.0 * (out_new - out_old) / A, 1),
+                                   'detail': '재단선 안쪽 안전 여백(%gmm) 밖 %.0f%%' % (cfg['safe_margin_mm'], 100.0 * (out_new - out_old) / A)})
+            if pol == 'off':
+                pass
+            elif msg:
                 checks.append(('글자 겹침', 'fail' if pol == 'hold' else 'warn', ', '.join(msg[:6])))
             else:
                 checks.append(('글자 겹침', 'ok', '바꾼 글자 %d개, 새로 생긴 겹침 없음' % len(edits)))
@@ -309,8 +323,16 @@ def render_ai(job, work, warns, checks, cfg):
     with open(out, 'wb') as f: w.write(f)
     trim = (mb[0] + x0, mb[3] - b1, mb[0] + x1, mb[3] - t0)        # PDF 좌표(아래쪽 기준)
     trim_mm = ((trim[2] - trim[0]) / MM, (trim[3] - trim[1]) / MM)
+    fb = {n: list(bs) for n, bs in new_boxes.items()}
+    for n in edits:
+        if not fb.get(n): fb[n] = [tuple(b) for b in (texts[n].get('boxes') or [])]
+    oth = {}
+    for it in issues:
+        if it.get('other') and it['other'] not in oth:
+            oth[it['other']] = list(new_boxes.get(it['other']) or [tuple(b) for b in (texts[it['other']].get('boxes') or [])])
     return out, trim, trim_mm, {'outside_mm': info.get('outside_mm') or [0, 0, 0, 0], 'rasters': info.get('rasters', 0), 'fit': (1.0, 1.0),
-                                'text_boxes': {n: [[round(v, 2) for v in b] for b in bs] for n, bs in new_boxes.items()}}
+                                'text_boxes': {n: [[round(v, 2) for v in b] for b in bs] for n, bs in new_boxes.items()},
+                                'field_boxes': fb, 'other_boxes': oth, 'field_issues': issues}
 
 
 # ------------------------------------------------------------ Chromium (격리, A19)
@@ -775,6 +797,9 @@ def render_psd(job, work, warns, checks, cfg):
     tf = None
     if cfg['icc']:
         tf = ColorPrep(cfg, cfg['icc']).transform()
+    align_override = (job.get('source') or {}).get('text_align') or {}     # D31: 운영자가 칸마다 정한 정렬(편집 칸 지정 도구)
+    fboxes, fissues = {}, []          # A40: 바꾼 칸의 사각형(PDF 좌표, 아래 기준)과 칸별 문제
+    rect_pt = lambda l: (l.left / ppi * 72, Hpt - (l.top + l.height) / ppi * 72, (l.left + l.width) / ppi * 72, Hpt - l.top / ppi * 72)
     draws, cur = [], None             # draws: ('img', (색, 알파, 'rgb'|'cmyk', icc, x, y)) | ('text', [html 조각])
     seen, names, img_ppi, exact = set(), [], [], {}
 
@@ -801,7 +826,7 @@ def render_psd(job, work, warns, checks, cfg):
                 ex = ds_batch._psd_text_extra(l)
                 text = (l.text or '').replace('\r', '\n')
                 edited = l.name in t_edits
-                if edited: text = t_edits[l.name]['text']; seen.add(('t', l.name))
+                if edited: text = t_edits[l.name]['text']; seen.add(('t', l.name)); fboxes[l.name] = [rect_pt(l)]
                 if ex['caps']: text = text.upper()
                 fam, _, subst = resolve_font(ex['font'] or '', True)
                 if ex['font'] and (subst or not font_installed(fam)):
@@ -812,7 +837,10 @@ def render_psd(job, work, warns, checks, cfg):
                     if mg is None:
                         warns.append('%s: 글꼴에 없는 글자 검사를 하지 못했습니다' % l.name)
                     else:
-                        if mg[0]: checks.append(('글꼴에 없는 글자', 'fail', '%s: %s' % (l.name, ' '.join('U+%04X' % ord(ch) for ch in mg[0][:8]))))
+                        if mg[0]:
+                            checks.append(('글꼴에 없는 글자', 'fail', '%s: %s' % (l.name, ' '.join('U+%04X' % ord(ch) for ch in mg[0][:8]))))
+                            fissues.append({'name': l.name, 'reason': 'missing_glyph',
+                                            'detail': '글꼴에 없는 글자 %s' % ' '.join('U+%04X' % ord(ch) for ch in mg[0][:8])})
                         if mg[1]: warns.append('%s: 글꼴 %s에 없는 글자 %d개는 다른 글꼴로 보입니다' % (l.name, fam, len(mg[1])))
                 color = ex['fill'] or '#000'
                 if mode == 'cmyk':        # CSS는 RGB뿐: 글자마다 고유한 임시 RGB 값을 주고 ColorPrep가 원래 CMYK로 바꾼다
@@ -826,8 +854,12 @@ def render_psd(job, work, warns, checks, cfg):
                 cx, cy = (l.left + l.width / 2.0) / ppi, (l.top + l.height / 2.0) / ppi
                 rad = math.radians(ex['angle'])
                 target_in = max(0.05, (l.width / ppi - abs(math.sin(rad)) * size_in) / max(0.5, math.cos(rad)))
+                al = align_override.get(l.name) if edited else None
+                tx_ = '-50%'
+                if al in ('left', 'right') and abs(ex['angle']) < 0.05:     # 운영자가 정한 정렬: 원래 글자 상자의 왼쪽·오른쪽 끝을 고정점으로
+                    cx, tx_ = (l.left / ppi, '0%') if al == 'left' else ((l.left + l.width) / ppi, '-100%')
                 css = ['position:absolute', 'left:%.5fin' % cx, 'top:%.5fin' % cy,
-                       'transform:translate(-50%%,-50%%) rotate(%.2fdeg)' % ex['angle'], 'white-space:pre', 'line-height:1',
+                       'transform:translate(%s,-50%%) rotate(%.2fdeg)' % (tx_, ex['angle']), 'white-space:pre', 'line-height:1',
                        "font-family:'%s'" % fam, 'font-weight:%d' % weight, 'font-size:%.5fin' % size_in,
                        'color:%s' % color, 'letter-spacing:%.4fem' % (ex['spacing'] / 1000.0), 'opacity:%.2f' % op]
                 if ex['stroke'] and ex['sw']:
@@ -843,6 +875,7 @@ def render_psd(job, work, warns, checks, cfg):
             if l.width <= 0 or l.height <= 0: continue
             if l.name in i_edits:
                 px, al, md, icc, eff = member_image(i_edits[l.name]['file'], l.width, l.height, ppi, cfg, warns, l.name)
+                fboxes[l.name] = [rect_pt(l)]
                 seen.add(('i', l.name)); img_ppi.append((l.name, eff))
                 push()
                 draws.append(('img', (px, al, md, icc, (l.left, l.top, l.width, l.height), None)))
@@ -877,6 +910,7 @@ def render_psd(job, work, warns, checks, cfg):
             nm = names[int(idx)] if int(idx) < len(names) else None
             if nm is not None:
                 checks.append(('글자 넘침', 'fail', '%s: 줄여도 원래 폭의 %d%%' % (nm, pct)))
+                fissues.append({'name': nm, 'reason': 'overflow', 'detail': '줄여도 원래 폭의 %d%%' % pct})
         if len(PdfReader(tpdf).pages) != len(groups):
             raise JobError('글자 덧그림 쪽 수가 맞지 않습니다(%d != %d)' % (len(PdfReader(tpdf).pages), len(groups)))
         tm['chromium'] = round(time.time() - t_, 2)
@@ -912,7 +946,7 @@ def render_psd(job, work, warns, checks, cfg):
     return out, (0.0, 0.0, Wpt, Hpt), (tw * 25.4, th * 25.4), {
         'px': (W, H), 'ppi': ppi, 'blocked': blocked, 'fit': (1.0, 1.0), 'image_ppi': img_ppi, 'exact_colors': exact,
         'psd_mode': mode, 'psd_render': render, 'psd_issues': ['%s: %s' % x for x in issues], 'psd_diff_pct': None if diff is None else round(diff, 3),
-        'timings': tm}
+        'timings': tm, 'field_boxes': fboxes, 'other_boxes': {}, 'field_issues': fissues}
 
 
 # ------------------------------------------------------------ 색 준비 (A05 검정, A06 ICC)
@@ -1530,6 +1564,12 @@ def preflight(pdf, trim_mm, bleed_mm, pr, geom=None):
         add('투명도 없음', 'ok' if not fx['trans'] else 'fail', ', '.join(sorted(set(fx['trans']))) or '없음')
         ver = fx['version']
         add('PDF 버전', 'ok' if ver in ('1.3', '1.4') else 'fail', '%s (X-1a: 1.3~1.4)' % ver)
+    elif pdfx == 'x4':                      # D26: 투명도 유지(X-4 수준) — CMYK·회색만, PDF 1.6 이하, 출력 의도
+        add('RGB·Lab·ICC 기반 색 없음', 'ok' if not bad and not fx['rgb_ops'] else 'fail',
+            '색공간 %s' % (', '.join(sorted(fx['colorspaces'])) or '장치 CMYK/회색만') + (' / 문제: %s' % ', '.join(bad) if bad else ''))
+        add('투명도', 'ok', (', '.join(sorted(set(fx['trans']))) or '없음') + ' (투명도 유지)')
+        ver = fx['version']
+        add('PDF 버전', 'ok' if ver in ('1.3', '1.4', '1.5', '1.6') else 'fail', '%s (X-4: 1.6 이하)' % ver)
     else:
         add('투명도', 'ok', ', '.join(sorted(set(fx['trans']))) or '없음')
         add('PDF 버전', 'ok', fx['version'])
@@ -1567,6 +1607,87 @@ def preflight(pdf, trim_mm, bleed_mm, pr, geom=None):
     except Exception as e:
         add('잉크 총량(TAC)', 'warn', '측정 못함: %s' % str(e)[:80])
     return res
+
+
+# ------------------------------------------------------------ 투명도 규격 (A37, D26)
+PDFX_SETTINGS = ('x1a', 'x4', 'auto', 'none')
+
+
+def pdfx_plan(cfg, typ, out_mm, has_trans, override=None):
+    """이 결과를 어떤 규격으로 만들지 정한다(D26 표). -> {'setting','mode','compat','flatten','why'}
+    mode: x1a(투명도가 있으면 평탄화) / x4(투명도 유지, PDF 1.6) / none.
+    x4·auto의 PDF 버전은 DS_PDF_COMPAT과 무관하게 여기서 정한다(1.3이면 Ghostscript가 x4도 평탄화해 버리는 설정 함정, D26 5번)."""
+    setting = override or cfg['pdfx']
+    if setting not in PDFX_SETTINGS:
+        raise JobError('알 수 없는 PDF 규격 설정: %s' % setting)
+    if setting == 'none':
+        return {'setting': setting, 'mode': 'none', 'compat': cfg['pdf_compat'], 'flatten': False, 'why': '규격 검사 안 함'}
+    large = max(out_mm) >= cfg['large_long_mm']
+    if setting == 'x4':
+        mode, why = 'x4', '설정 x4: 투명도 유지'
+    elif setting == 'x1a':
+        mode, why = 'x1a', '설정 x1a: 투명도 평탄화'
+    elif not has_trans:
+        mode, why = 'x1a', 'auto: 쓰이는 투명도 없음'
+    elif typ == 'ai' and not large:
+        mode, why = 'x4', 'auto: AI·출력 긴 변 %gmm 미만 — 투명도 유지' % cfg['large_long_mm']
+    elif typ == 'ai':
+        mode, why = 'x1a', 'auto: AI·실사 출력(긴 변 %gmm 이상) — 평탄화' % cfg['large_long_mm']
+    else:
+        mode, why = 'x1a', 'auto: PSD — 늘 평탄화'
+    compat = '1.6' if mode == 'x4' else (cfg['pdf_compat'] if setting == 'x1a' else '1.3')
+    return {'setting': setting, 'mode': mode, 'compat': compat, 'flatten': mode == 'x1a' and bool(has_trans), 'why': why}
+
+
+def flatten_ppi_for(cfg, out_mm, page_pt):
+    """평탄화 해상도: 소형(긴 변 flatten_small_mm 이하)은 flatten_ppi_small, 그 밖은 flatten_ppi. 긴 변 flatten_max_px 상한(D26 3번)."""
+    small = cfg['flatten_small_mm'] and max(out_mm) <= cfg['flatten_small_mm']
+    base = cfg['flatten_ppi_small'] if small else cfg['flatten_ppi']
+    return int(max(72, min(base, cfg['flatten_max_px'] / (max(page_pt) / 72.0))))
+
+
+# ------------------------------------------------------------ 인쇄 결과 미리보기 (A40, D30)
+def box_to_page(box, trim, sc, o):
+    """합성 PDF 좌표(아래 기준)의 사각형 -> 결과 페이지 좌표(pt, 아래 기준). layout_page와 같은 변환."""
+    x0, y0, x1, y1 = box
+    return (o + sc[0] * (x0 - trim[0]), o + sc[1] * (y0 - trim[1]), o + sc[0] * (x1 - trim[0]), o + sc[1] * (y1 - trim[1]))
+
+
+def preview_png(pdf, png, cfg, icc, page_pt, timeout=300):
+    """결과 PDF를 긴 변 preview_max_px 이하 PNG로. CMYK로 그린 뒤 설정 ICC -> sRGB로 바꿔(화면 교정) 워터마크를 넣는다.
+    -> (가로 화소, 세로 화소, dpi)"""
+    from PIL import Image, ImageCms, ImageDraw, ImageFont
+    mx = int(cfg['preview_max_px'])
+    dpi = mx / (max(page_pt) / 72.0)
+    tif = png + '.tif'
+    try:
+        sh(['gs', '-q', '-dBATCH', '-dNOPAUSE', '-dSAFER', '-sDEVICE=tiff32nc', '-r%.4f' % dpi, '-dTextAlphaBits=4',
+            '-dGraphicsAlphaBits=4', '-sOutputFile=' + tif, pdf], timeout)
+        with Image.open(tif) as im:
+            im.load()
+            if icc:
+                im = ImageCms.profileToProfile(im, icc, ImageCms.createProfile('sRGB'), outputMode='RGB',
+                                               renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC)
+            else:
+                im = im.convert('RGB')
+    finally:
+        if os.path.exists(tif): os.remove(tif)
+    if max(im.size) > mx: im.thumbnail((mx, mx))
+    wm = cfg.get('preview_watermark')
+    if wm:
+        ov = Image.new('RGBA', im.size, (0, 0, 0, 0))
+        d = ImageDraw.Draw(ov)
+        fs = max(10, int(min(im.size) / 6))
+        ttf = _find_ttf(FALLBACK[1]) or _find_ttf(FALLBACK[2])
+        font = ImageFont.truetype(ttf, fs) if ttf else ImageFont.load_default()
+        tw_ = d.textlength(wm, font=font) + fs * 2
+        for yy in range(0, im.size[1] + fs, fs * 3):
+            for xx in range(-int(tw_), im.size[0] + int(tw_), int(tw_)):
+                d.text((xx + (yy // (fs * 3)) % 2 * tw_ / 2, yy), wm, font=font, fill=(255, 255, 255, 90), stroke_width=max(1, fs // 30),
+                       stroke_fill=(0, 0, 0, 60))
+        im = Image.alpha_composite(im.convert('RGBA'), ov).convert('RGB')
+    im.save(png, format='PNG')
+    return im.size[0], im.size[1], round(dpi, 3)
 
 
 # ------------------------------------------------------------ 격리·자원 한도 (A19)
@@ -1615,6 +1736,9 @@ def main():
     ap = argparse.ArgumentParser(description='디스 인쇄 작업 1건 처리')
     ap.add_argument('job'); ap.add_argument('--out', default='endprintfile'); ap.add_argument('--work')
     ap.add_argument('--result-json', help='끝나면 결과(status, folder, pdf, meta, error)를 쓸 JSON 경로')
+    ap.add_argument('--preview', action='store_true',
+                    help='인쇄 결과 미리보기(A40): 같은 경로로 합성·변환하되 PDF는 남기지 않고 --out 폴더에 <번호>.preview.png와 '
+                         '칸별 문제 좌표를 --result-json에 쓴다')
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, _on_term)
     res_path = os.path.abspath(a.result_json) if a.result_json else None
@@ -1667,10 +1791,17 @@ def main():
             intent = None
             if cfg['icc']:
                 name, data = icc_info(cfg['icc'])
+                # D29: 해시 고정(DS_ICC_SHA256). 다르거나, 운영인데 고정이 없거나, 시험용 프로파일이면 렌더하지 않는다
+                icc_sha, prob = ds_config.icc_pin_problem(cfg, cfg['icc'], data, name)
+                if prob: raise JobError(prob)
+                extra.update({'icc_sha256': icc_sha, 'icc_pinned': bool(cfg['icc_sha256']), 'icc_profile': name})
                 intent = (cfg['icc_name'] or name, data)
             elif cfg['pdfx'] != 'none' and not cfg['allow_no_icc']:
                 raise JobError('인쇄 설정에 ICC 프로파일(DS_ICC)이 없습니다: 출력 의도와 RGB 변환에 필요')
             typ = job['source']['type']
+            pdfx_over = (job.get('source') or {}).get('pdfx')        # 카탈로그 상품별 덮어쓰기(D26 4번, 작업기가 넘김)
+            if pdfx_over is not None and pdfx_over not in ('x1a', 'x4', 'auto'):
+                raise JobError('알 수 없는 상품별 PDF 규격: %s' % str(pdfx_over)[:20])
             if typ == 'ai': composed, trim, trim_mm, info = render_ai(job, work, warns, checks, cfg)
             elif typ == 'psd': composed, trim, trim_mm, info = render_psd(job, work, warns, checks, cfg)
             else: raise JobError('지원하지 않는 원본 형식: %s' % typ)
@@ -1713,13 +1844,14 @@ def main():
             slug_pt = round(slug_mm * MM * 10) / 10.0
             g = layout_page(prepped, laid, trim, (scale * info['fit'][0], scale * info['fit'][1]), bleed_mm * MM, slug_pt, fill,
                             marks={'text': mtext} if marks else None, cfg=cfg)
-            # x1a: 투명도가 있으면 Ghostscript가 페이지를 평탄화한다(PDF 1.3) — 그 해상도를 정한다
+            # 규격(A37, D26): x1a는 투명도가 있으면 Ghostscript가 페이지를 평탄화(PDF 1.3), x4는 유지(1.6), auto는 표대로
             st_['layout'] = round(time.time() - t0, 2)
             flat = None
             lf = pdf_facts(laid)
-            if cfg['pdfx'] == 'x1a' and lf['trans']:
-                long_in = max(g['page']) / 72.0
-                flat = int(max(72, min(cfg['flatten_ppi'], cfg['flatten_max_px'] / long_in)))
+            plan = pdfx_plan(cfg, typ, out_mm, bool(lf['trans']), pdfx_over)
+            if plan['flatten']:
+                flat = flatten_ppi_for(cfg, out_mm, g['page'])
+                if a.preview: flat = min(flat, 300)          # 미리보기는 화면용: 평탄화 해상도만 낮춘다(나머지는 같은 경로)
             final = os.path.join(work, 'print.pdf')
             held = None
             if not flat and cfg['gs_image_bypass_px']:
@@ -1727,17 +1859,64 @@ def main():
             if held:
                 # A34: 이미 최종 형식(CMYK 8비트 Flate)인 큰 그림은 Ghostscript에 넣지 않고(풀고 다시 압축하는 데 대부분의 시간),
                 # 작은 대역 그림으로 바꿔 변환한 뒤 원래 그림 데이터를 되돌려 넣는다. 못 찾으면 원래 방식으로 다시 한다.
-                to_cmyk(held['pdf'], final, None, cfg['outline_text'], cfg['pdf_compat'], cfg['gs_timeout'], flatten_ppi=None)
+                to_cmyk(held['pdf'], final, None, cfg['outline_text'], plan['compat'], cfg['gs_timeout'], flatten_ppi=None)
                 if not restore_big_images(final, held):
                     warns.append('큰 그림을 Ghostscript 밖에서 처리하지 못해 원래 방식으로 변환했습니다')
                     held = None
             if not held:
-                to_cmyk(laid, final, None, cfg['outline_text'], cfg['pdf_compat'], cfg['gs_timeout'], flatten_ppi=flat)
-            if flat and any(wd >= 0.9 * g['page'][0] / 72.0 * flat for wd in pdf_facts(final)['image_widths']):
-                warns.append('투명도가 있어 페이지 전체를 %dppi 그림으로 평탄화했습니다(PDF/X-1a 조건, 글자·벡터도 그림이 됨)' % flat)
+                to_cmyk(laid, final, None, cfg['outline_text'], plan['compat'], cfg['gs_timeout'], flatten_ppi=flat)
+            ff = pdf_facts(final)
+            if flat and any(wd >= 0.9 * g['page'][0] / 72.0 * flat for wd in ff['image_widths']):
+                if not a.preview:
+                    warns.append('투명도가 있어 페이지 전체를 %dppi 그림으로 평탄화했습니다(PDF/X-1a 조건, 글자·벡터도 그림이 됨)' % flat)
             else:
                 flat = None             # 쓰이지 않는 투명도 자원만 있었던 경우: Ghostscript가 평탄화하지 않음
+            transp = 'flattened' if flat else ('kept' if ff['trans'] else 'none')
+            extra.update({'pdfx_setting': plan['setting'], 'pdfx_mode': plan['mode'], 'pdfx_why': plan['why'],
+                          'pdf_version': ff['version'], 'transparency': transp, 'vector_kept': not flat})
+            large_out = max(out_mm) >= cfg['large_long_mm']
+            if flat:                    # D26: 평탄화 그림의 해상도가 출력 크기 기준에 못 미치면 보류
+                need = cfg['min_ppi_large'] if large_out else cfg['min_ppi']
+                checks.append(('평탄화 해상도', 'ok' if flat >= need else 'fail', '%dppi (기준 %d%s)' % (flat, need, ', 실사 출력' if large_out else '')))
             st_['ghostscript'] = round(time.time() - t0, 2)
+            if a.preview:
+                # A40: 같은 경로(합성·색·배치·Ghostscript)로 만든 결과를 PNG로. 최종 PDF·검사·결과 폴더는 만들지 않는다
+                os.makedirs(a.out, exist_ok=True)
+                png = os.path.join(os.path.abspath(a.out), jid + '.preview.png')
+                pw, ph, pdpi = preview_png(final, png, cfg, cfg['icc'] if intent else None, g['page'], cfg['gs_timeout'])
+                o_ = slug_pt + bleed_mm * MM
+                sc_ = (scale * info['fit'][0], scale * info['fit'][1])
+                PWp, PHp = g['page']
+                kx, ky = pw / PWp, ph / PHp
+                px_ = lambda b: [round(b[0] * kx, 1), round((PHp - b[3]) * ky, 1), round(b[2] * kx, 1), round((PHp - b[1]) * ky, 1)]
+                mm_ = lambda b: [round((b[0] - o_) / MM, 2), round((PHp - o_ - b[3]) / MM, 2), round((b[2] - o_) / MM, 2), round((PHp - o_ - b[1]) / MM, 2)]
+
+                def union(bs):
+                    bs = [box_to_page(b, trim, sc_, o_) for b in bs]
+                    return (min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs)) if bs else None
+                fields = {}
+                for n_, bs in (info.get('field_boxes') or {}).items():
+                    u = union(bs)
+                    if u: fields[n_] = {'box_px': px_(u), 'box_mm': mm_(u)}
+                ov = []
+                for it in info.get('field_issues') or []:
+                    d_ = {'name': it['name'], 'reason': it['reason'], 'detail': it.get('detail')}
+                    if it['name'] in fields: d_.update(fields[it['name']])
+                    if it.get('other'):
+                        d_['other'] = it['other']
+                        u = union((info.get('other_boxes') or {}).get(it['other']) or [])
+                        if u: d_.update({'other_box_px': px_(u), 'other_box_mm': mm_(u)})
+                    if it.get('pct') is not None: d_['pct'] = it['pct']
+                    ov.append(d_)
+                T_ = g['trim']
+                pv = {'kind': 'preview', 'preview_png': png, 'png_w': pw, 'png_h': ph, 'dpi': pdpi,
+                      'page_mm': [round(v / MM, 2) for v in g['page']], 'out_trim_mm': [round(out_mm[0], 2), round(out_mm[1], 2)],
+                      'trim_px': px_(T_), 'bleed_mm': bleed_mm, 'marks': bool(marks), 'fields': fields, 'overlaps': ov,
+                      'checks': [{'item': k, 'result': s_, 'detail': m} for k, s_, m in checks],
+                      'blocking': ['%s: %s' % (k, m) for k, s_, m in checks if s_ == 'fail'],
+                      'pdfx_mode': plan['mode'], 'transparency': transp, 'timings': st_}
+                status = 'preview'
+                raise _PreviewDone()
             finalize_pdf(final, trim_mm, bleed_mm, jid, now, boxes=g, intent=intent)
             st_['finalize'] = round(time.time() - t0, 2)
             size_b = os.path.getsize(final)
@@ -1750,7 +1929,7 @@ def main():
                 for nm_, p_ in info.get('image_ppi') or []:
                     v = p_ / scale; img_eff[nm_] = round(v, 1)
                     if v < eff: eff, eff_src = v, nm_
-            geom = {'page_mm': (g['page'][0] / MM, g['page'][1] / MM), 'out_mm': out_mm, 'pdfx': cfg['pdfx'],
+            geom = {'page_mm': (g['page'][0] / MM, g['page'][1] / MM), 'out_mm': out_mm, 'pdfx': plan['mode'],
                     'intent_name': intent[0] if intent else None, 'psd_eff_ppi': eff, 'psd_eff_src': eff_src}
             pf = checks + preflight(final, trim_mm, bleed_mm, dict(rprof, bleed_mm=bleed_mm), geom)
             st_['preflight'] = round(time.time() - t0, 2)
@@ -1758,13 +1937,16 @@ def main():
             status = 'ready' if not fails else 'hold'
             names = {x[0] for x in pf if x[1] != 'ok'}
             x1a_items = ('RGB·Lab·ICC 기반 색 없음', '투명도 없음', 'PDF 버전', '출력 의도', '재단/도련 박스', '글꼴 없음(윤곽선)')
+            x4_items = ('RGB·Lab·ICC 기반 색 없음', 'PDF 버전', '출력 의도', '재단/도련 박스', '글꼴 없음(윤곽선)')
             pdfx = None
-            if cfg['pdfx'] == 'x1a':
+            if plan['mode'] == 'x1a':
                 pdfx = 'x1a-조건충족(선언 없음)' if not names & set(x1a_items) else 'x1a-조건미충족'
-            extra = {'bleed_fill': fill, 'size': {'w_mm': round(out_mm[0], 2), 'h_mm': round(out_mm[1], 2), 'scale': round(scale, 6)},
+            elif plan['mode'] == 'x4':
+                pdfx = 'x4-조건충족(선언 없음)' if not names & set(x4_items) else 'x4-조건미충족'
+            extra.update({'bleed_fill': fill, 'size': {'w_mm': round(out_mm[0], 2), 'h_mm': round(out_mm[1], 2), 'scale': round(scale, 6)},
                      'out_trim_mm': [round(out_mm[0], 2), round(out_mm[1], 2)], 'page_mm': [round(v / MM, 2) for v in g['page']],
                      'pdfx': pdfx, 'output_intent': intent[0] if intent else None, 'flattened_ppi': flat, 'colors': cstats,
-                     'outside_mm': info.get('outside_mm'), 'psd_eff_ppi': round(eff, 1) if eff else None}
+                     'outside_mm': info.get('outside_mm'), 'psd_eff_ppi': round(eff, 1) if eff else None})
             if typ == 'psd':
                 extra.update({'isolation_blocked': info['blocked'], 'image_eff_ppi': img_eff, 'psd_mode': info.get('psd_mode'),
                               'psd_render': info.get('psd_render'), 'psd_issues': info.get('psd_issues'),
@@ -1772,6 +1954,8 @@ def main():
             extra['timings'] = st_
             if typ == 'ai':
                 extra.update({'text_boxes': info.get('text_boxes')})
+        except _PreviewDone:
+            final = None
         except RetryableError as e:
             err, retry, final = '%s: %s' % (type(e).__name__, e), True, None
         except MemoryError as e:
@@ -1782,6 +1966,17 @@ def main():
             final = None
         finally:
             signal.alarm(0)
+        if a.preview:
+            # 미리보기는 발급이 아니다: 결과 폴더·meta.json·PDF를 만들지 않고 결과 JSON만(발급 한도·보관과 무관)
+            secs = round(time.time() - t0, 2)
+            r_ = dict(pv) if (not err and status == 'preview') else {'kind': 'preview', 'preview_png': None, 'overlaps': [], 'checks': []}
+            r_.update({'job_id': jid, 'status': 'preview' if not err else 'fail', 'folder': None, 'pdf': None, 'meta': None,
+                       'error': err, 'retryable': retry, 'warnings': warns, 'seconds': secs, 'render_version': ds_config.RENDER_VERSION})
+            write_result(res_path, r_)
+            print('미리보기 %s: %s (%.1f초) -> %s' % (jid, r_['status'], secs, r_.get('preview_png')))
+            for it in r_.get('overlaps') or []: print('  [칸] %s %s: %s' % (it['name'], it['reason'], it.get('detail')))
+            if err: print('  [오류]', err)
+            sys.exit(0 if r_['status'] == 'preview' else 2)
         folder = os.path.abspath(os.path.join(a.out, now.strftime('%Y'), now.strftime('%m'), jid))
         os.makedirs(folder, exist_ok=True)
         sha, dst = None, None

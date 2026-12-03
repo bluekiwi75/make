@@ -11,10 +11,10 @@
 
   python3 -I tools/ds_config.py     # 현재 적용되는 값을 출력
 """
-import json, math, os, sys
+import hashlib, json, math, os, re, sys
 
 # 렌더 결과가 바뀌는 수정을 하면 올립니다. meta.json에 기록되어 어떤 코드로 만든 파일인지 추적합니다.
-RENDER_VERSION = '2026.12.3'
+RENDER_VERSION = '2026.12.4'
 
 # (기본값, 설명) — 설명은 README 표와 `ds_config.py` 출력에 씁니다.
 DEFAULTS = {
@@ -24,11 +24,17 @@ DEFAULTS = {
     'min_ppi': (250, '이미지 최소 해상도 ppi(미만이면 warn)'),
     'icc': (None, 'RGB->CMYK 변환과 출력 의도(OutputIntent)에 쓰는 CMYK ICC 파일 경로(D02). 없으면 렌더 실패(allow_no_icc 참조)'),
     'outline_text': (True, '글자 윤곽선화(D06). 끄면 글꼴 임베드 검사로 돌아감'),
-    'pdf_compat': ('1.3', 'Ghostscript 출력 PDF 버전. pdfx=x1a이면 1.3 또는 1.4만(1.3이면 투명도를 평탄화)'),
+    'pdf_compat': ('1.3', 'Ghostscript 출력 PDF 버전(pdfx=x1a일 때만 씀: 1.3 또는 1.4, 1.3이면 투명도를 평탄화). '
+                          'x4·auto는 이 값을 쓰지 않고 코드가 정함(투명도 유지 1.6, 평탄화 1.3, D26 5번)'),
     'gs_timeout': (300, 'Ghostscript 한 번 실행 제한 시간(초)'),
     # ---- 색·규격 (A05, A06; D01, D02, D07)
-    'pdfx': ('x1a', 'PDF/X 조건 자체 검사 수준: x1a(투명도·RGB 금지, D01) / x4 / none'),
+    'pdfx': ('x1a', 'PDF 규격(D26): x1a(투명도 평탄화, D01·임시 기본) / x4(투명도 유지, PDF 1.6) / '
+                    'auto(AI이고 출력 긴 변 large_long_mm 미만이면 투명도 유지, PSD·실사 출력은 평탄화) / none(검사 안 함)'),
+    'flatten_ppi_small': (1200, 'D26 3번: 출력 긴 변이 flatten_small_mm 이하인 소형 인쇄물의 평탄화 해상도 ppi'),
+    'flatten_small_mm': (300.0, 'D26 3번: 소형 평탄화 해상도(flatten_ppi_small)를 쓰는 출력 긴 변 mm(0이면 끔)'),
     'allow_no_icc': (False, 'ICC 없이 렌더 허용(시험 편의용, 기본 꺼짐). 켜면 Ghostscript 기본 변환 + OutputIntent 없음'),
+    'icc_sha256': (None, 'D29: DS_ICC 파일의 기대 SHA-256(소문자 16진 64자). 운영 필수. 다르면 렌더·작업기 시작 거부'),
+    'icc_dev': (False, 'D29 개발·시험 전용: DS_ICC_SHA256 없이 렌더 허용, Ghostscript 기본(Artifex) 프로파일 허용, DS_ALLOW_NO_ICC 허용'),
     'icc_name': (None, 'OutputIntent에 적을 프로파일 이름. 없으면 ICC 파일 안의 설명(desc)'),
     'icc_intent': ('relative', 'RGB->CMYK 렌더링 의도: perceptual / relative / saturation / absolute'),
     'icc_bpc': (True, 'RGB->CMYK 변환에 검정점 보정(BPC) 사용'),
@@ -60,6 +66,9 @@ DEFAULTS = {
     'psd_strip_rows': (512, 'PSD 직접 합성에서 한 번에 처리하는 행 수(작을수록 임시 메모리가 적음)'),
     'gs_image_bypass_px': (4_000_000, '이 화소 수 이상인 CMYK 그림(이미 최종 형식)은 Ghostscript를 거치지 않고 그대로 넣음(A34 속도). 0이면 끔'),
     'psd_image_max_ppi': (1200, '회원 그림을 PSD에 넣을 때 재단 크기 기준 이 ppi를 넘으면 줄임(해상도는 버리지 않되 지나친 크기만 줄임)'),
+    # ---- 인쇄 결과 미리보기 (A40, D30)
+    'preview_max_px': (1200, '미리보기 PNG 긴 변 최대 화소'),
+    'preview_watermark': ('DS 미리보기', '미리보기 PNG에 넣는 워터마크 글자(빈 값이면 없음)'),
     # ---- 렌더 격리·자원 한도 (A19)
     'render_timeout': (1800, '렌더 1건 전체 제한 시간(초). 넘으면 fail(재시도 대상)'),
     'render_max_mem_mb': (16384, '렌더 과정(자식 포함) 데이터 메모리 상한 MB(RLIMIT_DATA). 0이면 걸지 않음'),
@@ -120,7 +129,7 @@ def load(env=None):
         raise ConfigError('max_tac, min_ppi는 0보다 커야 합니다')
     if not (0 <= cfg['bleed_max_mm'] <= 10):
         raise ConfigError('bleed_max_mm은 0~10 사이여야 합니다')
-    choices = {'pdfx': ('x1a', 'x4', 'none'), 'icc_intent': ('perceptual', 'relative', 'saturation', 'absolute'),
+    choices = {'pdfx': ('x1a', 'x4', 'auto', 'none'), 'icc_intent': ('perceptual', 'relative', 'saturation', 'absolute'),
                'chromium_sandbox': ('auto', 'on', 'off'), 'pdf_compat': ('1.3', '1.4', '1.5', '1.6', '1.7'),
                'overlap_action': ('hold', 'warn', 'off'), 'unaligned_text': ('keep', 'exclude'),
                'ai_rgb_text': ('exclude', 'convert'), 'ai_rotated_text': ('exclude', 'allow')}
@@ -129,12 +138,18 @@ def load(env=None):
             raise ConfigError('설정 %s%s 값은 %s 중 하나여야 합니다' % (ENV_PREFIX, k.upper(), '/'.join(ok)))
     if cfg['pdfx'] == 'x1a' and cfg['pdf_compat'] not in ('1.3', '1.4'):
         raise ConfigError('pdfx=x1a에는 pdf_compat 1.3 또는 1.4만 쓸 수 있습니다')
-    for k in ('flatten_ppi', 'flatten_max_px', 'min_ppi_large', 'large_long_mm', 'page_max_mm', 'marks_line_pt',
+    if cfg['icc_sha256'] is not None:
+        cfg['icc_sha256'] = cfg['icc_sha256'].lower()
+        if not re.fullmatch(r'[0-9a-f]{64}', cfg['icc_sha256']):
+            raise ConfigError('설정 DS_ICC_SHA256은 SHA-256 16진 64자여야 합니다')
+    if cfg['allow_no_icc'] and not cfg['icc_dev']:
+        raise ConfigError('DS_ALLOW_NO_ICC는 시험 전용입니다: DS_ICC_DEV=1과 함께만 쓸 수 있습니다(D29)')
+    for k in ('flatten_ppi', 'flatten_ppi_small', 'preview_max_px', 'flatten_max_px', 'min_ppi_large', 'large_long_mm', 'page_max_mm', 'marks_line_pt',
               'marks_text_pt', 'render_timeout', 'max_output_mb', 'psd_check_px', 'psd_strip_rows', 'psd_image_max_ppi',
               'image_max_side'):
         if cfg[k] <= 0:
             raise ConfigError('%s는 0보다 커야 합니다' % k)
-    for k in ('black_4c_warn_pct', 'marks_slug_mm', 'marks_gap_mm', 'render_max_mem_mb', 'work_stale_hours', 'gs_image_bypass_px'):
+    for k in ('flatten_small_mm', 'black_4c_warn_pct', 'marks_slug_mm', 'marks_gap_mm', 'render_max_mem_mb', 'work_stale_hours', 'gs_image_bypass_px'):
         if cfg[k] < 0:
             raise ConfigError('%s는 0 이상이어야 합니다' % k)
     if not (-1 <= cfg['black_rgb_max'] <= 255) or not (10 <= cfg['text_min_scale_pct'] <= 100):
@@ -154,13 +169,46 @@ def print_profile(cfg=None):
 
 
 # meta.json의 profile에 print_profile과 함께 기록하는 색·규격·크기 값
-RENDER_PROFILE_KEYS = ('pdfx', 'allow_no_icc', 'icc_name', 'icc_intent', 'icc_bpc', 'flatten_ppi', 'black_rgb_max',
+RENDER_PROFILE_KEYS = ('pdfx', 'icc_sha256', 'icc_dev', 'allow_no_icc', 'icc_name', 'icc_intent', 'icc_bpc', 'flatten_ppi', 'black_rgb_max',
                        'black_4c_warn_pct', 'min_ppi_large', 'large_long_mm', 'page_max_mm')
 
 
 def render_profile(cfg=None):
     cfg = cfg or load()
     return dict(print_profile(cfg), **{k: cfg[k] for k in RENDER_PROFILE_KEYS})
+
+
+# Ghostscript에 딸린 프로파일(시험용): 설명이 'Artifex'로 시작하거나 이 폴더 안에 있음
+GS_ICC_DIRS = ('/usr/share/color/icc/ghostscript', '/usr/share/ghostscript')
+
+
+def is_dev_icc(path, desc=None, data=None):
+    """Ghostscript에 딸린 시험용 프로파일인가: 그 폴더 안이거나, 설명이 Artifex로 시작(설명을 모르면 파일 안의 'Artifex' 글자)"""
+    rp = os.path.realpath(path or '')
+    if any(rp.startswith(d + os.sep) for d in GS_ICC_DIRS):
+        return True
+    if desc is None and data is not None:
+        return b'Artifex' in data
+    return bool(desc) and desc.strip().lower().startswith('artifex')
+
+
+def icc_pin_problem(cfg, path, data, desc=None):
+    """D29 ICC 고정 검사. -> (파일 SHA-256, 문제 문장 또는 None). 렌더(render_job)와 작업기 시작 점검이 같이 쓴다.
+    - DS_ICC_SHA256이 있으면 파일 해시와 같아야 한다.
+    - 없으면 운영에서는 거부(개발·시험은 DS_ICC_DEV=1).
+    - Ghostscript 기본(Artifex) 프로파일은 DS_ICC_DEV=1일 때만(해시를 맞춰 두어도 운영에는 못 씀)."""
+    sha = hashlib.sha256(data).hexdigest()
+    if is_dev_icc(path, desc, data) and not cfg.get('icc_dev'):
+        return sha, ('DS_ICC가 Ghostscript 기본(시험용) 프로파일입니다: 개발·시험에서만 DS_ICC_DEV=1로 쓸 수 있습니다(D29)')
+    want = cfg.get('icc_sha256')
+    if want:
+        if want != sha:
+            return sha, 'DS_ICC 파일의 해시가 DS_ICC_SHA256과 다릅니다(파일 %s…, 설정 %s…) — 프로파일이 바뀌었는지 확인하세요(D29)' % (sha[:12], want[:12])
+        return sha, None
+    if not cfg.get('icc_dev'):
+        return sha, ('DS_ICC_SHA256이 설정되지 않았습니다: 운영에서는 ICC 해시 고정이 필수입니다(D29). '
+                     '이 파일의 해시는 %s — 맞는 파일인지 확인한 뒤 설정하세요(개발·시험은 DS_ICC_DEV=1)' % sha)
+    return sha, None
 
 
 def markdown_table():

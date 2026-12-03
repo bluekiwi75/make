@@ -22,7 +22,7 @@
   <span class="sp"></span>
   <span id="save-status" class="savestatus" data-state="local" role="status" aria-live="polite"></span>
   <button id="my-designs" type="button" hidden>내 디자인</button>
-  <button id="my-jobs" type="button" hidden title="이 브라우저에서 요청한 인쇄 파일 작업">내 작업함</button>
+  <button id="my-jobs" type="button" hidden title="내가 요청한 인쇄 파일 작업 (다른 기기에서 요청한 것 포함)">내 작업함</button>
   <select id="load-sample" class="samplesel" title="샘플 템플릿을 편집기로 가져옵니다" aria-label="샘플 가져오기"><option value="">샘플 가져오기 ▾</option></select>
   <button id="undo" type="button" title="실행 취소 (Ctrl+Z)">↶ 취소</button>
   <button id="redo" type="button" title="다시 실행 (Ctrl+Y)">↷ 다시</button>
@@ -166,9 +166,11 @@
 
 <dialog id="dlg-rights" class="dlg" aria-labelledby="dlg-rights-h">
   <h3 id="dlg-rights-h">그림을 올리기 전에</h3>
-  <p>고른 그림은 서버에 올라가 이 디자인과 인쇄 파일에 쓰입니다. JPG·PNG, 20MB 이하만 올릴 수 있습니다.</p>
+  <p>고른 그림은 서버에 올라가 내 디자인(템플릿 칸은 인쇄 파일)에 쓰입니다. JPG·PNG, <span id="rights-max">20MB</span> 이하만 올릴 수 있습니다.</p>
   <label class="chk"><input id="rights-check" type="checkbox"> 이 그림을 쓸 권리가 있습니다.</label>
-  <p class="mute small"><span class="tag">문구 사용자 확정 필요</span> 확인 문구와 책임 범위는 약관(B05) 확정 때 정해집니다.</p>
+  <p class="mute small"><span class="tag">문구 사용자 확정 필요</span> 확인 문구와 책임 범위는 약관(B05) 확정 때 정해집니다.
+    확인은 회원 계정에 한 번 기록되어 다른 기기에서도 다시 묻지 않습니다(문구가 바뀌면 다시 묻습니다). <span id="rights-ver"></span></p>
+  <p id="rights-msg" class="msg" role="alert"></p>
   <div class="dlg-btns">
     <button id="rights-no" type="button">취소</button>
     <button id="rights-yes" type="button" class="primary" disabled>확인하고 그림 고르기</button>
@@ -227,6 +229,7 @@
     <p id="job-state" class="job-state" role="status" aria-live="polite"></p>
     <p id="job-detail" class="job-detail"></p>
     <p id="job-note" class="mute small"></p>
+    <p id="job-poll" class="mute small" aria-hidden="true"></p>
     <div id="job-actions" class="dlg-btns"></div>
   </div>
   <div id="iss-stop" class="iss-pane" hidden>
@@ -244,6 +247,7 @@
   </div>
   <p id="jobs-msg" class="mute small"></p>
   <ul id="jobs-list" class="designs"></ul>
+  <div class="dlg-btns"><button id="jobs-more" type="button" hidden>더 보기</button></div>
 </dialog>
 
 <div id="toast" role="status" aria-live="polite"></div>

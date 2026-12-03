@@ -50,6 +50,7 @@ def pick(pg, name, mime, data, rights=True):
         assert pg.is_disabled('#rights-yes')
         pg.check('#rights-check')
         pg.click('#rights-yes')
+        pg.wait_for_function("!document.getElementById('dlg-rights').open", timeout=5000)   # 서버 기록(POST /api/rights) 뒤에 파일 고르기
     pg.set_input_files('#tpl-img', files=[{'name': name, 'mimeType': mime, 'buffer': data}])
 
 
@@ -163,15 +164,19 @@ def test_upload_image_slot(member, stub):
     assert not pg2.errors
 
 
-def test_free_mode_image_stays_local(member, stub):
-    """자유 모드의 그림 넣기는 지금처럼 브라우저 안에서만 (업로드 없음)"""
-    pg = member.page()
-    assert pg.evaluate('window.__ds.getMode()') == 'free'
-    pg.set_input_files('#img-file', files=[{'name': 'a.png', 'mimeType': 'image/png', 'buffer': png_bytes(120, 80)}])
-    pg.wait_for_timeout(1200)
-    assert pg.evaluate("window.__ds.canvas.getObjects().some(o => o.type === 'image' && o.getSrc().startsWith('data:'))")
-    assert asset_posts(stub) == []
-    assert not pg.is_visible('#issue')
+def test_free_mode_image_stays_local(browser, stub):
+    """자유 모드의 그림 넣기: 비로그인은 브라우저 안에서만(업로드 없음). 로그인 회원은 A41(test_editor_wave5.py)"""
+    c = Ctx(browser, stub, login=False, config=FAST)
+    try:
+        pg = c.page()
+        assert pg.evaluate('window.__ds.getMode()') == 'free'
+        pg.set_input_files('#img-file', files=[{'name': 'a.png', 'mimeType': 'image/png', 'buffer': png_bytes(120, 80)}])
+        pg.wait_for_timeout(1200)
+        assert pg.evaluate("window.__ds.canvas.getObjects().some(o => o.type === 'image' && o.getSrc().startsWith('data:'))")
+        assert asset_posts(stub) == [] and stub.calls() == []
+        assert not pg.is_visible('#issue')
+    finally:
+        c.close()
 
 
 # ------------------------------------------------------------------ A28

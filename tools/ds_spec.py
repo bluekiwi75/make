@@ -12,7 +12,7 @@
 
   python3 -I tools/ds_spec.py 명세.json 카탈로그.json     # 명세 하나를 검사해 정규화 결과를 출력
 """
-import datetime, json, math, os, re, secrets, shutil, stat, sys, unicodedata
+import datetime, hashlib, json, math, os, re, secrets, shutil, stat, sys, unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ds_config
@@ -226,7 +226,11 @@ def validate(spec, catalog, cfg=None):
             raise SpecError('편집할 수 없는 글자입니다: %s' % n[:40])
         if n in seen: raise SpecError('같은 글자를 두 번 편집했습니다: %s' % n[:40])
         seen.add(n)
-        nt.append({'name': n, 'text': clean_text(t['text'], cfg)})
+        tx = clean_text(t['text'], cfg)
+        mc = field_max_chars(entry, n)
+        if mc is not None and len(tx.replace('\n', '')) > mc:
+            raise SpecError('"%s" 칸은 %d자까지입니다' % (n[:40], mc))
+        nt.append({'name': n, 'text': tx})
 
     images = ed.get('images', [])
     if not isinstance(images, list): raise SpecError('그림 편집 형식 오류')
@@ -253,6 +257,24 @@ def validate(spec, catalog, cfg=None):
     if isinstance(db, bool) or not isinstance(db, (int, float)) or not (0 <= db <= cfg['bleed_max_mm']): db = 0
     out['print'], _ = print_options(spec.get('print', {}), cfg, strict=True, default_bleed=db)
     return out
+
+
+def field_max_chars(entry, name):
+    """카탈로그의 칸별 글자 수 한도(편집 칸 지정 도구 D31: text_fields.<이름>.max_chars). 없으면 None(전체 한도만)"""
+    tf = entry.get('text_fields') if isinstance(entry, dict) else None
+    f = tf.get(name) if isinstance(tf, dict) else None
+    mc = f.get('max_chars') if isinstance(f, dict) else None
+    return mc if isinstance(mc, int) and not isinstance(mc, bool) and mc > 0 else None
+
+
+SPEC_HASH_KEYS = ('spec_version', 'product_id', 'size', 'edits', 'print')
+
+
+def spec_hash(norm):
+    """정규화된 명세(validate 결과)의 SHA-256. 결과 그림에 영향을 주는 항목만(디자인 번호·약관 판 제외).
+    미리보기와 발급이 같은 편집 내용인지 대기열·작업기가 같은 방법으로 비교한다(D30)."""
+    d = {k: norm[k] for k in SPEC_HASH_KEYS if k in norm}
+    return hashlib.sha256(json.dumps(d, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf8')).hexdigest()
 
 
 # ------------------------------------------------------------ 2) 작업기: 그림 번호 -> 경로, 렌더 명세

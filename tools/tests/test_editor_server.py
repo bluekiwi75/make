@@ -232,16 +232,20 @@ def test_my_designs_list_rename_duplicate_delete_versions(member, stub):
 
 
 def test_free_mode_design_with_image_not_sent(member, stub):
-    """자유 모드에 브라우저 그림(data:)이 있으면 서버로 보내지 않고 이유를 보인다 (서버는 data: 거부, A22)"""
+    """자유 모드에 서버에 올릴 수 없는 브라우저 그림(GIF, D28)이 있으면 서버로 보내지 않고 이유를 보인다 (서버는 data: 거부, A22).
+    JPG·PNG는 A41로 올려서 저장한다(test_editor_wave5.py)."""
+    stub.rights_acked['draft-0'] = 1.0
     pg = member.page()
     pg.click('[data-add=rect]')
     wait_state(pg, 'saved', 9000)
     assert stub.saves()[-1][3]['doc']['mode'] == 'free'
     n = len(stub.saves())
-    pg.set_input_files('#img-file', files=[{'name': 'a.png', 'mimeType': 'image/png', 'buffer': png_bytes(50, 50)}])
+    gif = b'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;'
+    pg.set_input_files('#img-file', files=[{'name': 'a.gif', 'mimeType': 'image/gif', 'buffer': gif}])
     wait_state(pg, 'blocked', 9000)
     assert len(stub.saves()) == n
     assert '임시 보관' in pg.inner_text('#save-status')
+    assert '브라우저에만' in pg.inner_text('#notice')
 
 
 def test_logged_out_mid_session(member, stub):

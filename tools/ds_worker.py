@@ -27,6 +27,13 @@ catalog.json: 상품 번호 -> 원본 파일. 웹에서 온 요청은 파일 경
   DS_WORKER_NAME             생존 신호에 보낼 작업기 이름(기본: 호스트 이름)
   DS_WORKER_ASSET_DIR        (개발용) 회원 그림이 미리 놓인 로컬 폴더. 주면 대기열에서 받지 않고 이 폴더에서 가져온다
   DS_IMAGE_MAX_SIDE          회원 그림 긴 변 최대(px, 기본 10000). 파일 크기·화소 수는 ds_config(DS_IMAGE_MAX_BYTES/PIXELS)
+  DS_WORKER_CRASH_MAX        렌더가 결과 파일 없이 죽은(메모리 부족 가능) 횟수가 이만큼이면 재시도를 멈추고 보류로 보고(기본 2)
+  DS_WORKER_PREVIEW_TIMEOUT  미리보기(kind "preview") 렌더 1회 제한(초, 기본 120)
+  DS_WORKER_PREVIEW_RETRIES  미리보기 일시적 실패의 즉시 재시도 횟수(기본 1, 기다리지 않음)
+
+미리보기(A40, D30): 대기열이 claim 응답에 "kind":"preview"를 주면 같은 검증·렌더 명세로 render_job.py --preview를 돌려
+  PNG(긴 변 1200px 이하)와 칸별 문제 좌표를 만든 뒤 POST /api/worker/<id>/preview_meta(JSON) → PUT /api/worker/<id>/preview(PNG)로
+  올린다. PDF는 만들지도 보관하지도 않는다. 계약은 docs/notes/wave5-R.md.
 
 회원 그림(A21): edits.images[{name, asset_id}]의 그림은 GET /api/worker/assets/<asset_id>(작업기 토큰)로 작업 임시 폴더
   안에 받는다 → 크기 한도·X-Content-SHA256·머리 바이트(PNG/JPEG)와 Content-Type 일치 확인 → ds_spec.resolve_asset으로
@@ -58,8 +65,9 @@ import ds_spec        # noqa: E402  (편집 명세 검증, 렌더 명세 변환)
 import make_catalog   # noqa: E402  (source_of: 옛·새 카탈로그 형식)
 
 MARKER = '.ds_endprintfile'          # ds_cleanup.py가 확인하는 표식 파일
-CLAIM_KEYS = {'id', 'kind', 'reissue', 'sha256', 'issue_id', 'reissue_req'}   # 대기열 claim 응답에서 명세 밖에 허용하는 항목
-CLAIM_FEATURES = ['reissue_req']     # claim 때 알리는 기능: 재발급 요청마다 다른 일련번호를 받는다
+CLAIM_KEYS = {'id', 'kind', 'reissue', 'sha256', 'issue_id', 'reissue_req', 'spec_sha256'}   # 대기열 claim 응답에서 명세 밖에 허용하는 항목
+CLAIM_FEATURES = ['reissue_req', 'preview']     # claim 때 알리는 기능: 재발급 요청 일련번호, 미리보기 작업(kind "preview")
+PREVIEW_MAX_BYTES = 20 * 1024 * 1024             # 미리보기 PNG 상한(긴 변 1200px라 보통 1MB 안쪽)
 SHA_RE = re.compile(r'[0-9a-f]{64}')
 NET_ERRORS = (OSError, http.client.HTTPException)   # urllib.error.URLError, 시간 초과, 연결 끊김 포함
 CHUNK = 1 << 20
@@ -78,6 +86,13 @@ class Transient(Exception):
     def __init__(self, msg, keep_pdf=True):
         super().__init__(msg)
         self.keep_pdf = keep_pdf
+
+
+class Crash(Transient):
+    """렌더 과정이 결과 파일 없이 끝남(신호로 죽음 등). 커널 OOM·systemd MemoryMax의 SIGKILL이면 render_job이 스스로 기록할 수 없다.
+    같은 작업은 다시 해도 같을 가능성이 커서 DS_WORKER_CRASH_MAX번째에는 재시도를 멈추고 보류(운영자 확인)로 보고한다."""
+    def __init__(self, msg):
+        super().__init__(msg, keep_pdf=False)
 
 
 class LeaseLost(Exception):
@@ -111,8 +126,19 @@ def check_render_env(env=None):
         if head[16:20] != b'CMYK':
             raise SystemExit('DS_ICC 가 CMYK 프로파일이 아닙니다(색 공간 %r): %s — 인쇄소 CMYK 출력 프로파일을 주세요'
                              % (head[16:20].decode('latin1').strip(), icc))
+        # D29(A38): 해시 고정. 다르거나, 운영인데 고정이 없거나, 시험용(Ghostscript) 프로파일이면 작업을 가져가지 않는다
+        try:
+            with open(icc, 'rb') as f:
+                data = f.read()
+        except OSError as e:
+            raise SystemExit('DS_ICC 파일을 읽지 못했습니다: %s (%s)' % (icc, type(e).__name__))
+        sha, prob = ds_config.icc_pin_problem(cfg, icc, data)
+        if prob:
+            raise SystemExit(prob + ' — 고칠 때까지 작업기를 시작하지 않습니다')
+        if not cfg.get('icc_sha256'):
+            warns.append('경고: DS_ICC_DEV=1(개발·시험)로 ICC 해시 고정 없이 렌더합니다(파일 해시 %s) — 운영에서는 DS_ICC_SHA256을 설정하세요' % sha)
     elif cfg.get('pdfx') != 'none':
-        if cfg.get('allow_no_icc'):
+        if cfg.get('allow_no_icc'):         # ds_config가 DS_ICC_DEV=1 없이는 거부한다(D29 5번)
             warns.append('경고: DS_ICC 없이 DS_ALLOW_NO_ICC=1(시험용)로 렌더합니다 — 출력 의도 없음, 운영에서는 쓰지 마세요')
         else:
             raise SystemExit('DS_ICC 가 설정되지 않았습니다. render_job.py는 CMYK ICC(D02) 없이는 모든 작업을 실패시킵니다. '
@@ -226,10 +252,12 @@ class Ledger:
             atomic_json(self.path, self.d)
             return dict(e)
 
-    def fail_once(self, jid, msg, keep_pdf=True):
+    def fail_once(self, jid, msg, keep_pdf=True, crash=False):
         with self.lock:
             e = self.d.setdefault(jid, {'attempts': 0, 'errors': []})
             e['attempts'] = int(e.get('attempts', 0)) + 1
+            if crash:
+                e['crashes'] = int(e.get('crashes', 0)) + 1
             e['errors'] = (list(e.get('errors') or []) + [public_error(msg, 200)])[-5:]
             if not keep_pdf:
                 e.pop('folder', None); e.pop('sha256', None)
@@ -306,6 +334,9 @@ class Worker:
             self.log('경고: 작업기 렌더 제한(%gs)이 렌더 자체 상한 DS_RENDER_TIMEOUT(%gs) 이하입니다. 렌더가 결과 파일을 남기기 전에 '
                      '강제 종료될 수 있습니다(%gs 이상 권장)' % (self.render_timeout, self.render_limit, self.render_limit + RENDER_GRACE_SEC))
         self.delays = _env_delays('DS_WORKER_RETRY_DELAYS', (60, 300, 900))
+        self.crash_max = int(_env_num('DS_WORKER_CRASH_MAX', 2, int, 1))
+        self.preview_timeout = _env_num('DS_WORKER_PREVIEW_TIMEOUT', 120.0, float, 1)
+        self.preview_retries = int(_env_num('DS_WORKER_PREVIEW_RETRIES', 1, int, 0))
         self.max_backoff = _env_num('DS_WORKER_MAX_BACKOFF', 60.0, float, 0.01)
         # 대기열은 이름을 출력할 수 있는 ASCII 64자로만 받는다(그 밖의 글자는 _로)
         self.name = re.sub(r'[^\x21-\x7e]', '_', os.environ.get('DS_WORKER_NAME') or socket.gethostname() or 'ds-worker')[:64]
@@ -489,6 +520,8 @@ class Worker:
         if not isinstance(jid, str) or not ds_spec.SAFE_JOB_ID_RE.fullmatch(jid):
             self.log('  작업 번호 형식 오류로 처리하지 않음: %r' % (str(jid)[:40],))
             return 'failed'
+        if job.get('kind') == 'preview':
+            return self.process_preview(job, jid)
         max_fail = 1 + len(self.delays)
         # 시도 기록 열쇠: 재발급은 차수마다 따로 센다(앞선 재발급의 실패 기록이 다음 재발급을 막지 않게)
         key = jid if job.get('kind') != 'reissue' else '%s-R%s' % (jid, str(job.get('reissue'))[:8])
@@ -526,6 +559,15 @@ class Worker:
                     n = self.ledger.fail_once(key, '점유를 잃음(다른 작업기로 넘어감)')
                     self.log('  점유를 잃었습니다 %s (시도 %d/%d)' % (jid, n, max_fail))
                     return 'lost'
+                except Crash as e:
+                    n = self.ledger.fail_once(key, str(e), keep_pdf=False, crash=True)
+                    crashes = int(self.ledger.get(key).get('crashes', 0))
+                    self.log('  렌더 비정상 종료 %s (시도 %d/%d, 비정상 종료 %d/%d): %s' % (jid, n, max_fail, crashes, self.crash_max,
+                                                                         public_error(e, 150)))
+                    if crashes >= self.crash_max:
+                        # 메모리 부족으로 죽는 작업은 다시 해도 같을 가능성이 크다: 재시도 대기를 다 쓰지 않고 운영자 확인(보류)으로
+                        return self.final_fail(jid, '렌더 과정이 결과 없이 %d회 비정상 종료(메모리 부족 가능) — 운영자 확인 필요: %s'
+                                               % (crashes, public_error(e, 150)), hold=True, key=key)
                 except Transient as e:
                     n = self.ledger.fail_once(key, str(e), keep_pdf=e.keep_pdf)
                     self.log('  일시적 실패 %s (시도 %d/%d): %s' % (jid, n, max_fail, public_error(e, 150)))
@@ -545,6 +587,108 @@ class Worker:
                     return 'lost'
         finally:
             hb.stop()
+
+    # ---- 미리보기(A40, D30): PNG만 만들어 올린다. PDF·결과 폴더·발급 기록 없음
+    def process_preview(self, job, jid):
+        """미리보기 1건. 반환: 'preview' | 'failed' | 'lost'. 일시적 실패는 기다리지 않고 DS_WORKER_PREVIEW_RETRIES번 다시 한다
+        (회원이 화면에서 기다리므로 발급 작업의 1·5·15분 재시도는 쓰지 않는다). 재시도 없는 실패(명세 오류 등)는 바로 보고."""
+        hb = Heartbeat(self, jid)
+        if self.heartbeat([jid]) == 'lost':
+            return 'lost'
+        if self.hb_supported is not False:
+            hb.start()
+        last = None
+        try:
+            for i in range(1 + self.preview_retries):
+                try:
+                    self.preview_once(job, jid, hb)
+                    return 'preview'
+                except Permanent as e:
+                    self.report_fail(jid, '미리보기 실패: %s' % e)
+                    return 'failed'
+                except LeaseLost:
+                    return 'lost'
+                except Transient as e:          # Crash 포함
+                    last = e
+                    self.log('  미리보기 일시적 실패 %s (%d/%d): %s' % (jid, i + 1, 1 + self.preview_retries, public_error(e, 150)))
+                except Exception as e:
+                    last = e
+                    self.log('  미리보기 작업기 내부 오류 %s: %r' % (jid, e))
+            self.report_fail(jid, '미리보기 실패: %s' % public_error(last if isinstance(last, Transient) else
+                                                                  '작업기 내부 오류: %s' % type(last).__name__))
+            return 'failed'
+        finally:
+            hb.stop()
+
+    def preview_once(self, job, jid, hb):
+        caps = self.render_caps()
+        if not caps['result_json']:
+            raise Permanent('이 render_job.py는 미리보기를 지원하지 않습니다')
+        work = tempfile.mkdtemp(prefix='dsw_', dir=self.tmp_dir)
+        try:
+            pj = {k: v for k, v in job.items() if k != 'spec_sha256'}
+            pj['kind'] = 'new'                              # 검증은 발급과 똑같이(build_render_job)
+            rj = self.build_render_job(pj, jid, work, hb)
+            spec_sha = ds_spec.spec_hash(ds_spec.validate({k: job[k] for k in ds_spec.TOP_KEYS if k in job}, self.catalog()))
+            want = job.get('spec_sha256')
+            if want is not None and want != spec_sha:
+                # 대기열이 계산한 명세 해시와 다르면(정규화 차이) 올리지 않는다: 미리보기와 발급이 같은 내용이어야 함(D30)
+                raise Permanent('명세 해시가 대기열과 다릅니다')
+            jp = os.path.join(work, 'job.json')
+            with open(jp, 'w', encoding='utf8') as f:
+                json.dump(rj, f, ensure_ascii=False)
+            pv, res_path = os.path.join(work, 'pv'), os.path.join(work, 'result.json')
+            cmd = [sys.executable, '-I', self.render_prog, jp, '--preview', '--out', pv, '--result-json', res_path]
+            if caps['work']:
+                rw = os.path.join(work, 'render')
+                os.makedirs(rw)
+                cmd += ['--work', rw]
+            rc, text = self.run_render(cmd, os.path.join(work, 'render.log'), hb, min(self.preview_timeout, self.effective_timeout()))
+            res = self.read_result_file(res_path, text, rc)
+            if res.get('status') != 'preview':
+                err = str(res.get('error') or '미리보기 렌더 실패')
+                if res.get('retryable') is True:
+                    raise Transient(err, keep_pdf=False)
+                raise Permanent(err)
+            png = res.get('preview_png')
+            if not isinstance(png, str) or not inside(png, pv) or os.path.islink(png) or not os.path.isfile(png):
+                raise Permanent('미리보기 그림 경로가 올바르지 않습니다')
+            size = os.path.getsize(png)
+            with open(png, 'rb') as f:
+                head = f.read(8)
+            if head != ds_spec.PNG_MAGIC or not (0 < size <= PREVIEW_MAX_BYTES):
+                raise Permanent('미리보기 그림 형식 오류')
+            sha = sha256_file(png)
+            meta = preview_meta(res, sha, spec_sha)
+            if hb.lost.is_set():
+                raise LeaseLost()
+            try:
+                st, body = self.post_json(['api', 'worker', jid, 'preview_meta'], meta)
+            except NET_ERRORS as e:
+                raise Transient('미리보기 정보 전송 끊김: %s' % type(e).__name__)
+            self.preview_status(st, body, '미리보기 정보')
+            headers = dict(self.auth, **{'Content-Type': 'image/png', 'Content-Length': str(size), 'X-Content-SHA256': sha})
+            try:
+                with open(png, 'rb') as f:
+                    st, body = call(self.url('api', 'worker', jid, 'preview'), 'PUT', LeaseGuard(f, hb), headers, timeout=60)
+            except NET_ERRORS as e:
+                raise Transient('미리보기 올리기 끊김: %s' % type(e).__name__)
+            self.preview_status(st, body, '미리보기 그림')
+            self.log('  미리보기 %s: %dx%d, 칸 문제 %d개, %.1f초' % (jid, res.get('png_w') or 0, res.get('png_h') or 0,
+                                                            len(meta['overlaps']), float(res.get('seconds') or 0)))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def preview_status(self, st, body, what):
+        if st == 200:
+            return
+        if st == 409:
+            raise LeaseLost()                 # 점유가 풀림(회원이 새 미리보기를 요청해 이 건이 버려진 경우 포함)
+        if st in (404, 405, 501):
+            raise Permanent('대기열이 %s 받기를 지원하지 않습니다(%d)' % (what, st))
+        if st in (400, 411, 413):
+            raise Permanent('대기열이 %s을 거절함(%d): %s' % (what, st, public_error(body[:100].decode('utf8', 'replace'))))
+        raise Transient('%s 응답 %d' % (what, st))
 
     def attempt(self, job, jid, hb, key=None):
         key = key or jid
@@ -599,7 +743,7 @@ class Worker:
             rj = ds_spec.to_render_job(norm, cat, jid, assets=lambda a: self.asset_path(a, work, hb))
         except ds_spec.SpecError as e:
             raise Permanent('명세 오류: %s' % e)
-        rj['source'] = {'type': typ, 'path': path}
+        rj['source'] = source_extras(entry, {'type': typ, 'path': path})
         return rj
 
     # ---- 회원 그림 (A21)
@@ -773,42 +917,48 @@ class Worker:
             if caps['result_json']:
                 cmd += ['--result-json', res_path]
             log_path = os.path.join(work, 'render.log')
-            timeout = self.effective_timeout()
-            with open(log_path, 'wb') as logf:
-                p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
-                t0, why = time.monotonic(), None
-                while True:
-                    try:
-                        p.wait(timeout=0.2)
-                        break
-                    except subprocess.TimeoutExpired:
-                        pass
-                    if hb.lost.is_set():
-                        why = 'lost'
-                    elif time.monotonic() - t0 > timeout:
-                        why = 'timeout'
-                    if why:
-                        kill_tree(p)
-                        break
-            if not why:
-                kill_group(p.pid)       # 렌더가 끝났는데 남은 자식(Ghostscript 등)이 있으면 정리
-            if why == 'lost':
-                raise LeaseLost()
-            if why == 'timeout':
-                raise Transient('렌더 시간 초과(%d초)' % timeout, keep_pdf=False)
-            if p.returncode < 0:
-                raise Transient('렌더가 비정상 종료됨(신호 %d, 메모리 부족 등)' % -p.returncode, keep_pdf=False)
-            with open(log_path, 'rb') as f:
-                text = f.read().decode('utf8', 'replace')
+            rc, text = self.run_render(cmd, log_path, hb, self.effective_timeout())
             if caps['result_json']:
-                res = self.read_result_file(res_path, text)
+                res = self.read_result_file(res_path, text, rc)
             else:
+                if rc < 0:
+                    raise Crash('렌더 과정 비정상 종료(메모리 부족 가능): 신호 %d' % -rc)
                 res = self.read_result_stdout(text)
             return self.check_result(res, jid)
         finally:
             shutil.rmtree(work, ignore_errors=True)      # W3: 회원 글자가 든 job.json 포함
 
-    def read_result_file(self, path, text):
+    def run_render(self, cmd, log_path, hb, timeout):
+        """render_job.py 실행(자기 프로세스 그룹). 점유를 잃으면·시간을 넘으면 자식까지 끝낸다. -> (종료 코드, 출력)"""
+        with open(log_path, 'wb') as logf:
+            p = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+            t0, why = time.monotonic(), None
+            while True:
+                try:
+                    p.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if hb is not None and hb.lost.is_set():
+                    why = 'lost'
+                elif time.monotonic() - t0 > timeout:
+                    why = 'timeout'
+                if why:
+                    kill_tree(p)
+                    break
+        if not why:
+            kill_group(p.pid)       # 렌더가 끝났는데 남은 자식(Ghostscript 등)이 있으면 정리
+        if why == 'lost':
+            raise LeaseLost()
+        if why == 'timeout':
+            raise Transient('렌더 시간 초과(%d초)' % timeout, keep_pdf=False)
+        with open(log_path, 'rb') as f:
+            text = f.read().decode('utf8', 'replace')
+        return p.returncode, text
+
+    def read_result_file(self, path, text, rc=None):
+        """render_job은 실패해도 결과 파일을 남긴다. 결과 파일 없이 끝났다면 바깥에서 죽은 것(커널 OOM·systemd MemoryMax의
+        SIGKILL, 상한 아래 라이브러리 초기화 실패 등): '비정상 종료(메모리 부족 가능)'로 기록한다(Crash)."""
         try:
             with open(path, encoding='utf8') as f:
                 res = json.load(f)
@@ -816,7 +966,8 @@ class Worker:
                 raise ValueError
             return res
         except (OSError, ValueError):
-            raise Transient('렌더 결과 파일이 없습니다: ' + public_error(text[-200:]), keep_pdf=False)
+            how = ('신호 %d' % -rc) if isinstance(rc, int) and rc < 0 else ('종료 코드 %s' % rc)
+            raise Crash('렌더 과정 비정상 종료(메모리 부족 가능): %s, 결과 파일 없음 %s' % (how, public_error(text[-150:])))
 
     def read_result_stdout(self, text):
         """호환 경로: 옛 render_job의 '작업 … -> 폴더' 문장"""
@@ -1027,6 +1178,47 @@ class Worker:
             self.heartbeat([])
         if now - self._last_stale >= 3600:
             self.clean_stale_work()
+
+
+def preview_meta(res, sha, spec_sha):
+    """render_job --preview 결과 -> 대기열에 보낼 정보(로컬 경로 없음). 계약: docs/notes/wave5-R.md"""
+    def box(v):
+        return [round(float(x), 1) for x in v][:4] if isinstance(v, list) and len(v) == 4 else None
+    ov = []
+    for o in (res.get('overlaps') or [])[:50]:
+        if not isinstance(o, dict):
+            continue
+        d = {'name': str(o.get('name'))[:100], 'reason': str(o.get('reason'))[:20], 'detail': public_error(o.get('detail') or '', 200),
+             'box_px': box(o.get('box_px')), 'box_mm': box(o.get('box_mm'))}
+        if o.get('other'):
+            d.update(other=str(o['other'])[:100], other_box_px=box(o.get('other_box_px')), other_box_mm=box(o.get('other_box_mm')))
+        if isinstance(o.get('pct'), (int, float)):
+            d['pct'] = round(float(o['pct']), 1)
+        ov.append(d)
+    fields = {str(n)[:100]: {'box_px': box(f.get('box_px')), 'box_mm': box(f.get('box_mm'))}
+              for n, f in list((res.get('fields') or {}).items())[:100] if isinstance(f, dict)}
+    return {'sha256': sha, 'spec_sha256': spec_sha, 'png_w': res.get('png_w'), 'png_h': res.get('png_h'), 'dpi': res.get('dpi'),
+            'page_mm': res.get('page_mm'), 'out_trim_mm': res.get('out_trim_mm'), 'trim_px': box(res.get('trim_px')),
+            'fields': fields, 'overlaps': ov,
+            'blocking': [public_error(b, 200) for b in (res.get('blocking') or [])[:20]],
+            'warnings': [public_error(w, 200) for w in (res.get('warnings') or [])[:20]],
+            'render_version': res.get('render_version'), 'seconds': res.get('seconds')}
+
+
+def source_extras(entry, src):
+    """카탈로그(로컬)의 상품별 렌더 정보를 렌더 명세 source로 넘긴다: render(PSD 판정, A35), text_align(편집 칸 지정 도구의
+    칸별 정렬, D31), pdfx(상품별 규격 덮어쓰기, D26). 형식이 틀린 값은 넘기지 않는다(render_job이 기본값을 쓴다)."""
+    src = dict(src)
+    if src.get('type') == 'psd' and entry.get('render') in ('layers', 'flat', 'disabled'):
+        src['render'] = entry['render']
+    ta = entry.get('text_align')
+    if isinstance(ta, dict):
+        ta = {n: a for n, a in ta.items() if isinstance(n, str) and a in ('left', 'center', 'right')}
+        if ta:
+            src['text_align'] = ta
+    if entry.get('pdfx') in ('x1a', 'x4', 'auto'):
+        src['pdfx'] = entry['pdfx']
+    return src
 
 
 def is_transient_error(err):

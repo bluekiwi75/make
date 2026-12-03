@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """디스(DS) 카탈로그 생성기 (PLAN A11): ds_batch 결과에서 상품 카탈로그를 만든다.
 
-  python3 -I tools/make_catalog.py 결과폴더 --db ds.sqlite [--map 대응.csv] [--dest 출력폴더]
+  python3 -I tools/make_catalog.py 결과폴더 --db ds.sqlite [--map 대응.csv] [--dest 출력폴더] [--editable editable.json]
 
 입력
   - ds.sqlite: ds_batch.py scan/run이 만든 DB (상태, 실태 정보)
@@ -22,6 +22,9 @@
     글자 색을 못 읽은 글자·경로 위 글자(edit_block)와 D31의 RGB·회전 글자(DS_AI_RGB_TEXT·DS_AI_ROTATED_TEXT=exclude, 기본)는 뺀다. 정렬을 못 읽은 AI 글자는 DS_UNALIGNED_TEXT=exclude일 때 뺀다.
   - render(로컬 catalog.json만, PSD): layers / flat(반영 못 하는 PSD 요소가 있어 저장된 합성 그림만 씀, editable 비움).
     disabled(색 모드·합성 그림 없음)는 카탈로그에서 빼고 issues에 남긴다(A35).
+  - --editable(승인제, D31·A39): 편집 칸 지정 도구(ds_editable.py)에서 승인이 유효한 상품만 editable.texts를 공개하고
+    공개본에 template("approved"|"pending")과 text_fields({칸: {align, max_chars}})를 더한다. 로컬 catalog.json에는
+    text_align({칸: 정렬})도 넣어 작업기가 렌더 명세 source.text_align으로 넘긴다. 승인 전·무효인 상품은 편집 칸(글자·그림)을 비운다.
   - bleed_default_mm: 분류별 기본값(아래 BLEED_DEFAULT_MM, 잠정 결정). 분류를 모르면 0.
   - sizes_mm: 규격 목록이 없으므로 원본 크기 하나(D12).
 원본 파일은 열지 않는다(DB와 결과폴더만 읽음).
@@ -34,6 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 BLEED_DEFAULT_MM = {'small': 1, 'sheet': 3, 'large': 0, 'unknown': 0}
 RATIO_TOL = 0.02          # AI·PSD 비율 일치 허용 차이(ds_batch report와 같은 기준)
 PUBLIC_KEYS = ('trim_mm', 'category', 'bleed_default_mm', 'sizes_mm', 'editable', 'layers_id')
+APPROVAL_KEYS = ('template', 'text_fields')   # 승인제(--editable)일 때만: template approved|pending, text_fields {칸: {align, max_chars}}
 USABLE = ('ok', 'partial')
 _CFG = {}
 UNALIGNED = 'keep'        # 정렬을 못 읽은 AI 글자: keep(편집 허용, 왼쪽 정렬로 그림) / exclude(편집 목록에서 뺌). ds_config.unaligned_text
@@ -113,8 +117,10 @@ def _trim(f):
     return [round(px[0] / ppi * 25.4, 1), round(px[1] / ppi * 25.4, 1)], px[0] / max(px[1], 1), note
 
 
-def build(con, out, mapping=None, ratio_tol=RATIO_TOL, unaligned=None, cfg=None):
-    """반환: (catalog, public, issues[[종류, 상품번호, 경로, 내용]], stats)"""
+def build(con, out, mapping=None, ratio_tol=RATIO_TOL, unaligned=None, cfg=None, editable=None):
+    """반환: (catalog, public, issues[[종류, 상품번호, 경로, 내용]], stats)
+    editable: 편집 칸 지정 도구(ds_editable.py)의 editable.json 내용. 주면 승인제(D31): 승인이 유효한 상품만 편집 칸을 공개하고
+    (칸별 정렬·글자 수 한도 = text_fields, 로컬 text_align), 나머지는 편집 칸을 비우고 template=pending."""
     mapping = mapping or {}
     ua = unaligned or UNALIGNED
     ld = lambda x: (json.loads(x) if x else None) or None
@@ -131,7 +137,13 @@ def build(con, out, mapping=None, ratio_tol=RATIO_TOL, unaligned=None, cfg=None)
         if cat: p['cats'].add(cat)
         p['files'].setdefault(ext, []).append({'path': path, 'ext': ext, 'status': status, 'oid': oid, 'hdr': ld(hdr), 'meta': ld(meta)})
 
-    cat_out, pub, st = {}, {}, {'products': len(prods), 'catalog': 0, 'no_source': 0, 'not_converted': 0, 'dup_names': 0, 'disabled': 0}
+    cat_out, pub, st = {}, {}, {'products': len(prods), 'catalog': 0, 'no_source': 0, 'not_converted': 0, 'dup_names': 0, 'disabled': 0,
+                                'approved': 0, 'pending': 0}
+    approval = editable                     # 아래 반복의 지역 변수 editable(자동 목록)과 겹치지 않게
+    if approval is not None:
+        import ds_editable
+        eprods = approval.get('products') if isinstance(approval, dict) else None
+        if not isinstance(eprods, dict): raise ValueError('편집 칸 파일 형식 오류')
     for pid in sorted(prods):
         p = prods[pid]; pick = {}
         for ext, fs in p['files'].items():
@@ -216,10 +228,33 @@ def build(con, out, mapping=None, ratio_tol=RATIO_TOL, unaligned=None, cfg=None)
                  'sizes_mm': [trim], 'editable': editable, 'layers_id': f['oid']}
         if render: entry['render'] = render                 # 로컬 전용: 작업기가 job source.render로 넘긴다
         if unaligned: entry['align_unknown'] = unaligned
+        keys = PUBLIC_KEYS
+        if approval is not None:                            # 승인제(D31, A39)
+            keys = PUBLIC_KEYS + APPROVAL_KEYS
+            fields = ds_editable.fields_from_layers((lay or {}).get('layers'), prim, render, cfg or _CFG)
+            ep = eprods.get(pid)
+            ok = ds_editable.published(ep, ds_editable.fingerprint(prim, fields), cfg or _CFG) if lay is not None else None
+            if ok:
+                names_ok, opts = ok
+                entry['editable'] = {'texts': list(names_ok), 'images': editable_imgs(entry)}
+                entry['text_fields'] = opts
+                al = {n: o['align'] for n, o in opts.items() if o.get('align')}
+                if al: entry['text_align'] = al            # 로컬 전용: 작업기가 job source.text_align으로 넘긴다
+                entry['template'] = 'approved'; st['approved'] += 1
+            else:
+                why = '승인 무효(승인 뒤 바뀜 — ds_editable.py check)' if isinstance(ep, dict) and ep.get('approved') else '승인 전'
+                issues.append(['템플릿 미승인', pid, f['path'], '%s — 편집 칸을 공개하지 않음(준비 중)' % why])
+                entry['editable'] = {'texts': [], 'images': []}
+                entry['text_fields'] = {}
+                entry['template'] = 'pending'; st['pending'] += 1
         cat_out[pid] = entry
-        pub[pid] = {k: entry[k] for k in PUBLIC_KEYS}
+        pub[pid] = {k: entry[k] for k in keys}
     st['catalog'] = len(cat_out)
     return cat_out, pub, issues, st
+
+
+def editable_imgs(entry):
+    return list((entry.get('editable') or {}).get('images') or [])
 
 
 def leak_check(public, roots):
@@ -269,11 +304,21 @@ def main():
     ap.add_argument('--map', help='대응 CSV: 경로,상품번호[,분류]')
     ap.add_argument('--dest', help='출력 폴더(기본: 결과 폴더)')
     ap.add_argument('--ratio-tol', type=float, default=RATIO_TOL)
+    ap.add_argument('--editable', help='편집 칸 지정 도구(ds_editable.py)의 editable.json. 주면 승인한 상품만 편집 칸 공개(D31)')
     a = ap.parse_args()
     if not os.path.exists(a.db): sys.exit('DB가 없습니다: %s (먼저 ds_batch.py scan/run)' % a.db)
     con = sqlite3.connect('file:%s?mode=ro' % a.db, uri=True)
     mapping = read_map(a.map) if a.map else {}
-    cat, pub, issues, st = build(con, a.out, mapping, a.ratio_tol)
+    ed = None
+    if a.editable:
+        import ds_editable
+        try:
+            ed = ds_editable.load(a.editable, must_exist=True)
+        except ds_editable.EditableError as e:
+            sys.exit('편집 칸 파일: %s' % e)
+    else:
+        print('알림: --editable 없이 자동 목록을 그대로 공개합니다(D31 승인제 꺼짐)')
+    cat, pub, issues, st = build(con, a.out, mapping, a.ratio_tol, editable=ed)
     roots = src_roots(con)
     scrub(pub, roots, issues)
     bad = leak_check(pub, roots)
@@ -290,6 +335,8 @@ def main():
     for i in issues: kinds[i[0]] = kinds.get(i[0], 0) + 1
     print('상품 %d개 중 카탈로그 %d개 (미변환 %d, 쓸 원본 없음 %d, 자동 렌더 불가 %d), 이름 중복으로 뺀 레이어 %d' %
           (st['products'], st['catalog'], st['not_converted'], st['no_source'], st['disabled'], st['dup_names']))
+    if ed is not None:
+        print('승인제: 편집 칸 공개 %d개, 준비 중 %d개' % (st['approved'], st['pending']))
     print('문제 목록: %s' % (', '.join('%s %d' % kv for kv in sorted(kinds.items())) or '없음'))
     print('출력:', os.path.join(dest, 'catalog.json'), '(로컬 전용) /', os.path.join(dest, 'catalog_public.json'), '(웹 공개용) /',
           os.path.join(dest, 'catalog_issues.csv'))

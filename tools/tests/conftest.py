@@ -20,8 +20,10 @@ import make_fixtures  # noqa: E402
 # A06: 렌더는 ICC 설정이 없으면 실패한다. 시험은 Ghostscript에 딸린 기본 CMYK 프로파일을 쓴다(저장소에 ICC를 넣지 않음).
 # 시험 중 실행되는 모든 render_job.py(작업기 시험 포함)가 물려받도록 환경변수에 기본값을 둔다.
 GS_CMYK_ICC = '/usr/share/color/icc/ghostscript/default_cmyk.icc'
+# D29(A38): 시험 프로파일(Ghostscript 기본, 해시 고정 없음)은 개발·시험 표시(DS_ICC_DEV=1)가 있어야만 렌더·작업기가 받는다.
+os.environ.setdefault('DS_ICC_DEV', '1')
 if os.path.exists(GS_CMYK_ICC):
-    os.environ.setdefault('DS_ICC', GS_CMYK_ICC)
+    os.environ.setdefault("DS_ICC", GS_CMYK_ICC)
 else:
     os.environ.setdefault('DS_ALLOW_NO_ICC', '1')
 

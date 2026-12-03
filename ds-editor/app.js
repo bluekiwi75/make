@@ -3,7 +3,11 @@
    - 템플릿 모드(D13 1단계, PLAN A25): 지정된 글자 칸의 "내용"만 폼으로 바꾸고, 편집 명세 v1(PLAN 2.1)을 만든다
    - 서버(PLAN A24, A26): 로그인 회원(ds_csrf 쿠키가 있을 때)만 템플릿을 받아 오고 디자인을 자동 저장한다.
    - 그림 칸(PLAN A27): 로그인 회원이 고른 그림은 /api/assets로 올리고 asset_id로만 명세·저장에 넣는다(data: 주소 없음).
-   - 발급(PLAN A28): 확인 창 -> POST /api/jobs -> 5초 간격 상태 조회 -> 다운로드 확인 화면(/d/…) 링크.
+   - 발급(PLAN A28): 확인 창 -> POST /api/jobs -> 상태 조회(서버가 주는 poll_after_sec 간격) -> 다운로드 확인 화면(/d/…) 링크.
+   - 서버 값(wave5-Q): 한도는 /api/me의 limits(비로그인 템플릿 모드는 /api/config), 그림 권리 확인은 me.rights + POST /api/rights,
+     내 작업함은 GET /api/jobs. config.js의 같은 값은 서버가 주지 않을 때의 기본값이다.
+   - 자유 모드 그림(PLAN A41, D28): 로그인 회원의 JPG·PNG는 /api/assets로 올리고 저장 문서에는 그림 주소(asset_id)만 넣는다.
+     못 올린 그림(GIF·WEBP, 실패, 한도)이 있으면 그 디자인은 브라우저에만 보관하고 이유를 보인다.
      비로그인이면 서버를 부르지 않는다(?product= 가 있을 때 공개 미리보기 한 장만 예외).
    화면에 넣는 모든 글자는 textContent로만 넣는다(innerHTML 금지). */
 (function () {
@@ -17,7 +21,7 @@
     textMaxLen: 200, historyMax: 60, historyMaxChars: 30000000,
     termsVersion: 'draft-0', termsText: null, termsUrl: null, contactUrl: null, pollMs: 5000, uploadTimeoutMs: 180000,
     minUploadPpi: 150, bleedChoices: [0, 1, 2, 3], bleedMaxMm: 3, sizeMinPct: 10, sizeMaxPct: 2000, sizeMaxLongMm: 10000,
-    pageMaxMm: 5000, marksSlugMm: 5
+    pageMaxMm: 5000, marksSlugMm: 5, rightsVersion: 'draft-0', designMaxBytes: 2000000, designMaxAssets: 20, freeUpload: true
   }, window.DS_CONFIG || {});
   var API = String(CFG.apiBase || '').replace(/\/+$/, '');
   var API_ORIGIN = location.origin;
@@ -38,10 +42,18 @@
   var STORE_KEY_V1 = 'ds-editor-v1';      // 옛 자동 보관 {w,h,json}
   var STORE_KEY = 'ds-editor-v2';         // {doc, design_id, rev, dirty}
   var DEFAULT_FONT = 'Noto Sans KR';
-  var FONTS = [{ name: '노토 산스', family: DEFAULT_FONT, google: 'Noto+Sans+KR:wght@400;700;900' }];
+  var FONTS = [{ name: '노토 산스', family: DEFAULT_FONT, google: 'Noto+Sans+KR:wght@400;700;900' }];   // 자유 모드 글꼴 선택 목록
+  /* 글꼴 대응표 (fonts.json version 2, 서버 렌더와 같은 표. 형식은 docs/notes/wave5-E.md). 파일을 못 읽으면 이 기본 표 */
+  var FONT_TABLE = {
+    weights: [[/Thin|Hairline|Light/i, 300], [/Black|Heavy|ExtraB|Ultra/i, 900], [/SemiB|DemiB|Demi/i, 600], [/Bold|-B$|_B$/i, 700], [/Medium/i, 500]],
+    defWeight: 400, boldMin: 600,
+    fonts: [{ id: 'noto-sans-kr', family: DEFAULT_FONT, res: [/NotoSansCJK|NotoSansKR|Noto Sans CJK|Noto Sans KR/i], server: true }],
+    fallback: 'noto-sans-kr'
+  };
   /* 서버 규칙과 같은 형식 (tools/ds_spec.py) */
   var PID_RE = /^[0-9A-Za-z][0-9A-Za-z_.-]{0,39}$/;
   var ASSET_ID_RE = /^A[0-9A-Za-z]{8,40}$/;
+  var TERMS_RE = /^[0-9A-Za-z._-]{1,20}$/;               // 약관·권리 확인 문구 판 (ds_queue TERMS_RE)
   var DESIGN_ID_RE = /^D[0-9A-Za-z]{8,40}$/;            // 편집 명세에 넣을 수 있는 디자인 번호
   var DESIGN_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;          // 서버 주소에 쓸 수 있는 디자인 번호
   var TPL_SRC_RE = /^assets\/(?:[A-Za-z0-9_-]{1,64}\/)?[A-Za-z0-9_-]{1,64}\.(?:png|jpe?g)$/;
@@ -52,7 +64,7 @@
   var W = 1080, H = 1080, zoom = 1;
   var mode = 'free', tpl = null;
 
-  fabric.FabricObject.customProperties = ['dsName'];
+  fabric.FabricObject.customProperties = ['dsName', 'dsAssetId'];
   var canvas = new fabric.Canvas('c', {
     preserveObjectStacking: true,
     backgroundColor: '#ffffff',
@@ -114,6 +126,43 @@
   }
   function validPid(p) { return typeof p === 'string' && PID_RE.test(p) && p.indexOf('..') < 0; }
   function size(v, fb) { v = Number(v); return v >= 1 && v <= 20000 ? v : fb; }
+
+  /* ---------- 서버 한도 (wave5-Q: /api/me·/api/config의 limits). 없거나 형식이 틀린 값은 config.js 값을 그대로 쓴다 ---------- */
+  var LIMIT_MAP = {
+    bleed_max_mm: ['bleedMaxMm', 0], size_min_pct: ['sizeMinPct', 0], size_max_pct: ['sizeMaxPct', 1], size_max_long_mm: ['sizeMaxLongMm', 1],
+    page_max_mm: ['pageMaxMm', 1], marks_slug_mm: ['marksSlugMm', 0], max_text_len: ['textMaxLen', 1], image_max_bytes: ['imageMaxBytes', 1],
+    image_max_pixels: ['imageMaxPixels', 1], image_max_side: ['imageMaxSide', 1], design_max_bytes: ['designMaxBytes', 1],
+    design_max_assets: ['designMaxAssets', 1]
+  };
+  var limitsFrom = 'config';     // 'server' | 'public' | 'config'
+  function applyLimits(l, from) {
+    if (!l || typeof l !== 'object' || Array.isArray(l)) return false;
+    var n = 0;
+    Object.keys(LIMIT_MAP).forEach(function (k) {
+      var v = l[k], key = LIMIT_MAP[k][0], min = LIMIT_MAP[k][1];
+      if (typeof v === 'number' && isFinite(v) && v >= min && v <= 1e12) { CFG[key] = v; n++; }
+    });
+    if (typeof l.bleed_max_mm === 'number' && isFinite(l.bleed_max_mm) && l.bleed_max_mm >= 0) {
+      var top = Math.min(20, Math.floor(l.bleed_max_mm)), ch = [];
+      for (var i = 0; i <= top; i++) ch.push(i);
+      CFG.bleedChoices = ch;            // 도련 선택지: 0..bleed_max_mm 정수
+    }
+    if (n) limitsFrom = from || 'server';
+    return n > 0;
+  }
+  var pubCfg = null, pubCfgTried = false;
+  /* 비로그인: 템플릿 모드를 열 때 한 번만 공개 설정(GET /api/config)을 받아 한도를 맞춘다 (D17: 그 밖에는 서버를 부르지 않음) */
+  function ensurePublicConfig() {
+    if (pubCfgTried || !SERVER || srv.on) return Promise.resolve(pubCfg);
+    pubCfgTried = true;
+    return api('GET', '/api/config').then(function (r) {
+      if (r.status === 200 && r.data && typeof r.data === 'object') {
+        pubCfg = r.data;
+        if (limitsFrom !== 'server') applyLimits(r.data.limits, 'public');
+      }
+      return pubCfg;
+    }, function () { return null; });
+  }
 
   /* ---------- 크기 / 줌 ---------- */
   function fitZoom() {
@@ -190,7 +239,7 @@
     });
   }
   function attachFontCss() {
-    var list = FONTS.filter(function (f) { return f.google; });
+    var list = FONTS.filter(function (f) { return f.google; }).concat(cssOnly);
     var href = CFG.fontCss || (list.length ? 'https://fonts.googleapis.com/css2?' +
       list.map(function (f) { return 'family=' + f.google; }).join('&') + '&display=swap' : null);
     if (!href) return;
@@ -214,19 +263,50 @@
     var p = location.protocol === 'file:' ? Promise.reject(new Error('file')) :
       fetch('fonts.json', { cache: 'no-cache' }).then(function (r) { return r.ok ? r.json() : Promise.reject(new Error('fonts.json')); });
     return p.then(function (j) {
+      var t = readFontTable(j);
+      if (t) FONT_TABLE = t;
+      var seen = {};
       var list = (j && Array.isArray(j.fonts) ? j.fonts : []).filter(function (f) {
-        return f && typeof f.name === 'string' && /^[A-Za-z0-9 ]{1,40}$/.test(f.family || '') &&
-          (f.google == null || /^[A-Za-z0-9+:;@,.]{1,80}$/.test(f.google));
-      }).map(function (f) { return { name: f.name.slice(0, 30), family: f.family, google: f.google || null, server: f.server || null }; });
+        return f && typeof f.name === 'string' && /^[A-Za-z0-9 ]{1,40}$/.test(f.family || '') && f.pick !== false &&
+          (f.google == null || /^[A-Za-z0-9+:;@,.]{1,80}$/.test(f.google)) && !seen[f.family] && (seen[f.family] = 1);
+      }).map(function (f) { return { name: f.name.slice(0, 30), family: f.family, google: f.google || null }; });
       if (list.length) FONTS = list;
-      if (j && typeof j['default'] === 'string' && FONTS.some(function (f) { return f.family === j['default']; })) DEFAULT_FONT = j['default'];
+      /* 웹 글꼴 CSS에는 선택 목록에 없는 대응표 글꼴(서버 글꼴의 화면용)도 넣는다 */
+      (j && Array.isArray(j.fonts) ? j.fonts : []).forEach(function (f) {
+        if (f && typeof f.google === 'string' && /^[A-Za-z0-9+:;@,.]{1,80}$/.test(f.google) && /^[A-Za-z0-9 ]{1,40}$/.test(f.family || '') &&
+          !FONTS.some(function (x) { return x.family === f.family; })) cssOnly.push({ family: f.family, google: f.google });
+      });
+      var def = j && j['default'], de = FONT_TABLE.fonts.filter(function (f) { return f.id === def; })[0];
+      if (de && FONTS.some(function (f) { return f.family === de.family; })) DEFAULT_FONT = de.family;
+      else if (typeof def === 'string' && FONTS.some(function (f) { return f.family === def; })) DEFAULT_FONT = def;   // version 1
     }).catch(function () { /* 파일로 열었거나 fonts.json이 없으면 기본 글꼴 하나 */ }).then(function () {
       fillFontSelect();
       attachFontCss();
       if (document.fonts && document.fonts.addEventListener) document.fonts.addEventListener('loadingdone', debounce(refreshTextLayout, 100));
     });
   }
-
+  var cssOnly = [];
+  /* fonts.json version 2 -> 대응표. 형식이 틀린 항목은 빼고, 쓸 수 있는 것이 없으면 null(기본 표 유지) */
+  function readFontTable(j) {
+    if (!j || j.version !== 2 || !Array.isArray(j.fonts)) return null;
+    var re = function (src) {
+      if (typeof src !== 'string' || !src || src.length > 80) return null;
+      try { return new RegExp(src, 'i'); } catch (e) { return null; }
+    };
+    var weights = (Array.isArray(j.weight_rules) ? j.weight_rules : []).map(function (w) {
+      var r = w && re(w.pattern), n = w && Number(w.weight);
+      return r && n >= 100 && n <= 900 ? [r, n] : null;
+    }).filter(Boolean);
+    var fonts = j.fonts.map(function (f) {
+      if (!f || typeof f.id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(f.id) || !/^[A-Za-z0-9 ]{1,40}$/.test(f.family || '')) return null;
+      var sf = f.server && typeof f.server === 'object' && typeof f.server.family === 'string' && f.server.family;
+      return { id: f.id, family: f.family, res: (Array.isArray(f.match) ? f.match : []).map(re).filter(Boolean), server: !!sf };
+    }).filter(Boolean);
+    var fb = fonts.filter(function (f) { return f.id === j.fallback && f.server; })[0];
+    if (!fonts.length || !fb) return null;
+    var dw = Number(j.default_weight), bm = Number(j.bold_min_weight);
+    return { weights: weights, defWeight: dw >= 100 && dw <= 900 ? dw : 400, boldMin: bm >= 100 && bm <= 900 ? bm : 600, fonts: fonts, fallback: fb.id };
+  }
   /* ---------- 그림 사본 모음 (실행 취소 기록이 그림을 매번 복사하지 않게, REVIEW E7) ---------- */
   var poolBySrc = new Map(), poolById = new Map(), poolSeq = 0;
   function poolPut(src) {
@@ -282,6 +362,8 @@
       if (t === 'image') {
         if (!safeImgSrc(o.src)) { rep.blocked++; return null; }
         delete o.filters; delete o.resizeFilter; delete o.crossOrigin;
+        var aid = assetIdOfSrc(o.src);            // 올린 그림(A41)은 번호를 주소에서 다시 읽는다(파일의 dsAssetId는 믿지 않음)
+        if (aid) { o.src = assetPath(aid); o.dsAssetId = aid; } else delete o.dsAssetId;
       }
       paint(o);
       if (o.clipPath) { o.clipPath = obj(o.clipPath); if (!o.clipPath) delete o.clipPath; }
@@ -533,26 +615,95 @@
   });
 
   /* 그림: 머리 확인(형식·화소 수) 뒤 긴 변 2000px로 줄여 가볍게 넣는다 (원본은 로컬 서버가 처리) */
+  function decodeImage(file, info) {
+    return new Promise(function (res, rej) {
+      var url = URL.createObjectURL(file), img = new Image();
+      img.onload = function () {
+        var max = 2000, s = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+        var c = document.createElement('canvas');
+        c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        res(c.toDataURL(info.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.92));
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); rej(new Error('그림을 읽지 못했습니다')); };
+      img.src = url;
+    });
+  }
   function readImage(file, allowed) {
-    return checkImageFile(file, allowed || IMG_FREE).then(function (info) {
-      return new Promise(function (res, rej) {
-        var url = URL.createObjectURL(file), img = new Image();
-        img.onload = function () {
-          var max = 2000, s = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
-          var c = document.createElement('canvas');
-          c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
-          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-          URL.revokeObjectURL(url);
-          res(c.toDataURL(info.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.92));
-        };
-        img.onerror = function () { URL.revokeObjectURL(url); rej(new Error('그림을 읽지 못했습니다')); };
-        img.src = url;
+    return checkImageFile(file, allowed || IMG_FREE).then(function (info) { return decodeImage(file, info); });
+  }
+  function imgFail(e) { toast((e && e.message) || '그림을 읽지 못했습니다'); }
+
+  /* ---------- 자유 모드 그림의 서버 보관 (PLAN A41, D28) ---------- */
+  var ASSET_PATH_RE = /\/api\/assets\/(A[0-9A-Za-z]{8,40})\/preview$/;
+  function assetPath(id) { return API + '/api/assets/' + encodeURIComponent(id) + '/preview'; }
+  /* 캔버스 그림 주소가 이 서버의 업로드 그림 미리보기이면 그 번호 */
+  function assetIdOfSrc(s) {
+    if (typeof s !== 'string' || /^data:/i.test(s)) return null;
+    var u;
+    try { u = new URL(s, location.href); } catch (e) { return null; }
+    if (u.origin !== API_ORIGIN || u.search || u.hash) return null;
+    var m = ASSET_PATH_RE.exec(u.pathname);
+    return m && u.pathname === new URL(assetPath(m[1]), location.href).pathname ? m[1] : null;
+  }
+  function freeAssetIds(json) {
+    var ids = {};
+    mapImgSrc(JSON.parse(JSON.stringify(json || {})), function (s) { var id = assetIdOfSrc(s); if (id) ids[id] = 1; return s; });
+    return Object.keys(ids);
+  }
+  var freeLocalWhy = null;            // 이 디자인을 브라우저에만 두는 이유(마지막)
+  var dataAsset = new Map();          // data: 주소 -> 올린 asset_id (저장 직전 변환용, 같은 그림을 두 번 올리지 않음)
+  var dataFail = new Map();           // data: 주소 -> 다시 시도하지 않을 실패 이유
+  var migrateAsked = false;           // 저장 직전 변환 때 권리 확인을 이번 창에서 이미 물었음
+  function freeKeepLocal(why) {
+    freeLocalWhy = why;
+    notice('freeimg', why ? why + ' 그래서 이 디자인은 이 브라우저에만 보관됩니다. 다른 기기에서는 열 수 없고 브라우저 기록을 지우면 사라집니다. ' +
+      '"편집 JSON"으로 내려받아 보관하세요.' : null);
+  }
+  /* 자유 모드에 넣을 그림 -> {src, assetId} 또는 브라우저 보관 {src: data:, local: 이유} */
+  function freeImageSrc(file) {
+    return checkImageFile(file, IMG_FREE).then(function (info) {
+      /* 브라우저 보관. 다시 시도해도 같은 결과일 이유(형식·거부·한도)면 저장 직전 변환도 하지 않게 기억한다 */
+      var local = function (why, retry) {
+        return decodeImage(file, info).then(function (d) { if (why && !retry) dataFail.set(d, why); return { src: d, local: why }; });
+      };
+      if (!srv.on || !SERVER) return local(null);
+      if (CFG.freeUpload === false) return local('설정에서 자유 모드 그림 올리기가 꺼져 있습니다.');
+      if (IMG_TPL.indexOf(info.type) < 0) return local(typeNames([info.type]) + ' 그림은 서버에 올릴 수 없습니다(JPG·PNG만).');
+      var have = freeAssetIds(canvas.toJSON()).length;
+      if (have >= CFG.designMaxAssets) return local('디자인 하나에 서버 그림은 ' + CFG.designMaxAssets + '장까지입니다.');
+      var go = rightsOk() ? Promise.resolve(true) : askRights();
+      return go.then(function (ok) {
+        if (!ok) { migrateAsked = true; return local('그림 권리 확인을 하지 않아 그림을 서버에 올리지 않았습니다.', true); }
+        setStatus('saving', '그림을 올리는 중');
+        toast('그림을 올리는 중…');
+        return uploadChecked(file, function () {}).then(function (r) {
+          if ((r.status === 201 || r.status === 200) && r.data && typeof r.data.asset_id === 'string' && ASSET_ID_RE.test(r.data.asset_id)) {
+            var id = r.data.asset_id;
+            if (r.data.w > 0 && r.data.h > 0) assetInfo[id] = { w: Number(r.data.w), h: Number(r.data.h) };
+            return { src: assetPath(id), assetId: id };
+          }
+          if (r.status === 401) { loggedOut(); return local('로그인이 만료되어 그림을 서버에 올리지 못했습니다.', true); }
+          var transient = r.status >= 500 || r.status === 408 || r.status === 429;
+          return local('서버가 그림을 받지 않았습니다: ' + serverMsg(r, '알 수 없는 이유') + '.', transient);
+        }, function (e) { return local((e && e.userMsg) || '그림을 서버에 올리지 못했습니다.', !(e && e.rights)); });
+      }).then(function (res) {
+        if (srv.on) setStatus(srv.dirty ? 'pending' : (srv.designId ? 'saved' : 'idle'));
+        return res;
       });
     });
   }
-  function imgFail(e) { toast((e && e.message) || '그림을 읽지 못했습니다'); }
+  function fabricFromSrc(res) {
+    var opt = CROSS && !/^data:/.test(res.src) ? { crossOrigin: 'use-credentials' } : {};
+    return fabric.FabricImage.fromURL(res.src, opt).then(function (fi) {
+      fi.dsAssetId = res.assetId || undefined;
+      if (res.local) freeKeepLocal(res.local);
+      return fi;
+    }, function () { throw new Error(res.assetId ? '그림은 올렸지만 미리보기를 불러오지 못했습니다' : '그림을 읽지 못했습니다'); });
+  }
   function addImageFile(file) {
-    return readImage(file).then(function (data) { return fabric.FabricImage.fromURL(data); }).then(function (fi) {
+    return freeImageSrc(file).then(fabricFromSrc).then(function (fi) {
       fi.set('dsName', String(file.name || '그림').slice(0, 30));
       fi.scale(Math.min(W * 0.7 / fi.width, H * 0.7 / fi.height, 1));
       place(fi);
@@ -570,7 +721,7 @@
   function replaceImage(file) {
     var old = canvas.getActiveObject();
     if (!old || old.type !== 'image' || !file) return;
-    readImage(file).then(function (data) { return fabric.FabricImage.fromURL(data); }).then(function (fi) {
+    freeImageSrc(file).then(fabricFromSrc).then(function (fi) {
       var idx = canvas.getObjects().indexOf(old);
       fi.set({ left: old.left, top: old.top, angle: old.angle, opacity: old.opacity, dsName: old.dsName || String(file.name).slice(0, 30) });
       fi.scaleToWidth(old.getScaledWidth());
@@ -580,6 +731,68 @@
       canvas.requestRenderAll(); snap(); refreshLayers(); syncPanel();
       toast('그림을 교체했습니다 (위치와 크기 유지)');
     }).catch(imgFail);
+  }
+  function dataUrlInfo(u) {
+    var m = /^data:(image\/(?:png|jpeg));base64,/.exec(u);
+    return m ? m[1] : null;
+  }
+  /* 저장 직전 변환 (A41): 서버 문서에는 data: 주소를 넣을 수 없으므로(A22) 캔버스의 data: 그림을 올리고 그림 주소로 바꾼다.
+     -> {doc} 또는 {local: 이유, retry: 다시 시도할 만한 실패인가} */
+  function prepareFreeDoc(doc) {
+    var datas = [];
+    mapImgSrc(JSON.parse(JSON.stringify(doc.canvas)), function (s) { if (/^data:/i.test(s) && datas.indexOf(s) < 0) datas.push(s); return s; });
+    var todo = datas.filter(function (d) { return !dataAsset.has(d); });
+    var why = null;
+    todo.forEach(function (d) {
+      if (why) return;
+      if (dataFail.has(d)) why = dataFail.get(d);
+      else if (!dataUrlInfo(d)) why = 'GIF·WEBP 그림은 서버에 올릴 수 없습니다(JPG·PNG만).';
+    });
+    if (!why && CFG.freeUpload === false) why = '설정에서 자유 모드 그림 올리기가 꺼져 있습니다.';
+    if (why) return Promise.resolve({ local: why });
+    var pre = Promise.resolve(true);
+    if (todo.length && !rightsOk()) {
+      if (migrateAsked) return Promise.resolve({ local: '그림 권리 확인을 하지 않아 그림을 서버에 올리지 않았습니다.' });
+      migrateAsked = true;
+      pre = askRights();
+    }
+    return pre.then(function (ok) {
+      if (!ok) return { local: '그림 권리 확인을 하지 않아 그림을 서버에 올리지 않았습니다.' };
+      return todo.reduce(function (p, d) {
+        return p.then(function (res) {
+          if (res) return res;
+          return uploadChecked(dataUrlToBlob(d), function () {}).then(function (r) {
+            if ((r.status === 201 || r.status === 200) && r.data && typeof r.data.asset_id === 'string' && ASSET_ID_RE.test(r.data.asset_id)) {
+              dataAsset.set(d, r.data.asset_id); return null;
+            }
+            if (r.status === 401) { loggedOut(); return { local: '로그인이 만료되었습니다.' }; }
+            var w = '서버가 그림을 받지 않았습니다: ' + serverMsg(r, '알 수 없는 이유') + '.';
+            if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) { dataFail.set(d, w); return { local: w }; }
+            return { local: w, retry: true };
+          }, function (e) { return { local: (e && e.userMsg) || '그림을 서버에 올리지 못했습니다.', retry: !(e && e.rights) }; });
+        });
+      }, Promise.resolve(null)).then(function (res) {
+        if (res) return res;
+        var out = JSON.parse(JSON.stringify(doc));
+        out.canvas = withAssetSrc(out.canvas, true);
+        if (freeAssetIds(out.canvas).length > CFG.designMaxAssets) return { local: '디자인 하나에 서버 그림은 ' + CFG.designMaxAssets + '장까지입니다.' };
+        return { doc: out };
+      });
+    });
+  }
+  /* 캔버스 JSON의 data: 그림을 올린 그림 주소로(올린 것만) 바꾸고 dsAssetId를 맞춘다 */
+  function withAssetSrc(json, useUploaded) {
+    (function walk(o) {
+      if (!o || typeof o !== 'object') return;
+      if (Array.isArray(o.objects)) o.objects.forEach(walk);
+      if (o.clipPath) walk(o.clipPath);
+      ['backgroundImage', 'overlayImage'].forEach(function (k) { if (o[k]) walk(o[k]); });
+      if (typeof o.src === 'string') {
+        var data = /^data:/i.test(o.src), id = data ? (useUploaded ? dataAsset.get(o.src) : null) : assetIdOfSrc(o.src);
+        if (id) { o.src = assetPath(id); o.dsAssetId = id; } else delete o.dsAssetId;
+      }
+    })(json);
+    return json;
   }
   $('add-image').addEventListener('click', function () { $('img-file').click(); });
   $('img-file').addEventListener('change', function (e) { addImageFiles(e.target.files); e.target.value = ''; });
@@ -758,20 +971,22 @@
   var refreshLayersSoon = debounce(refreshLayers, 80);
 
   /* ---------- 샘플·템플릿 레이어 만들기 ---------- */
-  /* PSD 글꼴 이름 -> 편집기 글꼴/굵기 (없는 글꼴은 기본 글꼴로 대체). 대응표 통일은 A23 */
-  function mapFont(name) {
-    var n = String(name || '');
-    var weight = /Black|Heavy/i.test(n) ? '900' : /Bold/i.test(n) ? '700' : /Light|Thin/i.test(n) ? '300' : /Medium/i.test(n) ? '500' : '400';
-    var family = DEFAULT_FONT;
-    if (/Myeongjo|Batang|Serif|Mincho/i.test(n)) family = /Batang/i.test(n) ? 'Gowun Batang' : 'Nanum Myeongjo';
-    else if (/Jua/i.test(n)) family = 'Jua';
-    else if (/Hyeon/i.test(n)) family = 'Do Hyeon';
-    else if (/BlackHan/i.test(n)) family = 'Black Han Sans';
-    return { family: family, weight: weight };
+  /* 원본(PSD·AI) 글꼴 이름 -> 편집기 글꼴/굵기. fonts.json 대응표(서버 렌더와 같은 표)를 따른다.
+     printOnly(템플릿 모드): 서버 글꼴이 있는 항목만 쓰고, 맞는 것이 없으면 양쪽 모두 같은 대체 글꼴(fallback). */
+  function mapFont(name, printOnly) {
+    var n = String(name || ''), T = FONT_TABLE, weight = T.defWeight, i;
+    for (i = 0; i < T.weights.length; i++) if (T.weights[i][0].test(n)) { weight = T.weights[i][1]; break; }
+    var hit = null;
+    for (i = 0; i < T.fonts.length && !hit; i++) {
+      var f = T.fonts[i];
+      if ((!printOnly || f.server) && f.res.some(function (r) { return r.test(n); })) hit = f;
+    }
+    var fb = hit || T.fonts.filter(function (f) { return f.id === T.fallback; })[0] || { id: null, family: DEFAULT_FONT };
+    return { family: fb.family, weight: String(weight), id: fb.id, bold: weight >= T.boldMin, substituted: !hit };
   }
   function num(v, fb) { v = Number(v); return isFinite(v) ? v : (fb || 0); }
   function color(v) { return typeof v === 'string' && /^(#[0-9a-f]{3,8}|transparent|rgba?\([\d.,\s%]+\))$/i.test(v) ? v : null; }
-  function buildLayer(l) {
+  function buildLayer(l, printOnly) {
     if (l.kind === 'rect') {
       return new fabric.Rect({ left: num(l.x), top: num(l.y), width: num(l.w), height: num(l.h), fill: color(l.fill) || 'transparent',
         stroke: color(l.stroke), strokeWidth: num(l.sw), dsName: l.name });
@@ -784,7 +999,7 @@
       return new fabric.Group(items, { dsName: l.name });
     }
     if (l.kind === 'text') {
-      var f = l.font ? mapFont(l.font) : { family: DEFAULT_FONT, weight: '700' };
+      var f = l.font ? mapFont(l.font, printOnly) : { family: DEFAULT_FONT, weight: '700' };
       var o = { width: Math.round(num(l.w) * 1.3) + 10, fontSize: num(l.size, 20), fontFamily: f.family, fontWeight: f.weight, fill: color(l.fill) || '#000000',
         lineHeight: 1, dsName: l.name, opacity: l.op == null ? 1 : num(l.op, 1), charSpacing: num(l.spacing) };
       if (l.cx != null) {   /* PSD: 중심 기준으로 놓고 회전 적용 */
@@ -816,11 +1031,11 @@
         return fi;
       }).catch(function () { return { failed: true }; });
     }
-    return Promise.resolve(buildLayer(l));
+    return Promise.resolve(buildLayer(l, !!srcOf));    // srcOf가 있으면 템플릿(인쇄용) 레이어
   }
-  function fontsOf(layers) {
+  function fontsOf(layers, printOnly) {
     var fams = {};
-    layers.forEach(function (l) { if (l.kind === 'text') fams[(l.font ? mapFont(l.font).family : DEFAULT_FONT)] = 1; });
+    layers.forEach(function (l) { if (l.kind === 'text') fams[(l.font ? mapFont(l.font, printOnly).family : DEFAULT_FONT)] = 1; });
     return Object.keys(fams).concat([DEFAULT_FONT]);
   }
   function loadSample(s) {
@@ -918,7 +1133,7 @@
     lock = true;
     issueW = null;
     var srcOf = tplSrc(t);
-    return Promise.all(fontsOf(t.layers).map(loadFont)).then(function () {
+    return Promise.all(fontsOf(t.layers, true).map(loadFont)).then(function () {
       return Promise.all(t.layers.map(function (l) { return l && typeof l === 'object' ? buildLayerAsync(l, srcOf) : null; }));
     }).then(function (objs) {
       canvas.discardActiveObject();
@@ -957,6 +1172,8 @@
       lock = false;
       setModeUi();
       buildFields();
+      syncSlotLocks();
+      if (!srv.on) ensurePublicConfig().then(function (c) { if (c && tpl) refitAll(); });
       refitAll();
       canvas.requestRenderAll();
       notice('tpl', bad || failed ? '템플릿 그림 ' + (bad + failed) + '개를 불러오지 못했습니다' + (bad ? ' (허용하지 않는 주소 ' + bad + '개 차단)' : '') + '.' : null);
@@ -1078,12 +1295,12 @@
       var rb = document.createElement('button'); rb.type = 'button'; rb.textContent = '원래대로';
       rb.addEventListener('click', function () {
         if (tpl.uploading[n]) return;
-        setSlotImage(n, null, null).then(function () { snap(); slotMsg(n, '', SLOT_HELP); updateSlotPpi(n); });
+        setSlotImage(n, null, null).then(function () { snap(); slotMsg(n, '', slotHelp()); updateSlotPpi(n); syncSlotLocks(); });
       });
       row.appendChild(btn); row.appendChild(rb);
       var prog = document.createElement('progress'); prog.className = 'up'; prog.max = 100; prog.value = 0; prog.hidden = true;
       var msg = document.createElement('p'); msg.className = 'msg';
-      msg.textContent = SLOT_HELP;
+      msg.textContent = slotHelp();
       var ppi = document.createElement('p'); ppi.className = 'msg ppi'; ppi.hidden = true;
       li.appendChild(fh); li.appendChild(row); li.appendChild(prog); li.appendChild(msg); li.appendChild(ppi);
       ol.appendChild(li);
@@ -1293,7 +1510,7 @@
       d.canvas = { ds_template: tpl.source === 'sample' ? { source: 'sample', sample_id: tpl.sample_id } : { source: 'server' } };
       d.edits = getEdits();
     } else {
-      d.canvas = canvas.toJSON();
+      d.canvas = withAssetSrc(canvas.toJSON(), false);   // 올린 그림은 정해진 주소 모양으로(브라우저 사본의 data: 그림은 그대로)
       d.edits = { texts: [], images: [] };
     }
     return d;
@@ -1335,10 +1552,32 @@
     var san;
     try { san = sanitizeCanvas(doc.canvas); } catch (e) { return Promise.reject(userErr('디스 편집 JSON 파일이 아닙니다')); }
     notice('blocked', san.blocked || san.removed ? '불러온 파일에서 외부 주소 그림이나 지원하지 않는 개체 ' + (san.blocked + san.removed) + '개를 뺐습니다.' : null);
-    var wasTpl = mode === 'template';
-    setFreeMode();
-    if (!opt.keepHistory || wasTpl) resetHistory();
-    return restoreState({ w: size(doc.width, 1080), h: size(doc.height, 1080), json: san.json }).then(function () { snapNow(opt.quiet === true); });
+    assetHold = null;
+    return dropMissingAssets(san.json).then(function (lost) {
+      if (lost && srv.on) assetHold = '서버의 그림 ' + lost + '개를 불러오지 못했습니다. 그 그림이 빠진 채로 서버 디자인을 덮어쓰지 않도록 서버 저장을 멈췄습니다. 새로 고쳐 다시 열어 보세요.';
+      notice('assetlost', !lost ? null : srv.on ? assetHold :
+        '서버에 올린 그림 ' + lost + '개는 로그인해야 보입니다. 지금은 그 그림을 빼고 열었습니다.');
+      var wasTpl = mode === 'template';
+      setFreeMode();
+      if (!opt.keepHistory || wasTpl) resetHistory();
+      return restoreState({ w: size(doc.width, 1080), h: size(doc.height, 1080), json: san.json }).then(function () { snapNow(opt.quiet === true); });
+    });
+  }
+  /* 자유 디자인의 올린 그림(A41)을 미리 불러 보고, 못 불러온 것(비로그인·지워짐)은 빼고 연다 -> 뺀 개수 */
+  var assetHold = null;
+  function dropMissingAssets(json) {
+    var ids = freeAssetIds(json);
+    if (!ids.length) return Promise.resolve(0);
+    var bad = {};
+    var checks = ids.map(function (id) {
+      if (!srv.on || !SERVER) { bad[id] = 1; return null; }
+      return fabric.util.loadImage(assetPath(id), CROSS ? { crossOrigin: 'use-credentials' } : {}).catch(function () { bad[id] = 1; });
+    });
+    return Promise.all(checks).then(function () {
+      var lost = 0;
+      mapImgSrc(json, function (s) { var id = assetIdOfSrc(s); if (id && bad[id]) { lost++; return null; } return s; });
+      return lost;
+    });
   }
   function applyDocEdits(ed) {
     ed = ed && typeof ed === 'object' ? ed : {};
@@ -1442,6 +1681,7 @@
     return api('GET', '/api/me').then(function (r) {
       if (r.status === 200 && r.data && typeof r.data.sub === 'string') {
         srv.on = true; srv.me = r.data; srv.csrf = typeof r.data.csrf === 'string' ? r.data.csrf : cookie('ds_csrf');
+        applyLimits(r.data.limits, 'server');
         $('my-designs').hidden = false;
         $('my-jobs').hidden = false;
         setStatus('idle');
@@ -1506,19 +1746,30 @@
     if (!srv.on || (srv.conflict && !opt.force) || !srv.dirty) return Promise.resolve();
     if (srv.saving) { srv.again = true; return srv.saving; }
     srv.first = 0;
+    if (assetHold && mode === 'free') { setStatus('blocked', assetHold); persist(); return Promise.resolve(); }
     var doc = currentDoc(), seq = srv.seq;
-    if (doc.mode === 'free' && hasDataUrl(doc.canvas)) {
-      setStatus('blocked', '그림이 든 자유 모드 디자인은 서버에 저장하지 않습니다(그림은 업로드한 것만 서버에 둡니다).');
-      persist();
-      return Promise.resolve();
-    }
-    var bodyLen = JSON.stringify(doc).length;
-    if (bodyLen > 2000000) { setStatus('blocked', '디자인이 2MB를 넘어 서버에 저장할 수 없습니다'); return Promise.resolve(); }
-    setStatus('saving');
-    var req = srv.designId ?
-      api('PUT', '/api/designs/' + encodeURIComponent(srv.designId), opt.force ? { rev: srv.rev, doc: doc, force: true } : { rev: srv.rev, doc: doc }) :
-      api('POST', '/api/designs', { name: defaultName(), doc: doc });
-    srv.saving = req.then(function (r) {
+    var free = doc.mode === 'free';
+    /* 자유 모드의 data: 그림은 저장 직전에 올려 그림 주소로 바꾼다(A41). 못 바꾸면 브라우저에만 보관하고 이유를 보인다(D28) */
+    var prep = free && hasDataUrl(doc.canvas) ? prepareFreeDoc(doc) : Promise.resolve({ doc: doc });
+    setStatus('saving', free && hasDataUrl(doc.canvas) ? '그림을 서버에 올리는 중' : '');
+    var stop = {};
+    srv.saving = prep.then(function (p) {
+      if (!srv.on) throw stop;
+      if (p.local) {
+        setStatus('blocked', p.local); freeKeepLocal(p.local); persist();
+        if (p.retry) scheduleRetry();
+        throw stop;
+      }
+      if (free) freeKeepLocal(null);
+      doc = p.doc;
+      var bodyLen = JSON.stringify(doc).length;
+      if (bodyLen > CFG.designMaxBytes) {
+        setStatus('blocked', '디자인이 ' + Math.round(CFG.designMaxBytes / 1e5) / 10 + 'MB를 넘어 서버에 저장할 수 없습니다'); persist(); throw stop;
+      }
+      return srv.designId ?
+        api('PUT', '/api/designs/' + encodeURIComponent(srv.designId), opt.force ? { rev: srv.rev, doc: doc, force: true } : { rev: srv.rev, doc: doc }) :
+        api('POST', '/api/designs', { name: defaultName(), doc: doc });
+    }).then(function (r) {
       if ((r.status === 200 || r.status === 201) && r.data) {
         if (!srv.designId) {
           if (typeof r.data.id !== 'string' || !DESIGN_KEY_RE.test(r.data.id)) throw new Error('bad id');
@@ -1545,7 +1796,8 @@
         return;
       }
       setStatus('failed', serverMsg(r, '서버 오류')); scheduleRetry(); persist();
-    }, function () {
+    }, function (e) {
+      if (e === stop) return;
       setStatus('failed', '네트워크에 연결되지 않았습니다. 연결되면 자동으로 저장합니다.');
       scheduleRetry(); persist();
     }).then(function () {
@@ -1556,9 +1808,12 @@
   }
   window.addEventListener('online', function () { if (srv.on && srv.dirty && !srv.conflict) flushSave(); });
   window.addEventListener('pagehide', function () {
-    if (!srv.on || !srv.dirty || !srv.designId || srv.conflict || srv.saving) return;
+    if (!srv.on || !srv.dirty || !srv.designId || srv.conflict || srv.saving || (assetHold && mode === 'free')) return;
     var doc = currentDoc();
-    if (doc.mode === 'free' && hasDataUrl(doc.canvas)) return;
+    if (doc.mode === 'free' && hasDataUrl(doc.canvas)) {
+      doc.canvas = withAssetSrc(doc.canvas, true);          // 이미 올린 그림만 바꿀 수 있다(창을 닫는 중이라 새로 올리지 않음)
+      if (hasDataUrl(doc.canvas)) return;
+    }
     var body = { rev: srv.rev, doc: doc };
     if (JSON.stringify(body).length < 60000) api('PUT', '/api/designs/' + encodeURIComponent(srv.designId), body, { keepalive: true }).catch(function () {});
   });
@@ -1822,7 +2077,8 @@
   $('guest-close').addEventListener('click', function () { $('guest').hidden = true; });
 
   /* ---------- 그림 칸 업로드 (PLAN A27, D20) ---------- */
-  var SLOT_HELP = 'JPG·PNG, 20MB 이하. 칸을 채우도록 맞춥니다.';
+  function slotHelp() { return 'JPG·PNG, ' + Math.round(CFG.imageMaxBytes / 1e6) + 'MB 이하. 칸을 채우도록 맞춥니다.'; }
+  var SLOT_CLOSED = '지금은 서버 설정상 그림 칸을 바꾼 인쇄 파일을 만들 수 없어 그림 바꾸기를 잠갔습니다. 글자 칸은 바꿔서 만들 수 있습니다.';
   var assetInfo = {};              // asset_id -> {w, h} (서버가 다시 인코딩한 인쇄용 사본의 화소 크기)
   var imageEditsClosed = false;    // 서버가 그림 바꾸기 발급을 거부(400 image_edits_closed)한 적이 있음
   function slotLi(n) { return fieldLi(n); }
@@ -1840,7 +2096,28 @@
     if (p == null) { pr.hidden = true; return; }
     pr.hidden = false; pr.value = Math.round(Math.max(0, Math.min(1, p)) * 100);
   }
-  function imagesClosedNow() { return imageEditsClosed || !!(srv.me && srv.me.image_edits === false); }
+  function imagesClosedNow() {
+    var v = srv.me ? srv.me.image_edits : undefined;
+    return v === false || (imageEditsClosed && v !== true);    // 옛 서버(값 없음)는 400 image_edits_closed를 받은 뒤부터
+  }
+  /* 서버가 그림 바꾸기 발급을 닫아 두었으면(me.image_edits === false) 그림 칸을 처음부터 잠그고 안내한다 */
+  function syncSlotLocks() {
+    if (mode !== 'template' || !tpl) return;
+    var closed = srv.on && imagesClosedNow();
+    tpl.images.forEach(function (n) {
+      var li = slotLi(n);
+      if (!li) return;
+      var b = li.querySelector('button.pick');
+      b.disabled = closed;
+      b.title = closed ? SLOT_CLOSED : '';
+      li.classList.toggle('locked', closed);
+      if (tpl.uploading[n]) return;
+      var o = tpl.objs[n], m = li.querySelector('.msg:not(.ppi)');
+      if (o !== tpl.origImg[n] && o.dsAssetId) slotMsg(n, '', uploadedText(n));
+      else if (closed) slotMsg(n, 'warn', SLOT_CLOSED);
+      else if (m.textContent === SLOT_CLOSED) slotMsg(n, '', slotHelp());
+    });
+  }
   function trimMm() {
     var t = tpl && tpl.data && tpl.data.trim_mm;
     return Array.isArray(t) && t.length === 2 && t.every(function (x) { return typeof x === 'number' && isFinite(x) && x > 0; }) ? t : null;
@@ -1887,6 +2164,7 @@
       var o = tpl.objs[n];
       if (o !== tpl.origImg[n] && o.dsAssetId && !tpl.uploading[n]) slotMsg(n, '', uploadedText(n));
     });
+    syncSlotLocks();
   }
   function uploadedText(n) {
     var a = assetInfo[tpl.objs[n].dsAssetId];
@@ -1900,34 +2178,107 @@
       if (r.status === 200 && r.data && r.data.w > 0 && r.data.h > 0) assetInfo[id] = { w: Number(r.data.w), h: Number(r.data.h) };
     }, function () { /* 해상도 표시만 못 함 */ });
   }
-  /* 처음 올릴 때 권리 확인 (D20). 이 브라우저에서 회원별로 한 번 */
+  /* 그림 권리 확인 (D20, wave5-Q): 서버가 회원·문구 판마다 한 번 기록한다(POST /api/rights). 판단은 me.rights.acked.
+     me에 rights가 없는 옛 서버면 예전처럼 이 브라우저에서 회원별로 한 번 기억한다. */
+  function rightsInfo() { return srv.me && srv.me.rights && typeof srv.me.rights === 'object' && !Array.isArray(srv.me.rights) ? srv.me.rights : null; }
   function rightsKey() { return 'ds-rights-v1:' + (srv.me && srv.me.sub ? srv.me.sub : ''); }
   var rightsMem = false;
   function rightsOk() {
+    var ri = rightsInfo();
+    if (ri) return ri.required === false || ri.acked === true;
     if (rightsMem) return true;
     try { return !!localStorage.getItem(rightsKey()); } catch (e) { return false; }
   }
+  /* 확인할 문구 판: 서버가 정한 판, 없으면 config.js의 rightsVersion */
+  function rightsVersion() {
+    var ri = rightsInfo();
+    if (ri && typeof ri.terms_version === 'string' && TERMS_RE.test(ri.terms_version)) return ri.terms_version;
+    var v = String(CFG.rightsVersion || '');
+    return TERMS_RE.test(v) ? v : 'draft-0';
+  }
+  function rightsForget(d) {
+    var ri = rightsInfo();
+    if (ri) {
+      ri.acked = false;
+      if (d && typeof d.terms_version === 'string' && TERMS_RE.test(d.terms_version)) ri.terms_version = d.terms_version;
+    } else {
+      rightsMem = false;
+      try { localStorage.removeItem(rightsKey()); } catch (e) { /* 무시 */ }
+    }
+  }
   var askRights = (function () {
-    var dlg = $('dlg-rights'), resolver = null;
+    var dlg = $('dlg-rights'), resolver = null, busy = false;
+    function msg(kind, t) { var m = $('rights-msg'); m.className = 'msg' + (kind ? ' ' + kind : ''); m.textContent = t || ''; }
     function done(v) {
       if (dlg.open) dlg.close();
-      if (v) { rightsMem = true; try { localStorage.setItem(rightsKey(), String(Date.now())); } catch (e) { /* 이번 창에서만 기억 */ } }
       var r = resolver; resolver = null; if (r) r(v);
     }
-    $('rights-check').addEventListener('change', function () { $('rights-yes').disabled = !$('rights-check').checked; });
-    $('rights-yes').addEventListener('click', function () { if ($('rights-check').checked) done(true); });
-    $('rights-no').addEventListener('click', function () { done(false); });
-    dlg.addEventListener('cancel', function (e) { e.preventDefault(); done(false); });
-    return function () {
+    function sync() { $('rights-yes').disabled = busy || !$('rights-check').checked; $('rights-no').disabled = busy; }
+    $('rights-check').addEventListener('change', sync);
+    $('rights-yes').addEventListener('click', function () {
+      if (!$('rights-check').checked || busy) return;
+      var ri = rightsInfo();
+      if (!ri) {      // 옛 서버: 이 브라우저에만 기억
+        rightsMem = true;
+        try { localStorage.setItem(rightsKey(), String(Date.now())); } catch (e) { /* 이번 창에서만 기억 */ }
+        done(true); return;
+      }
+      var ver = rightsVersion();
+      busy = true; sync(); msg('', '확인을 기록하는 중…');
+      api('POST', '/api/rights', { terms_version: ver }).then(function (r) {
+        busy = false;
+        var d = r.data || {};
+        if (r.status === 200 || r.status === 201) {
+          ri.acked = true; ri.acked_version = typeof d.terms_version === 'string' ? d.terms_version : ver;
+          if (typeof d.acked_at === 'number') ri.acked_at = d.acked_at;
+          msg('', ''); done(true); return;
+        }
+        if (r.status === 409 && d.code === 'rights_version') {
+          rightsForget(d);
+          $('rights-check').checked = false; sync();
+          $('rights-ver').textContent = '확인 문구 판 ' + rightsVersion();
+          msg('warn', '확인 문구가 바뀌었습니다(판 ' + rightsVersion() + '). 문구를 다시 읽고 확인해 주세요.');
+          return;
+        }
+        if (r.status === 401) { loggedOut(); msg('', ''); done(false); toast('로그인이 만료되어 그림을 올릴 수 없습니다'); return; }
+        sync();
+        msg('err', r.status === 403 ? '보안 확인에 실패했습니다. 페이지를 새로 고친 뒤 다시 시도하세요. (403)' :
+          '확인을 기록하지 못했습니다: ' + serverMsg(r, '알 수 없는 이유'));
+      }, function () {
+        busy = false; sync();
+        msg('err', '서버에 연결하지 못해 확인을 기록하지 못했습니다. 다시 시도하세요.');
+      });
+    });
+    $('rights-no').addEventListener('click', function () { if (!busy) done(false); });
+    dlg.addEventListener('cancel', function (e) { e.preventDefault(); if (!busy) done(false); });
+    return function (note) {
+      if (resolver) return Promise.resolve(false);      // 이미 열려 있음
       return new Promise(function (res) {
-        resolver = res;
-        $('rights-check').checked = false; $('rights-yes').disabled = true;
+        resolver = res; busy = false;
+        $('rights-check').checked = false; sync();
+        $('rights-ver').textContent = '확인 문구 판 ' + rightsVersion();
+        $('rights-max').textContent = Math.round(CFG.imageMaxBytes / 1e6) + 'MB';
+        msg(note ? 'warn' : '', note || '');
         dlg.showModal();
       });
     };
   })();
+  /* 업로드 + 서버가 권리 확인을 요구하면(403 rights_required) 확인 창을 다시 띄우고 한 번 더 */
+  function uploadChecked(file, onProgress, retried) {
+    return uploadAsset(file, onProgress).then(function (r) {
+      if (r.status === 403 && r.data && r.data.code === 'rights_required' && !retried) {
+        rightsForget(r.data);
+        return askRights('서버에 그림 권리 확인 기록이 없습니다' + (rightsInfo() ? '(문구 판 ' + rightsVersion() + ')' : '') + '. 다시 확인해 주세요.').then(function (ok) {
+          if (!ok) { var e = userErr('그림 권리 확인을 하지 않아 그림을 올리지 않았습니다.'); e.rights = true; throw e; }
+          return uploadChecked(file, onProgress, true);
+        });
+      }
+      return r;
+    });
+  }
   function pickSlotImage(n) {
     if (!tpl || !tpl.objs[n] || tpl.uploading[n]) return;
+    if (srv.on && imagesClosedNow()) { slotMsg(n, 'warn', SLOT_CLOSED); return; }
     selectSlot(n);
     var go = function () { pendingSlot = n; $('tpl-img').click(); };
     if (srv.on && !rightsOk()) { askRights().then(function (ok) { if (ok) go(); }); return; }
@@ -1962,7 +2313,7 @@
     checkImageFile(f, IMG_TPL).then(function () {
       slotProgress(n, 0);
       slotMsg(n, '', '올리는 중… 0%');
-      return uploadAsset(f, function (p) {
+      return uploadChecked(f, function (p) {
         slotProgress(n, p);
         slotMsg(n, '', p >= 1 ? '서버에서 그림을 확인하는 중…' : '올리는 중… ' + Math.round(p * 100) + '%');
       });
@@ -2065,12 +2416,14 @@
     if (longSide > maxLong + 1e-6) return { ok: false, msg: '긴 변이 ' + fmtMm(maxLong) + 'mm를 넘어 한 장의 PDF로 만들 수 없습니다' + (extra ? ' (도련·재단선 여백 포함)' : '') + '.' };
     return { ok: true, w: Math.round(w * 1000) / 1000, h: h };
   }
+  function termsVer() { return String(CFG.termsVersion == null ? '' : CFG.termsVersion).trim(); }
   function issueSpec() {
     if (mode !== 'template' || !tpl) return null;
     var s = getSpec(), sc = sizeCheck();
     if (sc.w) s.size = { w_mm: sc.w };
     s.print = { bleed_mm: Number($('iss-bleed').value || 0), marks: !!$('iss-marks').checked };
-    s.terms_version = String(CFG.termsVersion || '');
+    var tv = termsVer();
+    if (tv) s.terms_version = tv;      // 빈 값이면 키를 뺀다 (wave5-Q 4번)
     return s;
   }
   function renderSummary() {
@@ -2120,6 +2473,11 @@
         return { block: true };
       }
     } else el.textContent = '남은 발급 건수를 확인하지 못했습니다. 요청하면 서버가 한도를 확인합니다.';
+    if (me.terms_required === true && !termsVer()) {
+      tier.classList.add('err');
+      tier.textContent = '약관 판이 설정되지 않아 지금은 인쇄 파일을 만들 수 없습니다. 운영자에게 문의해 주세요.';
+      return { block: true };
+    }
     if (me.tier_fresh === false) tier.textContent = '만들기를 누르면 회원 등급을 다시 확인해야 할 수 있습니다.';
     return { block: false };
   }
@@ -2174,7 +2532,7 @@
       '실제 문구는 사용자와 법률 검토로 확정해야 합니다(B05, D18). 확정 전에는 이 자리 표시를 실제 서비스에 게시하지 마세요.]'));
     var tu = safeLink(CFG.termsUrl);
     if (tu) { tt.appendChild(document.createElement('br')); tt.appendChild(linkBtn('약관 전문 보기', tu, false)); }
-    $('iss-terms-ver').textContent = String(CFG.termsVersion || '');
+    $('iss-terms-ver').textContent = termsVer() || '(정해지지 않음)';
     $('iss-agree').checked = false;
     renderSummary(); renderNotes();
     formState = renderQuota();
@@ -2200,7 +2558,11 @@
     var pre = srv.dirty ? flushSave() : Promise.resolve();
     pre.then(function () {
       return api('GET', '/api/me').then(function (r) {
-        if (r.status === 200 && r.data && typeof r.data.sub === 'string') { srv.me = r.data; if (typeof r.data.csrf === 'string') srv.csrf = r.data.csrf; return true; }
+        if (r.status === 200 && r.data && typeof r.data.sub === 'string') {
+          srv.me = r.data; if (typeof r.data.csrf === 'string') srv.csrf = r.data.csrf;
+          applyLimits(r.data.limits, 'server'); syncSlotLocks();
+          return true;
+        }
         if (r.status === 401) { loggedOut(); stopScreen('로그인이 만료되었습니다', '다시 로그인한 뒤 인쇄 파일을 만들 수 있습니다. 편집 내용은 이 브라우저에 보관됩니다.'); return false; }
         return true;   // 회원 정보를 못 받아도 요청은 서버가 다시 판단
       }, function () { return true; });
@@ -2260,7 +2622,7 @@
         stopScreen('요청이 너무 잦습니다', msg + '.' + retryAt(r), [btn('다시 시도', function () { openIssue(); })]); return;
       }
       if (r.status === 400 && code === 'image_edits_closed') {
-        imageEditsClosed = true; updateAllSlots();
+        imageEditsClosed = true; if (srv.me && srv.me.image_edits !== undefined) srv.me.image_edits = false; updateAllSlots();
         stopScreen('그림을 바꾼 인쇄 파일은 아직 만들 수 없습니다',
           '지금 서버 설정에서는 회원이 올린 그림을 넣은 인쇄 파일을 받지 않습니다. 그림 칸을 원래대로 돌리면 글자만 바꾼 인쇄 파일을 만들 수 있습니다. 올린 그림은 디자인에 그대로 남습니다.',
           [btn('그림 칸을 원래대로 돌리고 다시 보기', function () { resetImageSlots().then(openIssue); }, 'primary')]);
@@ -2279,12 +2641,12 @@
   function resetImageSlots() {
     if (!tpl) return Promise.resolve();
     return Promise.all(tpl.images.map(function (n) { return setSlotImage(n, null, null); })).then(function () {
-      snap(); tpl.images.forEach(function (n) { slotMsg(n, '', SLOT_HELP); updateSlotPpi(n); });
+      snap(); tpl.images.forEach(function (n) { slotMsg(n, '', slotHelp()); updateSlotPpi(n); }); syncSlotLocks();
     });
   }
 
   /* 작업 상태: 5초 간격 조회 (창을 닫으면 멈추고, 내 작업함에서 다시 열면 이어서) */
-  function stopPolling() { clearTimeout(iss.timer); iss.timer = null; }
+  function stopPolling() { clearTimeout(iss.timer); iss.timer = null; $('job-poll').textContent = ''; }
   function showJob(id, note) {
     stopPolling();
     iss.job = id;
@@ -2301,27 +2663,40 @@
     if (iss.job !== id || !$('dlg-issue').open) return;
     api('GET', '/api/jobs/' + encodeURIComponent(id)).then(function (r) {
       if (iss.job !== id) return;
-      if (r.status === 200 && r.data && typeof r.data.status === 'string') { renderJob(r.data); return; }
+      if (r.status === 200 && r.data && typeof r.data.status === 'string') { renderJob(r.data, r); return; }
       if (r.status === 401) { loggedOut(); jobScreen('로그인이 만료되었습니다', '다시 로그인하면 "내 작업함"에서 이어 볼 수 있습니다.', []); return; }
       if (r.status === 404) { forgetJob(id); jobScreen('작업을 찾을 수 없습니다', '지워졌거나 다른 회원의 작업입니다.', []); return; }
-      jobScreen(null, '상태를 확인하지 못했습니다. 잠시 뒤 다시 확인합니다. ' + serverMsg(r, ''), null);
-      schedulePoll(id);
+      jobScreen(null, (r.status === 429 ? '상태 확인 요청이 너무 잦습니다. ' : '상태를 확인하지 못했습니다. ') + '잠시 뒤 다시 확인합니다. ' + serverMsg(r, ''), null);
+      schedulePoll(id, waitMs(null, r));
     }, function () {
       if (iss.job !== id) return;
       jobScreen(null, '연결이 끊겨 상태를 확인하지 못했습니다. 잠시 뒤 다시 확인합니다.', null);
-      schedulePoll(id);
+      schedulePoll(id, waitMs(null, null));
     });
   }
-  function schedulePoll(id) {
+  /* 다음 조회까지(ms). 서버의 poll_after_sec를 따르고(null이면 그만 = null), 없으면 Retry-After, 둘 다 없으면 config.js pollMs */
+  function waitMs(d, r) {
+    var clamp = function (ms) { return Math.min(600000, Math.max(200, ms)); };
+    if (d && Object.prototype.hasOwnProperty.call(d, 'poll_after_sec')) {
+      var v = d.poll_after_sec;
+      if (v === null) return null;
+      if (typeof v === 'number' && isFinite(v) && v > 0) return clamp(v * 1000);
+    }
+    var ra = r ? parseFloat(r.retryAfter) : NaN;
+    if (ra > 0 && isFinite(ra)) return clamp(ra * 1000);
+    return clamp(Number(CFG.pollMs) || 5000);
+  }
+  function schedulePoll(id, ms) {
     clearTimeout(iss.timer);
-    iss.timer = setTimeout(function () { pollJob(id); }, Math.max(200, Number(CFG.pollMs) || 5000));
+    iss.timer = setTimeout(function () { pollJob(id); }, ms == null ? waitMs(null, null) : ms);
+    $('job-poll').textContent = '약 ' + Math.max(1, Math.round((ms == null ? waitMs(null, null) : ms) / 1000)) + '초 뒤 상태를 다시 확인합니다.';
   }
   function jobScreen(state, detail, actions) {
     if (state != null) $('job-state').textContent = state;
     $('job-detail').textContent = detail || '';
     if (actions) { var box = $('job-actions'); box.textContent = ''; actions.forEach(function (a) { if (a) box.appendChild(a); }); }
   }
-  function renderJob(d) {
+  function renderJob(d, r) {
     var st = d.status, id = iss.job;
     if (typeof d.issue_id === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(d.issue_id)) $('job-id').textContent = d.issue_id;
     var steps = $('job-steps');
@@ -2363,7 +2738,8 @@
     } else {
       jobScreen('알 수 없는 상태', '', []);
     }
-    if (!TERMINAL[st]) schedulePoll(id); else stopPolling();
+    var wait = TERMINAL[st] ? null : waitMs(d, r);
+    if (wait == null) stopPolling(); else schedulePoll(id, wait);
   }
   function reissueActions(d) {
     var left = typeof d.reissue_left === 'number' ? d.reissue_left : 0;
@@ -2408,11 +2784,65 @@
     saveJobs(list);
   }
   function forgetJob(id) { saveJobs(localJobs().filter(function (j) { return j.id !== id; })); }
+  /* 내 작업함 (wave5-Q): 서버의 내 작업 목록(GET /api/jobs, 다른 기기에서 요청한 것도 보임).
+     목록 API가 없는 옛 서버거나 실패하면 이 브라우저 기록 + 알림에 나온 작업으로 대신한다. */
+  function jobHead(j) {
+    return (j.product_id ? '상품 ' + j.product_id + ' · ' : '') + (j.t ? fmtTime(j.t) + ' · ' : '');
+  }
+  function jobRow(j) {
+    var row = document.createElement('li'); row.setAttribute('data-id', j.id);
+    var info = document.createElement('div'); info.className = 'info';
+    var b = document.createElement('b'); b.textContent = j.issue_id || j.id;
+    var sp = document.createElement('span'); sp.textContent = jobHead(j) + (j.state || '상태 확인 중…');
+    info.appendChild(b); info.appendChild(sp);
+    var acts = document.createElement('div'); acts.className = 'acts';
+    acts.appendChild(btn('보기', function () { $('dlg-jobs').close(); showJob(j.id, ''); }));
+    row.appendChild(info); row.appendChild(acts);
+    if (j.status) row.setAttribute('data-status', j.status);
+    $('jobs-list').appendChild(row);
+    return { row: row, b: b, sp: sp };
+  }
+  function itemState(it) {
+    var st = STATE_KO[it.status] || '알 수 없는 상태';
+    if ((it.status === 'ready' || it.status === 'downloaded') && typeof it.expires_at === 'string') st += ' · 받을 수 있는 기한 ' + it.expires_at.slice(0, 19);
+    if ((it.status === 'ready' || it.status === 'downloaded') && typeof it.downloads === 'number' && typeof it.max_downloads === 'number')
+      st += ' · 받은 횟수 ' + it.downloads + '/' + it.max_downloads + '회';
+    return st;
+  }
+  function loadJobPage(before) {
+    var msg = $('jobs-msg'), more = $('jobs-more');
+    more.hidden = true;
+    return api('GET', '/api/jobs?limit=30' + (before ? '&before=' + encodeURIComponent(before) : '')).then(function (r) {
+      if (r.status === 401) { loggedOut(); $('dlg-jobs').close(); return true; }
+      if (r.status !== 200 || !r.data || !Array.isArray(r.data.items)) return false;
+      var shown = {};
+      r.data.items.forEach(function (it) {
+        if (!it || typeof it.id !== 'string' || !JOB_RE.test(it.id) || typeof it.status !== 'string') return;
+        shown[it.id] = 1;
+        jobRow({ id: it.id, issue_id: typeof it.issue_id === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(it.issue_id) ? it.issue_id : null,
+          product_id: validPid(it.product_id) ? it.product_id : null, t: typeof it.created === 'number' ? it.created * 1000 : 0,
+          status: STATE_KO[it.status] ? it.status : 'unknown', state: itemState(it) });
+      });
+      var n = $('jobs-list').children.length;
+      var next = typeof r.data.next === 'string' && JOB_RE.test(r.data.next) ? r.data.next : null;
+      msg.textContent = n ? '내 인쇄 파일 작업입니다(다른 기기에서 요청한 것 포함, 최근 ' + n + '건' + (next ? ', 더 있음' : '') + ').' :
+        '요청한 인쇄 파일 작업이 없습니다.';
+      if (next) { more.hidden = false; more.onclick = function () { more.hidden = true; msg.textContent = '불러오는 중…'; loadJobPage(next); }; }
+      /* 전체 목록을 받았으면 서버에 없는 브라우저 기록(지워진 작업)은 정리한다 */
+      if (!before && !next) saveJobs(localJobs().filter(function (j) { return shown[j.id]; }));
+      return true;
+    }, function () { return false; });
+  }
   function openJobs() {
     if (!srv.on) return;
     var dlg = $('dlg-jobs'), ul = $('jobs-list'), msg = $('jobs-msg');
-    ul.textContent = ''; msg.textContent = '불러오는 중…';
+    ul.textContent = ''; msg.textContent = '불러오는 중…'; $('jobs-more').hidden = true;
     if (!dlg.open) dlg.showModal();
+    loadJobPage(null).then(function (ok) { if (!ok) openJobsLegacy(); });
+  }
+  function openJobsLegacy() {
+    var ul = $('jobs-list'), msg = $('jobs-msg');
+    ul.textContent = '';
     var list = localJobs();
     api('GET', '/api/notifications').then(function (r) {
       if (r.status === 200 && r.data && Array.isArray(r.data.items)) {
@@ -2423,19 +2853,12 @@
       }
     }, function () {}).then(function () {
       list = list.slice(0, 20);
-      msg.textContent = list.length ? '이 브라우저에서 요청한 작업과 알림에 나온 작업입니다 (최근 ' + list.length + '건).' : '요청한 인쇄 파일 작업이 없습니다.';
+      msg.textContent = list.length ? '서버의 작업 목록을 받지 못해 이 브라우저에서 요청한 작업과 알림에 나온 작업만 보입니다 (최근 ' + list.length + '건).' :
+        '요청한 인쇄 파일 작업이 없습니다.';
       list.forEach(function (j) {
-        var row = document.createElement('li'); row.setAttribute('data-id', j.id);
-        var info = document.createElement('div'); info.className = 'info';
-        var b = document.createElement('b'); b.textContent = j.id;
-        var sp = document.createElement('span'); sp.textContent = (j.product_id ? '상품 ' + j.product_id + ' · ' : '') + (j.t ? fmtTime(j.t) + ' · ' : '') + '상태 확인 중…';
-        info.appendChild(b); info.appendChild(sp);
-        var acts = document.createElement('div'); acts.className = 'acts';
-        acts.appendChild(btn('보기', function () { dlg.close(); showJob(j.id, ''); }));
-        row.appendChild(info); row.appendChild(acts);
-        ul.appendChild(row);
+        var el = jobRow(j), row = el.row, b = el.b, sp = el.sp;
         api('GET', '/api/jobs/' + encodeURIComponent(j.id)).then(function (r) {
-          var head = (j.product_id ? '상품 ' + j.product_id + ' · ' : '') + (j.t ? fmtTime(j.t) + ' · ' : '');
+          var head = jobHead(j);
           if (r.status === 200 && r.data) {
             if (typeof r.data.issue_id === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(r.data.issue_id)) b.textContent = r.data.issue_id;
             sp.textContent = head + (STATE_KO[r.data.status] || '알 수 없는 상태') + (r.data.status === 'queued' && typeof r.data.ahead === 'number' ? ' (앞에 ' + r.data.ahead + '건)' : '');
@@ -2563,6 +2986,7 @@
     getDoc: currentDoc,
     setTemplateText: function (n, v) { if (mode === 'template' && tpl && tpl.objs[n]) { var r = setTplText(n, v); snap(); return r.value; } return null; },
     flushSave: function () { return flushSave(); },
+    mapFont: function (n, p) { return mapFont(n, p); },
     histInfo: function () { return { n: hist.length, chars: histChars, pool: poolById.size, hi: hi }; },
     server: function () { return { on: srv.on, designId: srv.designId, rev: srv.rev, dirty: srv.dirty, conflict: !!srv.conflict }; },
     issueSpec: function () { return issueSpec(); },

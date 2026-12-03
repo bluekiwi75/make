@@ -26,7 +26,7 @@ def job(jid=JID, pid='P1', **kw):
 def env(tmp_path, monkeypatch):
     for k in list(os.environ):
         # 렌더 필수 설정(DS_ICC, conftest가 정함)은 남긴다: 작업기가 시작할 때 점검한다
-        if k.startswith(('DS_', 'STUB_')) and k not in ('DS_ICC', 'DS_ALLOW_NO_ICC'):
+        if k.startswith(('DS_', 'STUB_')) and k not in ('DS_ICC', 'DS_ICC_DEV', 'DS_ALLOW_NO_ICC'):
             monkeypatch.delenv(k)
     src = tmp_path / 'src'
     src.mkdir()
@@ -177,13 +177,34 @@ def test_render_timeout_retries_then_fails_and_kills_children(env, monkeypatch):
 
 
 def test_crash_and_transient_fail_are_bounded(env, monkeypatch):
-    for mode, jid in (('crash', 'DS-20261203-00000000000C'), ('failtmp', 'DS-20261203-00000000000F')):
+    # wave5: 결과 파일 없이 죽는 렌더(메모리 부족 가능)는 DS_WORKER_CRASH_MAX(기본 2)번째에 재시도를 멈추고 보류로 보고
+    for mode, jid, n in (('crash', 'DS-20261203-00000000000C', 2), ('failtmp', 'DS-20261203-00000000000F', 4)):
         monkeypatch.setenv('STUB_MODE', mode)
         fq = env.fq([job(jid)])
         before = env.renders()
         env.worker(fq).run(once=True)
-        assert env.renders() - before == 4, mode
+        assert env.renders() - before == n, mode
         assert len(fq.fails) == 1, mode
+        if mode == 'crash':
+            e = fq.fails[0][1]
+            assert e['hold'] is True and '비정상 종료(메모리 부족 가능)' in e['error'] and '2회' in e['error'], e
+
+
+def test_crash_max_setting_and_exit_without_result(env, monkeypatch, tmp_path):
+    """렌더가 신호 없이 끝났어도 결과 파일이 없으면 같은 '비정상 종료(메모리 부족 가능)'로 센다"""
+    monkeypatch.setenv('DS_WORKER_CRASH_MAX', '3')
+    monkeypatch.setenv('STUB_MODE', 'crash')
+    fq = env.fq([job()])
+    env.worker(fq).run(once=True)
+    assert env.renders() == 3 and fq.fails[0][1]['hold'] is True and '3회' in fq.fails[0][1]['error']
+    # 종료 코드 0인데 결과 파일이 없음(상한 아래 라이브러리 초기화 실패처럼)
+    stub = tmp_path / 'noresult.py'
+    stub.write_text('import argparse\nap = argparse.ArgumentParser(); ap.add_argument("job"); ap.add_argument("--out");'
+                    ' ap.add_argument("--work"); ap.add_argument("--result-json")\nap.parse_args()\n', encoding='utf8')
+    monkeypatch.setenv('DS_WORKER_CRASH_MAX', '1')
+    fq2 = env.fq([job('DS-20261203-0000000000CC')])
+    env.worker(fq2, render=str(stub)).run(once=True)
+    assert fq2.fails and '비정상 종료(메모리 부족 가능): 종료 코드 0, 결과 파일 없음' in fq2.fails[0][1]['error']
 
 
 @pytest.mark.parametrize('result', ['1', '0'])
@@ -215,7 +236,7 @@ def test_upload_drop_reuploads_same_pdf(env):
 
 def test_attempt_count_survives_restart(env, monkeypatch):
     """서버가 점유 연장을 모를 때(404): 실패하면 횟수만 남기고 손을 뗀다 → 재점유·재시작에도 횟수가 이어져 상한에서 끝남"""
-    monkeypatch.setenv('STUB_MODE', 'crash')
+    monkeypatch.setenv('STUB_MODE', 'failtmp')
     fq = env.fq([job() for _ in range(10)], hb='none')
     results = []
     for i in range(6):                           # 작업기를 매번 새로 띄운 것처럼
@@ -226,6 +247,18 @@ def test_attempt_count_survives_restart(env, monkeypatch):
     assert results == ['retry_later'] * 3 + ['failed', 'failed', 'failed'][:len(results) - 3]
     assert env.renders() == 4                    # 상한 뒤에는 렌더하지 않고 바로 실패 보고
     assert fq.fails and all('4회 시도 후 실패' in f[1]['error'] for f in fq.fails)
+
+
+def test_crash_count_survives_restart(env, monkeypatch):
+    """비정상 종료 횟수도 시도 기록에 남아 재시작·재점유에도 이어진다(2번째에 보류, 그 뒤로는 렌더하지 않음)"""
+    monkeypatch.setenv('STUB_MODE', 'crash')
+    fq = env.fq([job() for _ in range(5)], hb='none')
+    results = []
+    for i in range(4):
+        w = env.worker(fq)
+        st, body = DW.call(fq.url + '/api/worker/claim', 'POST', b'', w.auth)
+        results.append(w.process(json.loads(body)))
+    assert results == ['retry_later', 'hold', 'hold', 'hold'] and env.renders() == 2
 
 
 # ------------------------------------------------------------ 점유 연장
@@ -338,7 +371,7 @@ def test_reissue_req_serial_separates_requests_and_claim_announces_features(env)
     w.run(once=True)                              # 요청 2(같은 차수, 다른 일련번호): 시간 추정 없이 새 요청으로 처리
     assert len(fq.fails) == 1 and fq.uploads[-1]['sha'] == fq.uploads[0]['sha'] and env.renders() == 1
     body = json.loads(fq.claim_bodies[0])          # claim 본문에 이름·기능을 알림(대기열이 reissue_req를 넣어 줌)
-    assert body == {'worker': w.name, 'features': ['reissue_req']}
+    assert body == {'worker': w.name, 'features': ['reissue_req', 'preview']}     # wave5: 미리보기 작업을 받을 수 있음도 알림
 
 
 def test_worker_name_is_ascii_for_queue(env, monkeypatch):

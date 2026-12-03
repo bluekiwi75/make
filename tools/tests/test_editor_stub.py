@@ -61,6 +61,13 @@ def build_templates():
     return tpls, assets
 
 
+# 실제 ds_queue.public_limits()의 키와 같다(값은 ds_config 기본값 기준)
+LIMITS = {'spec_version': 1, 'bleed_min_mm': 0, 'bleed_max_mm': 3, 'size_min_pct': 10, 'size_max_pct': 2000, 'size_max_long_mm': 10000,
+          'page_max_mm': 5000, 'marks_slug_mm': 5, 'max_texts': 50, 'max_text_len': 200, 'max_name_len': 100, 'max_images': 20,
+          'image_types': ['image/jpeg', 'image/png'], 'image_max_bytes': 20000000, 'image_max_pixels': 50000000, 'image_max_side': 10000,
+          'preview_side': 2000, 'asset_quota_bytes': 500000000, 'design_max_bytes': 2000000, 'design_max': 100, 'design_max_assets': 20}
+
+
 class Stub:
     def __init__(self, api=True, upstream=None):
         self.api = api
@@ -79,7 +86,15 @@ class Stub:
         self.jobs = {}                # id -> {'spec', 'script': [(status, extra)], 'i'}
         self.job_replies = []         # POST /api/jobs 응답을 차례로 덮어씀: (code, body, headers)
         self.job_script = None        # 새 작업의 상태 순서(없으면 기본)
-        self.image_edits = True       # False면 그림 편집 발급을 400 image_edits_closed
+        self.image_edits = True       # False면 그림 편집 발급을 400 image_edits_closed (me.image_edits에도 반영)
+        # wave5-Q 서버 API 흉내: 한도(limits), 권리 확인(rights), 작업 목록, 조회 간격(poll_after_sec)
+        self.limits = dict(LIMITS)
+        self.rights_required = True   # 실제 서버 기본(DS_REQUIRE_RIGHTS_ACK=1)과 같게
+        self.rights_version = None    # DS_RIGHTS_TERMS_VERSION
+        self.rights_acked = {}        # 판 -> 처음 확인 시각
+        self.legacy_me = False        # True면 /api/me에 rights·limits·image_edits가 없는 옛 서버
+        self.poll_after = 0.25        # 진행 중 작업의 poll_after_sec (None이면 키를 넣지 않음)
+        self.asset_fail = None        # (code, body): 다음 그림 업로드를 이 응답으로
         stub = self
 
         class H(BaseHTTPRequestHandler):
@@ -181,12 +196,16 @@ class Stub:
         if m == 'GET' and len(p) == 4 and p[:2] == ['api', 'templates'] and p[3] == 'preview':
             if p[2] in self.previews: return h.send(200, self.previews[p[2]], 'image/png')
             return h.send(404, {'error': '없음'})
+        if m == 'GET' and p == ['api', 'config']:
+            return h.send(200, self.public_config())
         if not (h.member() or (self.upstream and 'ds_session=' in h.headers.get('Cookie', ''))):
             return h.send(401, {'error': '로그인이 필요합니다', 'code': 'login_required'})
         if m in ('POST', 'PUT', 'DELETE') and h.headers.get('X-CSRF-Token') != CSRF:
             return h.send(403, {'error': '위조 방지 토큰', 'code': 'csrf'})
         if m == 'GET' and p == ['api', 'me']:
-            return h.send(200, self.me)
+            return h.send(200, self.me_view())
+        if p == ['api', 'rights']:
+            return self.rights_api(h, m, body)
         if p[:2] == ['api', 'assets']:
             return self.assets_api(h, m, p[2:], raw)
         if p[:2] == ['api', 'jobs']:
@@ -267,9 +286,61 @@ class Stub:
         return h.send(404, {'error': '없는 주소'})
 
 
+    # ---- wave5-Q: 공개 설정, 회원 정보, 권리 확인
+    def public_config(self):
+        return {'image_edits': self.image_edits, 'limits': self.limits,
+                'poll': {'rendering_sec': 5, 'queued_sec': 10, 'per_ahead_sec': 2, 'max_sec': 60},
+                'rights': {'required': self.rights_required, 'terms_version': self.rights_version}, 'terms_required': False}
+
+    def rights_state(self):
+        want = self.rights_version
+        if want:
+            return (want in self.rights_acked, want if want in self.rights_acked else None, self.rights_acked.get(want))
+        if not self.rights_acked:
+            return (False, None, None)
+        v = max(self.rights_acked, key=lambda k: self.rights_acked[k])
+        return (True, v, self.rights_acked[v])
+
+    def me_view(self):
+        out = dict(self.me)
+        if self.legacy_me:
+            return out
+        cfg = self.public_config()
+        acked, ver, ts = self.rights_state()
+        out.setdefault('image_edits', cfg['image_edits'])
+        out.setdefault('limits', cfg['limits'])
+        out.setdefault('poll', cfg['poll'])
+        out.setdefault('terms_required', False)
+        out.setdefault('rights', dict(cfg['rights'], acked=acked, acked_version=ver, acked_at=ts))
+        return out
+
+    def rights_api(self, h, m, body):
+        if m == 'GET':
+            acked, ver, ts = self.rights_state()
+            return h.send(200, {'required': self.rights_required, 'terms_version': self.rights_version, 'acked': acked,
+                                'acked_version': ver, 'acked_at': ts})
+        if m != 'POST':
+            return h.send(404, {'error': '없는 주소'})
+        tv = body.get('terms_version') if isinstance(body, dict) else None
+        if not isinstance(body, dict) or set(body) - {'terms_version'} or not isinstance(tv, str) or not re.fullmatch(r'[0-9A-Za-z._-]{1,20}', tv):
+            return h.send(400, {'error': '형식 오류 (terms_version)', 'code': 'terms_version'})
+        if self.rights_version and tv != self.rights_version:
+            return h.send(409, {'error': '권리 확인 문구가 바뀌었습니다. 새 문구를 읽고 다시 확인해 주세요', 'code': 'rights_version',
+                                'terms_version': self.rights_version})
+        first = tv not in self.rights_acked
+        self.rights_acked.setdefault(tv, self.now())
+        return h.send(201 if first else 200, {'ok': True, 'terms_version': tv, 'acked_at': self.rights_acked[tv]})
+
     # ---- A20 그림 (실제 ds_queue.upload_asset의 응답 모양)
     def assets_api(self, h, m, p, raw):
         if m == 'POST' and not p:
+            if self.rights_required and not self.rights_state()[0]:
+                return h.send(403, {'error': '그림을 올리기 전에 "이 그림을 쓸 권리가 있습니다" 확인이 필요합니다', 'code': 'rights_required',
+                                    'terms_version': self.rights_version})
+            if self.asset_fail:
+                code, b = self.asset_fail
+                self.asset_fail = None
+                return h.send(code, b)
             if self.upload_delay:
                 time.sleep(self.upload_delay)
             if len(raw) > 20_000_000:
@@ -313,15 +384,50 @@ class Stub:
             out['download_url'] = '/d/' + base64.urlsafe_b64encode(jid.encode()).decode().rstrip('=') + '.0123456789abcdef'
         if st in ('ready', 'downloaded', 'expired'):
             out['reissue_left'] = 2 - j['reissue']
+        if st in ('queued', 'reissue_queued'):
+            out['ahead'] = 0
+        if self.poll_after is not None or st in self.TERMINAL:
+            out['poll_after_sec'] = None if st in self.TERMINAL else self.poll_after
         out.update(extra)
         return out
+
+    TERMINAL = ('ready', 'downloaded', 'expired', 'failed', 'hold')
+
+    def job_list(self, h):
+        """GET /api/jobs?limit&before (실제 ds_queue.list_jobs 모양: 최근 순, 편집 내용 없음, 상태는 조회해도 진행하지 않음)"""
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(h.path).query)
+        limit = int(qs.get('limit', ['30'])[0])
+        ids = sorted(self.jobs, key=lambda k: (self.jobs[k].get('created', 0), k), reverse=True)
+        if 'before' in qs:
+            if qs['before'][0] not in ids:
+                return h.send(400, {'error': '목록 위치(before)가 틀립니다', 'code': 'bad_cursor'})
+            ids = ids[ids.index(qs['before'][0]) + 1:]
+        items = []
+        for jid in ids[:limit]:
+            j = self.jobs[jid]
+            st, extra = j['script'][min(max(j['i'] - 1, 0), len(j['script']) - 1)]
+            it = {'id': jid, 'issue_id': jid + ('-R%d' % j['reissue'] if j['reissue'] else ''), 'product_id': (j.get('spec') or {}).get('product_id'),
+                  'status': st, 'created': j.get('created', 0), 'finished': None, 'reissue': j['reissue'], 'reissue_pending': st == 'reissue_queued',
+                  'downloads': extra.get('downloads', 0), 'max_downloads': 5, 'design_id': (j.get('spec') or {}).get('design_id'),
+                  'expires': None, 'expires_at': None}
+            if st in ('ready', 'downloaded'):
+                it['expires'] = 1796900000; it['expires_at'] = '2026-12-10 12:00:00'
+            items.append(it)
+        nxt = items[-1]['id'] if len(ids) > limit else None
+        return h.send(200, {'items': items, 'next': nxt, 'limit': limit})
+
+    def add_job(self, jid, spec, script=None, created=None, i=0):
+        """다른 기기에서 접수된 작업처럼 스텁에 바로 넣는다"""
+        with self.lock:
+            self.jobs[jid] = {'spec': spec, 'script': list(script or self.DEFAULT_SCRIPT), 'i': i, 'reissue': 0,
+                              'created': created if created is not None else self.now()}
 
     def jobs_api(self, h, m, p, body):
         if m == 'POST' and not p:
             if self.job_replies:
                 code, b, hdrs = self.job_replies.pop(0)
                 if code in (200, 201) and isinstance(b, dict) and b.get('id') and b['id'] not in self.jobs:
-                    self.jobs[b['id']] = {'spec': body, 'script': list(self.job_script or self.DEFAULT_SCRIPT), 'i': 0, 'reissue': 0}
+                    self.jobs[b['id']] = {'spec': body, 'script': list(self.job_script or self.DEFAULT_SCRIPT), 'i': 0, 'reissue': 0, 'created': self.now()}
                 return h.send(code, b, headers=hdrs)
             if not isinstance(body, dict) or not body.get('product_id'):
                 return h.send(400, {'error': '형식 오류'})
@@ -333,9 +439,11 @@ class Stub:
             with self.lock:
                 self.seq += 1
                 jid = 'DS-20261203-%012X' % (0xA0000 + self.seq)
-                self.jobs[jid] = {'spec': body, 'script': list(self.job_script or self.DEFAULT_SCRIPT), 'i': 0, 'reissue': 0}
+                self.jobs[jid] = {'spec': body, 'script': list(self.job_script or self.DEFAULT_SCRIPT), 'i': 0, 'reissue': 0, 'created': self.now()}
             q = self.me.get('quota') or {}
             return h.send(201, {'id': jid, 'status': 'queued', 'month_left': max(0, q.get('month_left', 30) - 1), 'day_left': max(0, q.get('day_left', 10) - 1)})
+        if m == 'GET' and not p:
+            return self.job_list(h)
         j = self.jobs.get(p[0]) if p else None
         if not j:
             return h.send(404, {'error': '작업을 찾을 수 없습니다'})

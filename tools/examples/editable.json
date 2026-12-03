@@ -1,0 +1,39 @@
+{
+ "format": "ds-editable",
+ "version": 1,
+ "products": {
+  "P1": {
+   "type": "ai",
+   "layers_id": null,
+   "fingerprint": "e142b1db0e96c90cfe4b69438321e951942112eb4c5e04a4775765fe4981795a",
+   "approved": false,
+   "approved_by": null,
+   "approved_at": null,
+   "approved_fp": null,
+   "fields": [
+    {
+     "name": "텍스트 1",
+     "text": "차 한잔의 여유",
+     "excluded": [],
+     "detected_align": null,
+     "needs_align": true,
+     "editable": true,
+     "align": "center",
+     "max_chars": 20,
+     "note": "예: 운영자가 가운데 정렬로 지정"
+    },
+    {
+     "name": "텍스트 2",
+     "text": "TEA HOUSE",
+     "excluded": [],
+     "detected_align": null,
+     "needs_align": true,
+     "editable": false,
+     "align": null,
+     "max_chars": null,
+     "note": "예: 상호는 고정"
+    }
+   ]
+  }
+ }
+}
