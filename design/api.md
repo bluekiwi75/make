@@ -52,6 +52,8 @@
 | DELETE | `/reservations/{id}` | 취소. `cancel_reservation()` 호출 |
 | GET | `/me/reservations?tab=upcoming|past|canceled` | 내 예약 |
 | GET | `/me/pass` | 사용 가능한 수강권과 남은 횟수 (`pass_balance`) |
+| GET | `/me/notifications` | 최근 50건 `{unread, notifications:[{id,type,title,body,at,read,classId}]}`. type: PROMOTED·CLASS_CANCELED·CLASS_CHANGED·ADMIN_CANCELED |
+| POST | `/me/notifications/read` | 내 미읽음 전부 읽음 |
 | GET | `/me/pass/history` | 수강권 내역(아래 "수강권 내역") |
 
 ### POST /reservations

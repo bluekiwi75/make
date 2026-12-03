@@ -6,6 +6,7 @@ import path from 'node:path';
 import { sign, verify, normalizePhone } from './auth.js';
 import { ApiError, toResponse } from './errors.js';
 import { issueCode, verifyCode } from './codes.js';
+import { renderNotification } from './notify.js';
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css' };
@@ -198,6 +199,18 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       passes: rows.map((r) => ({ id: r.pass_id, name: r.name, expiresOn: r.expires_on, remaining: r.remaining })) } };
   });
 
+  route('GET', '/me/notifications', async ({ user }) => {
+    const rows = await q(`select n.id, n.type, n.data, n.created_at, n.read_at, n.class_id, c.name as class_name, c.starts_at
+      from notifications n join classes c on c.id = n.class_id where n.member_id = $1 order by n.id desc limit 50`, [user.sub]);
+    const [u] = await q('select count(*)::int n from notifications where member_id = $1 and read_at is null', [user.sub]);
+    return { body: { unread: u.n, notifications: rows.map((r) => ({ id: Number(r.id), type: r.type, ...renderNotification(r, tz),
+      at: r.created_at, read: !!r.read_at, classId: r.class_id })) } };
+  });
+  route('POST', '/me/notifications/read', async ({ user }) => {
+    await q('update notifications set read_at = now() where member_id = $1 and read_at is null', [user.sub]);
+    return { body: { ok: true } };
+  });
+
   route('GET', '/me/pass/history', async ({ user }) => ({ body: { passes: await passHistory(user.sub) } }));
 
   // 수강권별 원장 내역(최신순)과 누적 잔액. 수강권 20장, 장당 최근 100건까지.
@@ -273,6 +286,11 @@ export function createServer(pool, { secret, otpMode = 'off', authMode, tz = 'As
       if (next.capacity < c.confirmed_count) throw new ApiError('CAPACITY_BELOW_CONFIRMED');
       await client.query(`update classes set name=$2, instructor=$3, starts_at=$4, ends_at=$5, capacity=$6 where id=$1`,
         [c.id, next.name, next.instructor, next.starts_at, next.ends_at, next.capacity]);
+      if (new Date(next.starts_at).getTime() !== new Date(c.starts_at).getTime()) {
+        await client.query(`insert into notifications (member_id, type, class_id, reservation_id, data)
+          select r.member_id, 'CLASS_CHANGED', r.class_id, r.id, jsonb_build_object('oldStartsAt', $2::timestamptz)
+          from reservations r where r.class_id = $1 and r.status in ('CONFIRMED', 'WAITLISTED')`, [c.id, c.starts_at]);
+      }
       const { rows: [f] } = await client.query('select fill_open_seats($1) as n', [c.id]);
       const { rows: [out] } = await client.query('select * from classes where id = $1', [c.id]);
       await client.query('commit');

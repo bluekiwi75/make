@@ -55,7 +55,7 @@ function editClass(card, c, act) {
     st = mk('시작', 'e-start', { type: 'datetime-local', value: local(new Date(c.startsAt)) }), en = mk('끝', 'e-end', { type: 'datetime-local', value: local(new Date(c.endsAt)) }),
     cap = mk(`정원 (지금 확정 ${c.confirmedCount}명보다 적게는 못 줄여요)`, 'e-cap', { type: 'number', min: Math.max(1, c.confirmedCount), value: c.capacity });
   const moved = c.confirmedCount + c.waitlistCount > 0;
-  if (moved) f.append(el('p', 'muted note', '시간을 바꾸면 예약한 회원에게 따로 알려 주세요. 정원을 늘리면 대기자가 순서대로 확정돼요.'));
+  if (moved) f.append(el('p', 'muted note', '시간을 바꾸면 예약한 회원의 앱 \'알림\'에 표시돼요. 정원을 늘리면 대기자가 순서대로 확정되고 알림이 가요.'));
   const row = el('div', 'row'); const save = el('button', null, '저장'); save.type = 'submit'; const no = el('button', 'ghost', '닫기'); no.type = 'button';
   no.onclick = () => f.remove(); row.append(save, no); f.append(row);
   f.onsubmit = async (e) => { e.preventDefault();
@@ -69,7 +69,7 @@ function editClass(card, c, act) {
 function cancelClass(card, c, act) {
   const had = card.querySelector('.confirm'); closePanels(card); if (had) return;
   const box = el('div', 'confirm'); const n = c.confirmedCount + c.waitlistCount;
-  box.append(el('p', null, n ? `확정 ${c.confirmedCount}명, 대기 ${c.waitlistCount}명의 예약이 모두 취소되고 확정자에게는 횟수가 돌아가요. 회원에게는 따로 알려 주세요.` : '예약한 회원이 없어요. 폐강하면 회원 화면에서 사라져요.'),
+  box.append(el('p', null, n ? `확정 ${c.confirmedCount}명, 대기 ${c.waitlistCount}명의 예약이 모두 취소되고 확정자에게는 횟수가 돌아가요. 예약한 회원의 앱 '알림'에 표시돼요. 급하면 직접 연락해 주세요.` : '예약한 회원이 없어요. 폐강하면 회원 화면에서 사라져요.'),
     el('p', 'muted', '폐강은 되돌릴 수 없어요.'));
   const row = el('div', 'row'); const yes = el('button', 'bad', '폐강하기'), no = el('button', 'ghost', '그만두기');
   no.onclick = () => box.remove();

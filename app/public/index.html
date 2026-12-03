@@ -6,7 +6,7 @@
 <body><div class="wrap" id="app"></div><nav class="nav" id="nav" hidden></nav>
 <script type="module">
 import { $, el, api, getToken, setToken, fmtTime, fmtDay, dayKey, toast, baseCss, passHistoryView, linkLogin } from './common.js';
-$('#css').textContent = baseCss;
+$('#css').textContent = baseCss + '.badge{display:inline-block;min-width:18px;margin-left:4px;padding:1px 5px;border-radius:99px;background:var(--bad);color:#fff;font:700 11px/16px system-ui;text-align:center}.card.note.unread{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}.newnote{width:100%;background:var(--accent-soft);color:var(--accent);border:0;text-align:left}';
 const app = $('#app'), nav = $('#nav');
 const state = { tab: 'classes', day: null, classes: [], pass: null, busy: new Set() };
 const studio = new URLSearchParams(location.search).get('studio') || (() => { try { return localStorage.getItem('studiomate.studio'); } catch { return null; } })();
@@ -58,6 +58,7 @@ function renderClasses() {
   app.replaceChildren(el('h1', null, '수업 예약'));
   const pb = el('button', 'passbar'); pb.append(el('span', null, '남은 수강 횟수'), el('b', null, `${state.pass.totalRemaining}회`), el('span', 'muted', '내역 ›'));
   pb.onclick = () => { state.tab = 'pass'; renderNav(); refresh(); }; app.append(pb);
+  if (state.unread) { const nb = el('button', 'newnote', `새 알림 ${state.unread}개 ›`); nb.onclick = () => { state.tab = 'notes'; renderNav(); refresh(); }; app.insertBefore(nb, pb); }
   const days = [...new Map(Array.from({ length: 7 }, (_, i) => { const d = new Date(Date.now() + i * 864e5).toISOString(); return [dayKey(d), d]; }))];
   const tabs = el('div', 'tabs'); tabs.setAttribute('role', 'tablist');
   for (const [k, iso] of days) { const b = el('button', 'tab', fmtDay(iso)); b.role = 'tab'; b.setAttribute('aria-selected', String(k === state.day)); b.onclick = () => { state.day = k; renderClasses(); }; tabs.append(b); }
@@ -126,7 +127,22 @@ function cancelBox(r) {
 }
 
 /* ---------- 흐름 ---------- */
-async function refresh() { if (state.tab === 'classes') { await loadClasses(); renderClasses(); } else if (state.tab === 'pass') await renderPass(); else await renderMine(); }
+async function refresh() {
+  if (state.tab !== 'notes') { try { state.unread = (await api('GET', '/me/notifications')).unread; } catch {} renderNav(); }
+  if (state.tab === 'classes') { await loadClasses(); renderClasses(); } else if (state.tab === 'pass') await renderPass();
+  else if (state.tab === 'notes') await renderNotes(); else await renderMine();
+}
+async function renderNotes() {
+  app.replaceChildren(el('h1', null, '알림'));
+  const { notifications } = await api('GET', '/me/notifications');
+  if (!notifications.length) app.append(el('p', 'empty', '아직 알림이 없어요. 대기 확정, 폐강, 시간 변경이 생기면 여기에 보여요.'));
+  for (const x of notifications) {
+    const c = el('div', 'card note' + (x.read ? '' : ' unread')); const mid = el('div'); mid.style.gridColumn = '1/-1';
+    mid.append(el('div', 'nm', x.title), el('div', null, x.body), el('div', 'sub', `${fmtDay(x.at)} ${fmtTime(x.at)}`));
+    c.append(mid); app.append(c);
+  }
+  if (notifications.some((x) => !x.read)) { try { await api('POST', '/me/notifications/read', {}); } catch {} state.unread = 0; renderNav(); }
+}
 async function renderPass() {
   app.replaceChildren(el('h1', null, '수강권 내역'), el('p', 'muted', '횟수가 언제, 왜 바뀌었는지 볼 수 있어요.'));
   try { app.append(...passHistoryView((await api('GET', '/me/pass/history')).passes, '아직 수강권이 없어요. 스튜디오에 문의해 주세요.')); }
@@ -134,8 +150,9 @@ async function renderPass() {
 }
 function renderNav() {
   nav.hidden = false; nav.replaceChildren();
-  for (const [k, t] of [['classes', '수업'], ['mine', '내 예약'], ['pass', '수강권'], ['out', '로그아웃']]) {
+  for (const [k, t] of [['classes', '수업'], ['mine', '내 예약'], ['pass', '수강권'], ['notes', '알림'], ['out', '로그아웃']]) {
     const b = el('button', null, t); if (k === state.tab) b.setAttribute('aria-current', 'page');
+    if (k === 'notes' && state.unread) { const d = el('span', 'badge', String(state.unread)); d.setAttribute('aria-label', `읽지 않은 알림 ${state.unread}개`); b.append(d); }
     b.onclick = async () => { if (k === 'out') { setToken(null); return renderLogin(); } state.tab = k; renderNav(); await refresh(); };
     nav.append(b);
   }
