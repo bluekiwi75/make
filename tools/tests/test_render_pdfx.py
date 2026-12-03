@@ -113,7 +113,9 @@ def test_rgb_conversion_uses_configured_icc(fx, tmp_path):
     b = raster_cmyk(os.path.join(f2, 'print.pdf'), tmp_path, 100, 'b')
     assert a[2:8, 2:8, 0].mean() > 5                           # 배경(240,200,120)은 기본 프로파일에서 시안이 조금 있음
     assert b[..., 0].max() == 0                                 # 시안 0 프로파일: 그림·벡터 모두 시안 없음
-    assert m2['colors']['rgb_images'] >= 2 and m2['colors']['rgb_left'] == 0
+    # A34(2026-12 wave4): PSD 그림 레이어는 render_psd가 직접 합성하며 같은 설정 ICC로 CMYK를 만들어 넣으므로
+    # ColorPrep가 바꿀 RGB 그림이 남지 않는다(전에는 Chromium이 넣은 RGB 그림을 ColorPrep가 바꿈: rgb_images >= 2).
+    assert m2['colors']['rgb_images'] == 0 and m2['colors']['rgb_left'] == 0
 
 
 @needs_render

@@ -1,0 +1,73 @@
+# 디스(DS) 알림 발송기 — systemd 서비스 예시 (PLAN A29 / DECISIONS D21)
+#
+# 웹서버(대기열 서버가 도는 장비)에 설치합니다. 작업기 장비가 아닙니다.
+# 대기열 서버(ds_queue.py)가 사건마다 "보낼 편지함"(queue.sqlite의 outbox 표)에 넣고, 이 서비스가 따로 돌며 어댑터로 보냅니다.
+# 대기열 서버와 같은 계정·같은 data 폴더를 씁니다(SQLite 파일과 -wal/-shm을 함께 쓰므로 읽기·쓰기 둘 다 필요).
+#
+# 경로(장비에 맞게):
+#   /opt/ds                    코드(root 소유)                    /opt/ds/venv   파이썬(발송기는 표준 라이브러리만 씀)
+#   /srv/ds-queue/data         대기열 서버의 --data 폴더(ds-queue 소유 700)
+#   /etc/ds/notify.env         환경 파일(root:root 600). SMTP 암호·웹훅 키 같은 비밀값은 여기에만
+#
+# 계속 도는 방식입니다(DS_NOTIFY_INTERVAL초마다 편지함 확인, 기본 30초). 타이머는 필요 없습니다.
+# 상태 확인: sudo -u ds-queue /opt/ds/venv/bin/python -I /opt/ds/tools/ds_notify.py --data /srv/ds-queue/data --status
+
+[Unit]
+Description=DS notification sender (outbox -> log|smtp|webhook)
+Documentation=file:/opt/ds/tools/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=ds-queue
+Group=ds-queue
+# DS_NOTIFY_ADAPTER(log|smtp|webhook, 기본 log = 드라이런), DS_PUBLIC_URL, DS_SMTP_* 등(예시: ds-notify.env.example)
+EnvironmentFile=/etc/ds/notify.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/opt/ds
+ExecStart=/opt/ds/venv/bin/python -I /opt/ds/tools/ds_notify.py --data /srv/ds-queue/data
+Restart=always
+RestartSec=30
+TimeoutStopSec=30
+
+# ---- 자원
+MemoryMax=256M
+TasksMax=32
+Nice=5
+
+# ---- 파일 시스템: 쓸 수 있는 곳은 대기열 data 폴더(편지함 DB, log 어댑터의 notify_outbox.log)뿐
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/srv/ds-queue/data
+InaccessiblePaths=-/srv/ds-originals -/srv/ds/endprintfile
+
+# ---- 권한·커널 보호 (파이썬 표준 라이브러리만 쓰므로 정리 서비스와 같은 수준으로 묶는다)
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# ---- 네트워크: smtp·webhook 어댑터는 메일 서버·위즈홈·회원 주소 조회(DS_MEMBER_LOOKUP_URL)로 나가야 한다.
+# log 어댑터만 쓰는 동안은 아래 두 줄을 PrivateNetwork=yes / RestrictAddressFamilies=AF_UNIX 로 바꿔도 된다.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# 사설망으로 나가지 않게(SSRF 방어). 메일 서버를 127.0.0.1(로컬 릴레이)로 쓰면 localhost는 허용해야 한다.
+IPAddressDeny=link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
+
+[Install]
+WantedBy=multi-user.target

@@ -51,8 +51,13 @@ def test_ai_newline_draws_two_lines(fx, tmp_path):
     (tmp_path / 'a').mkdir(); (tmp_path / 'b').mkdir()
     r1 = run_render(ai_job(fx, edits={'texts': [{'name': '텍스트 1', 'text': '커피'}]}), tmp_path / 'a')
     r2 = run_render(ai_job(fx, edits={'texts': [{'name': '텍스트 1', 'text': '커피\n커피'}]}), tmp_path / 'b')
-    assert r1[0] == 0 and r2[0] == 0
+    # wave4: 아래로 이어 그린 둘째 줄이 합성 AI의 "TEA HOUSE"와 실제로 겹친다 -> 글자 겹침 검사가 hold로 잡는다.
+    assert r1[0] == 0 and r2[0] == 2 and r2[2]['status'] == 'hold'
+    assert pf(r2[2], '글자 겹침')['result'] == 'fail' and '텍스트 2' in pf(r2[2], '글자 겹침')['detail']
     assert any('2줄' in w for w in r2[2]['warnings'])
+    r2 = run_render(ai_job(fx, edits={'texts': [{'name': '텍스트 1', 'text': '커피\n커피'}]}), tmp_path / 'b',
+                    env={'DS_TEXT_OVERLAP': 'warn'})          # 설정으로 경고만 하게 바꿀 수 있다
+    assert r2[0] == 0 and pf(r2[2], '글자 겹침')['result'] == 'warn'
     k1 = (raster_cmyk(os.path.join(r1[3], 'print.pdf'), tmp_path, 100, 'a')[..., 3] > 128).sum()
     k2 = (raster_cmyk(os.path.join(r2[3], 'print.pdf'), tmp_path, 100, 'b')[..., 3] > 128).sum()
     assert k2 > k1 * 1.6                                              # 두 번째 줄이 실제로 그려짐(사라지지 않음)

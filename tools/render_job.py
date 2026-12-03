@@ -74,7 +74,10 @@ def sh(cmd, timeout=300):
     except subprocess.TimeoutExpired:
         raise RetryableError('%s 시간 초과(%d초)' % (cmd[0], timeout))
     if r.returncode != 0:
-        raise JobError('%s 실패: %s' % (cmd[0], (r.stderr or b'').decode('utf8', 'replace').strip()[-300:]))
+        msg = (r.stderr or b'').decode('utf8', 'replace').strip()[-300:]
+        if r.returncode in (-9, -6, 137, 134) or re.search(r'VMerror|out of memory|Cannot allocate|MemoryError|std::bad_alloc', msg, re.I):
+            raise MemoryError('%s 메모리 부족(종료 코드 %d): %s' % (cmd[0], r.returncode, msg[-150:]))
+        raise JobError('%s 실패: %s' % (cmd[0], msg))
     return r.stdout.decode('utf8', 'replace')
 
 
@@ -162,9 +165,14 @@ def render_ai(job, work, warns, checks, cfg):
     if len(ms) != info['segs']:
         raise JobError('글자 구조를 해석하지 못했습니다 (%d != %d)' % (len(ms), info['segs']))
     hide = set(i for n in edits for i in texts[n]['segs'])
-    for i in sorted(hide, reverse=True):          # 교체할 글자는 "보이지 않게"(Tr 3): 뒤따르는 글자 위치가 유지된다
+    seg_tj = info.get('seg_tj') or []
+    if hide and len(seg_tj) != len(ms):
+        raise JobError('글자 위치 정보를 해석하지 못했습니다 (%d != %d)' % (len(seg_tj), len(ms)))
+    for i in sorted(hide, reverse=True):
+        # 교체할 글자는 같은 거리만큼 위치만 옮기는 TJ로 바꾼다(뒤따르는 글자 위치 유지). 예전의 Tr 3(보이지 않게)은
+        # Ghostscript 10.02.1이 이동 거리를 빼먹어 뒤 글자가 앞으로 당겨져 바꾼 글자와 겹쳤다(REVIEW R1, wave2 남은 것).
         m = ms[i]
-        stream = stream[:m.start()] + '3 Tr ' + stream[m.start():m.end()] + ' 0 Tr' + stream[m.end():]
+        stream = stream[:m.start()] + '[%s] TJ' % fmt(seg_tj[i]) + stream[m.end():]
     # 원본 AI의 페이지 부속 정보(일러스트레이터 자체 데이터, 축소판, 페이지 XMP)는 가져가지 않는다:
     # 제작자 이름·PC 경로가 들어 있을 수 있다(D18, A09).
     for key in PAGE_PRIVATE_KEYS:
@@ -179,8 +187,12 @@ def render_ai(job, work, warns, checks, cfg):
     c.translate(-mb[0], -mb[1])
     reg = {}
     min_scale = cfg['text_min_scale_pct']
+    pol, tol = cfg['text_overlap'], cfg['text_overlap_tol_pt']
+    new_boxes = {}
     for n, e in edits.items():
         l = texts[n]
+        if l.get('edit_block'):                 # 색을 못 읽음, 경로 위 글자 등: 원래 모양을 지킬 수 없음 -> 보류(wave4)
+            checks.append(('글자 편집 가능', 'fail', '%s: %s' % (n, '; '.join(l['edit_block']))))
         fam, ttf, subst = resolve_font(l['font'])
         if not ttf:                         # 표에는 있으나 TTF가 아닌 글꼴(예: Noto CJK OTF) -> 정해진 대체 글꼴
             fam, ttf, subst = FALLBACK[0], _find_ttf(FALLBACK[1] if is_bold(l['font']) else FALLBACK[2]), True
@@ -196,31 +208,94 @@ def render_ai(job, work, warns, checks, cfg):
         if miss:
             checks.append(('글꼴에 없는 글자', 'fail', '%s: %s (%s)' % (n, ' '.join('U+%04X' % ord(ch) for ch in miss[:8]), fam)))
         lines = txt.split('\n')
-        size = l['size_pt']
-        wid = max(pdfmetrics.stringWidth(s, fn, size) for s in lines)
+        # 원래 글자 행렬(크기·가로 배율·회전, R4)과 자간(Tc)을 그대로 쓴다. 옛 변환 결과(행렬 없음)는 크기만.
+        mtx = l.get('matrix') or [l['size_pt'], 0, 0, l['size_pt'], l['ox'], l['oy']]
+        ma, mb_, mc, md, me, mf = [float(v) for v in mtx]
+        sv = float(l.get('size_v') or math.hypot(mc, md) or l['size_pt'])
+        un = math.hypot(ma, mb_) or sv
+        hs = un / sv
+        ux, uy = ma / un, mb_ / un
+        vx, vy = mc / sv, md / sv
+        tcp = float(l.get('tc_em') or 0) * sv
+        ink0, ink1 = l.get('ink') or (0.0, l['w_pt'])
+        avail = max(0.0, ink1 - ink0) or l['w_pt']
+
+        def adv(s):                         # 사용자 공간 길이(가로 배율 포함, 줄임 전)
+            return (pdfmetrics.stringWidth(s, fn, sv) + tcp * len(s)) * hs
+
+        def ink_w(s):                       # 앞뒤 공백을 뺀 잉크 폭(마지막 글자 뒤 자간 제외)
+            s2 = s.strip()
+            return max(0.0, adv(s2) - tcp * hs) if s2 else 0.0
+        wid = max(ink_w(s) for s in lines)
         scale = 100.0
-        if e.get('fit', True) and wid > l['w_pt'] and l['w_pt'] > 0:
-            scale = max(min_scale, 100.0 * l['w_pt'] / wid)   # 원본 글자 폭보다 길면 가로로 줄임(최대 min_scale%)
-        if l['w_pt'] > 0 and wid * scale / 100 > l['w_pt'] * 1.02:
-            checks.append(('글자 넘침', 'fail', '%s: %.0f%%로 줄여도 원래 폭의 %.0f%%' % (n, scale, 100.0 * wid * scale / 100 / l['w_pt'])))
+        if e.get('fit', True) and wid > avail and avail > 0:
+            scale = max(min_scale, 100.0 * avail / wid)   # 원본 글자 폭보다 길면 가로로 줄임(최대 min_scale%)
+        if avail > 0 and wid * scale / 100 > avail * 1.02:
+            checks.append(('글자 넘침', 'fail', '%s: %.0f%%로 줄여도 원래 폭의 %.0f%%' % (n, scale, 100.0 * wid * scale / 100 / avail)))
         k = [float(v) for v in l['cmyk']]
         if len(k) == 4: c.setFillColorCMYK(*k)
         elif len(k) == 1: c.setFillGray(k[0])                  # 회색 1값(R5)
-        elif len(k) == 3: c.setFillColorRGB(*k)                 # RGB는 뒤에서 ICC로 CMYK가 된다
+        elif len(k) == 3: c.setFillColorRGB(*k)                 # RGB는 뒤에서 ICC로 CMYK가 된다(wave4: ai_to_ds가 rg를 읽음)
         else: raise JobError('%s: 글자 색 형식을 알 수 없습니다' % n)
-        lead = size * 1.2
+        align = l.get('align')
+        if align is None and 'align' in l:
+            warns.append('%s: 원본 글자 정렬을 읽지 못해 왼쪽 정렬로 그렸습니다(정렬 미확인)' % n)
+        align = align or 'left'
+        lead = sv * 1.2
+        desc = max(-0.35, min(0.0, float(getattr(font.face, 'descent', -200)) / 1000.0))
+        boxes = []
         for i, s in enumerate(lines):                           # 줄바꿈은 원래 글자 아래로 이어 그린다(R1)
-            t = c.beginText(l['ox'], l['oy'] - i * lead)
-            t.setFont(fn, size)
+            s2 = s.strip(); lw = ink_w(s) * scale / 100
+            lead_ws = adv(s[:len(s) - len(s.lstrip())]) * scale / 100
+            if align == 'center': st = (ink0 + ink1) / 2.0 - lw / 2.0
+            elif align == 'right': st = ink1 - lw
+            else: st = ink0
+            o = st - lead_ws                                    # 그리기 원점(앞 공백 포함)
+            ox_, oy_ = me + ux * o - vx * i * lead, mf + uy * o - vy * i * lead
+            t = c.beginText()
+            t.setTextTransform(ma / sv, mb_ / sv, mc / sv, md / sv, ox_, oy_)
+            t.setFont(fn, sv)
             t.setHorizScale(scale)
+            if tcp: t.setCharSpace(tcp)
             t.textOut(s)
             c.drawText(t)
+            if s2:
+                x0_ = st; y0_ = desc * sv - i * lead
+                pts = [(me + ux * xx + vx * yy, mf + uy * xx + vy * yy) for xx in (x0_, x0_ + lw) for yy in (y0_, y0_ + sv)]
+                boxes.append((min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)))
+        new_boxes[n] = boxes
+        if align != 'left': warns.append('%s: 원본 정렬(%s)을 따라 그렸습니다' % (n, {'center': '가운데', 'right': '오른쪽', 'justify': '양쪽'}.get(align, align)))
+        if abs(float(l.get('angle') or 0)) > 0.05: warns.append('%s: 원본 회전(%.1f도)을 따라 그렸습니다' % (n, float(l['angle'])))
         if len(lines) > 1:
             warns.append('%s: %d줄 글자를 원래 글자 아래로 이어 그렸습니다(줄 간격 120%%)' % (n, len(lines)))
         if subst: warns.append('%s: 글꼴 %s -> %s 로 대체' % (n, l['font'], fam))
     if edits:
         if not any(x[0] == '글자 넘침' for x in checks): checks.append(('글자 넘침', 'ok', '바꾼 글자 %d개' % len(edits)))
         if not any(x[0] == '글꼴에 없는 글자' for x in checks): checks.append(('글꼴에 없는 글자', 'ok', '없음'))
+        # 글자 상자 겹침(REVIEW R1 남은 것): 바꾼 글자의 새 상자 vs 다른 글자(바꾸지 않은 글자는 원래 상자, 바꾼 글자는 새 상자)
+        if pol != 'off':
+            others = {nm: [tuple(b) for b in (texts[nm].get('boxes') or [])] for nm in texts if nm not in edits}
+            others.update(new_boxes)
+            hits = []
+            for n, bs in new_boxes.items():
+                for nm, obs in others.items():
+                    if nm == n: continue
+                    for q1 in bs:
+                        for q2 in obs:
+                            ix = min(q1[2], q2[2]) - max(q1[0], q2[0]); iy = min(q1[3], q2[3]) - max(q1[1], q2[1])
+                            if ix > tol and iy > tol:
+                                hits.append((n, nm, ix)); break
+                        else: continue
+                        break
+            seen_ = set(); msg = []
+            for a_, b_, ix in hits:
+                key = tuple(sorted((a_, b_)))
+                if key in seen_: continue
+                seen_.add(key); msg.append('%s ↔ %s (겹친 폭 %.1fpt)' % (a_, b_, ix))
+            if msg:
+                checks.append(('글자 겹침', 'fail' if pol == 'hold' else 'warn', ', '.join(msg[:6])))
+            else:
+                checks.append(('글자 겹침', 'ok', '바꾼 글자 %d개, 다른 글자와 겹침 없음' % len(edits)))
     c.showPage(); c.save()
     if edits:
         retag_subset_fonts(ov_path)
@@ -229,7 +304,8 @@ def render_ai(job, work, warns, checks, cfg):
     with open(out, 'wb') as f: w.write(f)
     trim = (mb[0] + x0, mb[3] - b1, mb[0] + x1, mb[3] - t0)        # PDF 좌표(아래쪽 기준)
     trim_mm = ((trim[2] - trim[0]) / MM, (trim[3] - trim[1]) / MM)
-    return out, trim, trim_mm, {'outside_mm': info.get('outside_mm') or [0, 0, 0, 0], 'rasters': info.get('rasters', 0), 'fit': (1.0, 1.0)}
+    return out, trim, trim_mm, {'outside_mm': info.get('outside_mm') or [0, 0, 0, 0], 'rasters': info.get('rasters', 0), 'fit': (1.0, 1.0),
+                                'text_boxes': {n: [[round(v, 2) for v in b] for b in bs] for n, bs in new_boxes.items()}}
 
 
 # ------------------------------------------------------------ Chromium (격리, A19)
@@ -311,106 +387,525 @@ FIT_JS = """(minK) => { const over = [];
   }); return over; }"""
 
 
-def render_psd(job, work, warns, checks, cfg):
-    """레이어를 재단 크기(도련 없음)로 Chromium에 조립 -> (합성 PDF, 재단 사각형, 재단 mm, 정보)"""
-    from psd_tools import PSDImage
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import ds_batch
+PSD_TEXT_FX_OK = ('Stroke', 'OuterGlow')     # Chromium(CSS)으로 흉내 내는 글자 효과(바깥 선, 바깥 광선)
+PSD_MODES = {1: 'gray', 3: 'rgb', 4: 'cmyk'}  # 그 밖(Lab, 비트맵, 듀오톤, 다채널, 인덱스)은 지원하지 않음
 
-    src = job['source']['path']
-    psd = PSDImage.open(src)
-    W, H = psd.width, psd.height
+
+def psd_ppi(psd):
     ppi = 300.0
     try:
         ri = psd.image_resources.get_data(1005)
         if ri and ri.horizontal_unit == 1: ppi = ri.horizontal / 65536.0
     except Exception:
         pass
-    if ppi < 50 or ppi > 2400: ppi = 300.0
+    return ppi if 50 <= ppi <= 2400 else 300.0
+
+
+def _bm(l):
+    return str(getattr(l.blend_mode, 'name', l.blend_mode)).upper()
+
+
+def _effects(l):
+    """켜져 있는 레이어 효과 이름 목록"""
+    try:
+        if not l.has_effects(): return []
+        if getattr(l.effects, 'enabled', True) is False: return []
+        return sorted({type(e).__name__ for e in l.effects if getattr(e, 'enabled', True)})
+    except Exception:
+        return ['효과 해석 불가']
+
+
+def _mask_ok(l):
+    """래스터 마스크만 있고(흐림·농도 설정 없음) 켜져 있으면 True. 마스크가 없거나 꺼져 있으면 None."""
+    try:
+        if not l.has_mask(): return None
+        m = l.mask
+        if m.disabled: return None
+        return not m.parameters
+    except Exception:
+        return False
+
+
+def psd_text_pixels_ok(l, mode, t_edits):
+    """CMYK PSD의 바꾸지 않는 글자 레이어는 저장된 화소를 그대로 쓴다(원래 CMYK 값 보존, A33)"""
+    return mode == 'cmyk' and l.name not in t_edits and not _effects(l)
+
+
+def psd_support(psd, mode='rgb', t_edits=()):
+    """보이는 레이어 중 이 렌더러가 반영하지 못하는 요소 -> [(레이어 이름, 사유)] (A35).
+    반영하는 것: 일반(Normal) 혼합, 레이어 불투명도·칠 불투명도, 래스터 마스크, 스마트 오브젝트(저장된 화소),
+    글자의 바깥 선·바깥 광선(CSS 근사). 그 밖(다른 효과, 클리핑, 혼합 모드, 벡터 마스크, 조정·채우기 레이어,
+    그룹 불투명도·마스크)은 여기 목록에 오른다."""
+    out = []
+    for l in psd.descendants():
+        try:
+            if not l.is_visible(): continue
+        except Exception:
+            continue
+        nm = l.name
+        if l.is_group():
+            if _bm(l) not in ('PASS_THROUGH', 'NORMAL'): out.append((nm, '그룹 혼합 모드 %s' % _bm(l)))
+            if (l.opacity if l.opacity is not None else 255) < 255: out.append((nm, '그룹 불투명도 %d%%' % round(l.opacity / 2.55)))
+            if _mask_ok(l) is not None: out.append((nm, '그룹 마스크'))
+            if _effects(l): out.append((nm, '그룹 효과 %s' % ','.join(_effects(l))))
+            continue
+        k = l.kind
+        if k not in ('pixel', 'type', 'smartobject', 'shape'):
+            out.append((nm, '조정·채우기 레이어(%s)' % k)); continue
+        try:
+            if k == 'shape' and not l.has_pixels(): out.append((nm, '화소 없는 셰이프 레이어'))
+        except Exception:
+            pass
+        if _bm(l) != 'NORMAL': out.append((nm, '혼합 모드 %s' % _bm(l)))
+        if getattr(l, 'clipping', False): out.append((nm, '클리핑 마스크'))
+        try:
+            if l.has_vector_mask(): out.append((nm, '벡터 마스크'))
+        except Exception:
+            pass
+        if _mask_ok(l) is False: out.append((nm, '마스크 흐림·농도 설정'))
+        fx = _effects(l)
+        if k == 'type' and not psd_text_pixels_ok(l, mode, t_edits):
+            fx = [f for f in fx if f not in PSD_TEXT_FX_OK]
+        if fx: out.append((nm, '레이어 효과 %s' % ','.join(fx)))
+    return out
+
+
+def _layer_pixels(l, mode, scale=1.0):
+    """레이어 화소 -> (색 배열 h×w×n uint8, 알파 h×w uint8 또는 None, left, top). 마스크·불투명도는 알파에 곱한다.
+    mode: 'rgb'(회색 PSD도 RGB로) | 'cmyk'. 화소가 없으면 None."""
+    import numpy as np
+    from PIL import Image
+    im = l.topil()
+    if im is None or im.width <= 0 or im.height <= 0: return None
+    alpha = None
+    if mode == 'cmyk':
+        if im.mode != 'CMYK': im = im.convert('CMYK')
+        try:
+            a = l.topil(channel=-1)
+            if a is not None and a.size == im.size: alpha = a.convert('L')
+        except Exception:
+            pass
+    else:
+        if im.mode in ('RGBA', 'LA', 'PA') or (im.mode == 'P' and 'transparency' in im.info):
+            im = im.convert('RGBA'); alpha = im.getchannel('A'); im = im.convert('RGB')
+        elif im.mode != 'RGB':
+            im = im.convert('RGB')
+    left, top = l.left, l.top
+    mk = None
+    if _mask_ok(l) is not None:
+        try:
+            m = l.mask
+            mim = m.topil()
+            mk = Image.new('L', im.size, int(m.background_color or 0))
+            if mim is not None: mk.paste(mim.convert('L'), (m.left - left, m.top - top))
+        except Exception:
+            mk = None
+    if scale != 1.0:
+        sz = (max(1, round(im.width * scale)), max(1, round(im.height * scale)))
+        im = im.resize(sz, Image.BOX)
+        if alpha is not None: alpha = alpha.resize(sz, Image.BOX)
+        if mk is not None: mk = mk.resize(sz, Image.BOX)
+        left, top = round(left * scale), round(top * scale)
+    fo = getattr(l, 'fill_opacity', None)
+    op = (l.opacity if l.opacity is not None else 255) * (255 if fo is None else fo) / 65025.0
+    a = np.asarray(alpha, dtype=np.uint8) if alpha is not None else None
+    if mk is not None:
+        m_ = np.asarray(mk, dtype=np.uint16)
+        a = m_.astype(np.uint8) if a is None else ((a.astype(np.uint16) * m_ + 127) // 255).astype(np.uint8)
+    if op < 0.999:
+        a = np.full((im.height, im.width), round(255 * op), np.uint8) if a is None else (a * op + 0.5).astype(np.uint8)
+    return np.asarray(im, dtype=np.uint8), a, left, top
+
+
+class Canvas:
+    """numpy 캔버스(h, w, 색 n + 알파 1), uint8. 레이어를 행 묶음(strip) 단위로 덮어 그려 임시 메모리를 줄인다(A34).
+    opaque=True면 흰 종이 위(알파 255 고정, PDF에 SMask가 없음)."""
+
+    def __init__(self, w, h, mode, opaque, strip=512):
+        import numpy as np
+        self.w, self.h, self.mode, self.opaque, self.strip = w, h, mode, opaque, max(16, int(strip))
+        self.n = 4 if mode == 'cmyk' else 3
+        self.a = np.zeros((h, w, self.n + 1), np.uint8)
+        if opaque:
+            if mode != 'cmyk': self.a[..., :3] = 255
+            self.a[..., self.n] = 255
+        self.bb = None                      # 그린 영역(x0, y0, x1, y1)
+
+    def over(self, px, alpha, x, y):
+        import numpy as np
+        h, w = px.shape[:2]
+        x0, y0, x1, y1 = max(0, x), max(0, y), min(self.w, x + w), min(self.h, y + h)
+        if x0 >= x1 or y0 >= y1: return
+        self.bb = (x0, y0, x1, y1) if self.bb is None else (min(self.bb[0], x0), min(self.bb[1], y0), max(self.bb[2], x1), max(self.bb[3], y1))
+        n = self.n
+        for ys in range(y0, y1, self.strip):
+            ye = min(y1, ys + self.strip)
+            src = px[ys - y:ye - y, x0 - x:x1 - x]
+            dst = self.a[ys:ye, x0:x1]
+            if alpha is None:
+                dst[..., :n] = src; dst[..., n] = 255; continue
+            sa = alpha[ys - y:ye - y, x0 - x:x1 - x].astype(np.float32) * (1 / 255.0)
+            if self.opaque:
+                d = dst[..., :n].astype(np.float32)
+                d += (src.astype(np.float32) - d) * sa[..., None]
+                dst[..., :n] = (d + 0.5).astype(np.uint8)
+            else:
+                da = dst[..., n].astype(np.float32) * (1 / 255.0)
+                oa = sa + da * (1 - sa)
+                safe = np.where(oa > 0, oa, 1)[..., None]
+                c = (src.astype(np.float32) * sa[..., None] + dst[..., :n].astype(np.float32) * (da * (1 - sa))[..., None]) / safe
+                dst[..., :n] = (c + 0.5).astype(np.uint8)
+                dst[..., n] = (oa * 255 + 0.5).astype(np.uint8)
+
+    def crop(self):
+        """-> (색 배열, 알파 또는 None, x, y). 불투명 캔버스는 전체, 아니면 그린 영역만."""
+        if self.opaque:
+            return self.a[..., :self.n], None, 0, 0
+        if self.bb is None: return None
+        x0, y0, x1, y1 = self.bb
+        return self.a[y0:y1, x0:x1, :self.n], self.a[y0:y1, x0:x1, self.n], x0, y0
+
+
+def compose_psd_pixels(psd, mode, scale=1.0, strip=512):
+    """보이는 모든 레이어를 화소로 합성(글자 레이어도 저장된 화소) -> 흰 바탕 numpy 배열. 원본 합성 그림 비교용(A35)."""
+    W, H = max(1, round(psd.width * scale)), max(1, round(psd.height * scale))
+    cv = Canvas(W, H, mode, True, strip)
+    for l in psd.descendants():
+        if l.is_group() or not l.is_visible(): continue
+        try:
+            r = _layer_pixels(l, mode, scale)
+        except Exception:
+            r = None
+        if r is None: continue
+        cv.over(*r)
+    return cv.a[..., :cv.n]
+
+
+def psd_diff(psd, mode, cfg):
+    """레이어를 이 렌더러 방식으로 합성한 그림과 PSD에 저장된 합성 그림의 차이 -> (다른 화소 %, 설명) 또는 (None, 이유)"""
+    import numpy as np
+    from PIL import Image
+    try:
+        merged = psd.topil() if psd.has_preview() else None
+    except Exception:
+        merged = None
+    if merged is None:
+        return None, 'PSD에 저장된 합성 그림이 없음(포토샵 "호환성 최대화" 꺼짐)'
+    s = min(1.0, float(cfg['psd_check_px']) / max(psd.width, psd.height))
+    ours = compose_psd_pixels(psd, mode, s, cfg['psd_strip_rows'])
+    if mode == 'cmyk':
+        merged = merged.convert('CMYK')
+    else:
+        if merged.mode in ('RGBA', 'LA'):
+            bg = Image.new('RGB', merged.size, (255, 255, 255)); bg.paste(merged.convert('RGBA'), mask=merged.convert('RGBA').getchannel('A')); merged = bg
+        merged = merged.convert('RGB')
+    merged = merged.resize((ours.shape[1], ours.shape[0]), Image.BOX)
+    ref = np.asarray(merged, dtype=np.int16)
+    if mode == 'cmyk' and int(ref.max()) == 0 and int(ours.max()) > 0:
+        return None, 'PSD에 저장된 합성 그림이 비어 있음'
+    if mode != 'cmyk' and int(ref.min()) == 255 and int(ours.min()) < 255:
+        return None, 'PSD에 저장된 합성 그림이 비어 있음'
+    d = np.abs(ref - ours.astype(np.int16)).max(axis=2)
+    pct = 100.0 * float((d > cfg['psd_diff_tol']).mean())
+    return pct, '원본 합성 그림과 다른 화소 %.2f%% (기준 %.1f%%, 채널 차이 %d 초과, 긴 변 %d화소로 비교)' % (
+        pct, cfg['psd_diff_max_pct'], cfg['psd_diff_tol'], max(ours.shape[:2]))
+
+
+def member_image(path, slot_w, slot_h, ppi, cfg, warns, name):
+    """회원 그림 -> 칸(slot_w×slot_h 원본 화소)을 덮도록 가운데 자른 그림. 칸의 화소 크기로 줄이지 않는다(해상도 보존, A21).
+    -> (색 배열, 알파 또는 None, 'rgb'|'cmyk', 원본 ICC 바이트 또는 None, 재단 크기 기준 유효 ppi)
+    CMYK 그림은 RGB를 거치지 않고 그대로 쓴다."""
+    import numpy as np
+    from PIL import Image
+    ds_spec.check_image_file(path, cfg)                   # PNG/JPEG, 크기·화소·긴 변 한도(D20) 재확인
+    with ds_spec.open_image_safely(path, cfg) as im0:
+        im0.load()
+        icc = im0.info.get('icc_profile')
+        if im0.mode == 'CMYK':
+            im, mode = im0.copy(), 'cmyk'
+            if icc: warns.append('%s: CMYK 그림을 변환하지 않고 그대로 넣었습니다(그림에 든 색 프로파일은 쓰지 않음)' % name)
+            icc = None
+        elif im0.mode in ('RGBA', 'LA', 'PA') or 'transparency' in im0.info:
+            im, mode = im0.convert('RGBA'), 'rgb'
+        else:
+            im, mode = im0.convert('RGB'), 'rgb'
+    iw, ih = im.size
+    if iw * slot_h > ih * slot_w:                          # 그림이 칸보다 납작: 좌우를 자름
+        cw, ch = ih * slot_w / float(slot_h), float(ih)
+    else:
+        cw, ch = float(iw), iw * slot_h / float(slot_w)
+    box = ((iw - cw) / 2.0, (ih - ch) / 2.0, (iw + cw) / 2.0, (ih + ch) / 2.0)
+    eff = cw / (slot_w / ppi)                              # 재단 크기 기준 ppi (배율은 main에서 나눔)
+    cap = float(cfg['psd_image_max_ppi'])
+    if eff > cap:                                          # 지나치게 큰 그림만 줄임(재단 크기 기준 cap ppi)
+        tw, th = max(1, round(slot_w / ppi * cap)), max(1, round(slot_h / ppi * cap)); eff = cap
+    else:
+        tw, th = max(1, round(cw)), max(1, round(ch))
+    if (tw, th) != (iw, ih) or box != (0.0, 0.0, float(iw), float(ih)):
+        im = im.resize((tw, th), Image.LANCZOS, box=box)
+    alpha = None
+    if im.mode == 'RGBA':
+        alpha = np.asarray(im.getchannel('A'), dtype=np.uint8)
+        if int(alpha.min()) == 255: alpha = None
+        im = im.convert('RGB')
+    return np.asarray(im, dtype=np.uint8), alpha, mode, icc, eff
+
+
+def image_pdf(path, page_wh, rect, px, alpha, mode, tf=None, strip=512):
+    """그림 한 장을 놓은 1쪽 PDF를 바로 파일로 쓴다(큰 그림을 행 묶음 단위로 변환·압축, A34).
+    page_wh: (pt, pt). rect: (x, 위쪽 y, w, h) pt(위쪽 기준). mode 'rgb'면 tf(ImageCms RGB->CMYK)가 있을 때 CMYK로 바꿔 쓴다."""
+    from PIL import Image
+    h, w = px.shape[:2]
+    cs, n = ('/DeviceCMYK', 4) if (mode == 'cmyk' or tf is not None) else ('/DeviceRGB', 3)
+    tmp_img, tmp_a = path + '.img', path + '.a'
+
+    def put(dst, rows):
+        z = zlib.compressobj(6)
+        with open(dst, 'wb') as f:
+            for ys in range(0, h, strip):
+                f.write(z.compress(rows(ys, min(h, ys + strip))))
+            f.write(z.flush())
+
+    def color_rows(a, b):
+        blk = px[a:b]
+        if mode == 'rgb' and tf is not None:
+            return tf.apply(Image.frombuffer('RGB', (w, b - a), blk.tobytes(), 'raw', 'RGB', 0, 1)).tobytes()
+        return blk.tobytes()
+    put(tmp_img, color_rows)
+    if alpha is not None: put(tmp_a, lambda a, b: alpha[a:b].tobytes())
+    W, H = page_wh
+    x, yt, rw, rh = rect
+    content = ('q %s 0 0 %s %s %s cm /Im0 Do Q\n' % (fmt(rw), fmt(rh), fmt(x), fmt(H - yt - rh))).encode('latin1')
+    objs = [b'<< /Type /Catalog /Pages 2 0 R >>', b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+            ('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %s %s] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>'
+             % (fmt(W), fmt(H))).encode('latin1'),
+            b'<< /Length %d >>\nstream\n' % len(content) + content + b'\nendstream']
+    img_head = '<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace %s /BitsPerComponent 8 /Filter /FlateDecode /Length %d%s >>' % (
+        w, h, cs, os.path.getsize(tmp_img), ' /SMask 6 0 R' if alpha is not None else '')
+    with open(path, 'wb') as f:
+        f.write(b'%PDF-1.4\n%\xe2\xe3\xcf\xd3\n')
+        offs = []
+        for i, body in enumerate(objs, 1):
+            offs.append(f.tell()); f.write(b'%d 0 obj\n' % i + body + b'\nendobj\n')
+        for i, (head, src) in enumerate(((img_head, tmp_img), ('<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray '
+                                                                '/BitsPerComponent 8 /Filter /FlateDecode /Length %d >>' % (w, h, os.path.getsize(tmp_a) if alpha is not None else 0), tmp_a)), 5):
+            if i == 6 and alpha is None: break
+            offs.append(f.tell()); f.write(b'%d 0 obj\n' % i + head.encode('latin1') + b'\nstream\n')
+            with open(src, 'rb') as s: shutil.copyfileobj(s, f, 1 << 20)
+            f.write(b'\nendstream\nendobj\n')
+            os.remove(src)
+        x_ = f.tell()
+        f.write(b'xref\n0 %d\n0000000000 65535 f \n' % (len(offs) + 1))
+        for o in offs: f.write(b'%010d 00000 n \n' % o)
+        f.write(b'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(offs) + 1, x_))
+    return path
+
+
+def _psd_text_cmyk(l):
+    """CMYK PSD 글자 레이어에 저장된 화소에서 글자 색(가장 많은 불투명 화소의 CMYK, 0~1)을 읽는다. 못 읽으면 None."""
+    import numpy as np
+    try:
+        im = l.topil(); a = l.topil(channel=-1)
+        if im is None or a is None or im.mode != 'CMYK': return None
+        px = np.asarray(im, dtype=np.uint8).reshape(-1, 4)[np.asarray(a.convert('L'), dtype=np.uint8).reshape(-1) >= 250]
+        if len(px) < 4: return None
+        vals, cnt = np.unique(px, axis=0, return_counts=True)
+        return [round(float(v) / 255.0, 4) for v in vals[int(cnt.argmax())]]
+    except Exception:
+        return None
+
+
+def render_psd(job, work, warns, checks, cfg):
+    """PSD -> (합성 PDF, 재단 사각형, 재단 mm, 정보).
+    그림 레이어는 numpy로 직접 합성해 PDF 그림으로 넣고(RGB는 설정 ICC로 CMYK 변환, CMYK PSD는 값 그대로, A33·A34),
+    글자 레이어만 Chromium(네트워크·스크립트 차단)으로 그려 레이어 순서대로 겹친다.
+    반영하지 못하는 요소(A35)가 있으면 원본 합성 그림과 비교해, 차이가 기준을 넘을 때 편집이 있으면 hold,
+    편집이 없으면 원본 합성 그림을 그대로 쓴다(render 'flat')."""
+    from psd_tools import PSDImage
+    from pypdf import PdfReader, PdfWriter
+    import ds_batch
+    tm = {}; t_ = time.time()
+    src = job['source']['path']
+    psd = PSDImage.open(src)
+    W, H = psd.width, psd.height
+    try: cmode = int(psd.color_mode)
+    except (TypeError, ValueError): cmode = -1
+    if cmode not in PSD_MODES:
+        raise JobError('지원하지 않는 PSD 색 모드입니다(%s): RGB·CMYK·회색만' % psd.color_mode)
+    mode = 'cmyk' if cmode == 4 else 'rgb'
+    ppi = psd_ppi(psd)
     tw, th = W / ppi, H / ppi
+    Wpt, Hpt = tw * 72.0, th * 72.0
     t_edits = {e['name']: e for e in job.get('edits', {}).get('texts', [])}
     i_edits = {e['name']: e for e in job.get('edits', {}).get('images', [])}
-    seen = set(); parts = []; names = []
-    for i, l in enumerate(psd.descendants()):
-        if l.is_group() or not l.visible: continue
-        left, top = l.left / ppi, l.top / ppi
-        op = (l.opacity / 255.0) if l.opacity is not None else 1
-        if l.kind == 'type':
-            ex = ds_batch._psd_text_extra(l)
-            text = (l.text or '').replace('\r', '\n')
-            edited = l.name in t_edits
-            if edited: text = t_edits[l.name]['text']; seen.add(('t', l.name))
-            if ex['caps']: text = text.upper()
-            fam, _, subst = resolve_font(ex['font'] or '', True)
-            if ex['font'] and (subst or not font_installed(fam)):
-                warns.append('%s: 글꼴 %s -> %s 로 대체' % (l.name, ex['font'], fam))
-            weight = 900 if re.search(r'Black|Heavy', ex['font'] or '', re.I) else 700 if re.search(r'Bold', ex['font'] or '', re.I) else 400
-            if edited:
-                mg = missing_glyphs(text, fam, weight >= 700)
-                if mg is None:
-                    warns.append('%s: 글꼴에 없는 글자 검사를 하지 못했습니다' % l.name)
-                else:
-                    if mg[0]: checks.append(('글꼴에 없는 글자', 'fail', '%s: %s' % (l.name, ' '.join('U+%04X' % ord(ch) for ch in mg[0][:8]))))
-                    if mg[1]: warns.append('%s: 글꼴 %s에 없는 글자 %d개는 다른 글꼴로 보입니다' % (l.name, fam, len(mg[1])))
-            size_in = (ex['size'] or l.height * 0.8) / ppi
-            cx, cy = (l.left + l.width / 2.0) / ppi, (l.top + l.height / 2.0) / ppi
-            rad = math.radians(ex['angle'])
-            target_in = max(0.05, (l.width / ppi - abs(math.sin(rad)) * size_in) / max(0.5, math.cos(rad)))
-            css = ['position:absolute', 'left:%.5fin' % cx, 'top:%.5fin' % cy,
-                   'transform:translate(-50%%,-50%%) rotate(%.2fdeg)' % ex['angle'], 'white-space:pre', 'line-height:1',
-                   "font-family:'%s'" % fam, 'font-weight:%d' % weight, 'font-size:%.5fin' % size_in,
-                   'color:%s' % (ex['fill'] or '#000'), 'letter-spacing:%.4fem' % (ex['spacing'] / 1000.0), 'opacity:%.2f' % op]
-            if ex['stroke'] and ex['sw']:
-                css += ['-webkit-text-stroke:%.5fin %s' % (ex['sw'] * 2 / ppi, ex['stroke']), 'paint-order:stroke fill']
-            if ex['glow'] and ex['glow_size']:
-                css.append('text-shadow:0 0 %.5fin %s' % (ex['glow_size'] * 1.5 / ppi, ex['glow']))
-            names.append(l.name if edited else None)
-            parts.append('<div data-w="%.5f" data-n="%d" style="%s">%s</div>'
-                         % (target_in, len(names) - 1, html.escape(';'.join(css)), html.escape(text)))
+    want = (job.get('source') or {}).get('render') or 'layers'     # 카탈로그 판정(A35)을 작업기가 넘겨주면 따른다
+    if want not in ('layers', 'flat', 'disabled'):
+        raise JobError('알 수 없는 PSD 렌더 방식: %s' % want)
+    if want == 'disabled':
+        raise JobError('이 상품은 자동 렌더를 쓰지 않습니다(카탈로그 render=disabled: 반영 못 하는 PSD 요소)')
+    strip = cfg['psd_strip_rows']
+    # ---- A35: 반영 못 하는 요소 판정
+    issues = psd_support(psd, mode, t_edits)
+    edits = bool(t_edits or i_edits)
+    render = 'layers'; diff = None
+    if want == 'flat':
+        render = 'flat'
+        if edits: checks.append(('PSD 지원 요소', 'fail', '카탈로그에서 합성 그림만 쓰는 상품(render=flat)이라 편집을 반영할 수 없음'))
+    elif issues:
+        reasons = '; '.join('%s: %s' % (n, r) for n, r in issues[:6]) + (' 외 %d개' % (len(issues) - 6) if len(issues) > 6 else '')
+        diff, how = psd_diff(psd, mode, cfg)
+        tm['diff'] = round(time.time() - t_, 2)
+        if diff is not None and diff <= cfg['psd_diff_max_pct']:
+            checks.append(('PSD 지원 요소', 'warn', '반영 못 하는 요소 %d개(%s), %s — 레이어대로 그림' % (len(issues), reasons, how)))
+        elif edits:
+            checks.append(('PSD 지원 요소', 'fail', '반영 못 하는 요소 %d개(%s), %s' % (len(issues), reasons, how)))
         else:
+            if diff is None: raise JobError('PSD에 반영 못 하는 요소가 있고 비교할 합성 그림도 없습니다(%s; %s)' % (reasons, how))
+            render = 'flat'
+            warns.append('반영 못 하는 PSD 요소(%s)가 있어 PSD에 저장된 합성 그림을 그대로 썼습니다(%s)' % (reasons, how))
+    else:
+        checks.append(('PSD 지원 요소', 'ok', '반영 못 하는 요소 없음'))
+    tf = None
+    if cfg['icc']:
+        tf = ColorPrep(cfg, cfg['icc']).transform()
+    draws, cur = [], None             # draws: ('img', (색, 알파, 'rgb'|'cmyk', icc, x, y)) | ('text', [html 조각])
+    seen, names, img_ppi, exact = set(), [], [], {}
+
+    def push():
+        nonlocal cur
+        if cur is None: return
+        if cur[0] == 'band':
+            c = cur[1].crop()
+            if c is not None: draws.append(('img', (c[0], c[1], mode, None, c[2], c[3])))
+        elif cur[1]:
+            draws.append(('text', cur[1]))
+        cur = None
+
+    if render == 'flat':
+        m = psd.topil()
+        if m is None: raise JobError('PSD에 저장된 합성 그림이 없습니다')
+        m = m.convert('CMYK' if mode == 'cmyk' else 'RGB')
+        import numpy as np
+        draws.append(('img', (np.asarray(m, dtype=np.uint8), None, mode, None, 0, 0))); del m
+    else:
+        for i, l in enumerate(psd.descendants()):
+            if l.is_group() or not l.is_visible(): continue
+            if l.kind == 'type' and not psd_text_pixels_ok(l, mode, t_edits):
+                ex = ds_batch._psd_text_extra(l)
+                text = (l.text or '').replace('\r', '\n')
+                edited = l.name in t_edits
+                if edited: text = t_edits[l.name]['text']; seen.add(('t', l.name))
+                if ex['caps']: text = text.upper()
+                fam, _, subst = resolve_font(ex['font'] or '', True)
+                if ex['font'] and (subst or not font_installed(fam)):
+                    warns.append('%s: 글꼴 %s -> %s 로 대체' % (l.name, ex['font'], fam))
+                weight = 900 if re.search(r'Black|Heavy', ex['font'] or '', re.I) else 700 if re.search(r'Bold', ex['font'] or '', re.I) else 400
+                if edited:
+                    mg = missing_glyphs(text, fam, weight >= 700)
+                    if mg is None:
+                        warns.append('%s: 글꼴에 없는 글자 검사를 하지 못했습니다' % l.name)
+                    else:
+                        if mg[0]: checks.append(('글꼴에 없는 글자', 'fail', '%s: %s' % (l.name, ' '.join('U+%04X' % ord(ch) for ch in mg[0][:8]))))
+                        if mg[1]: warns.append('%s: 글꼴 %s에 없는 글자 %d개는 다른 글꼴로 보입니다' % (l.name, fam, len(mg[1])))
+                color = ex['fill'] or '#000'
+                if mode == 'cmyk':        # CSS는 RGB뿐: 글자마다 고유한 임시 RGB 값을 주고 ColorPrep가 원래 CMYK로 바꾼다
+                    ck = _psd_text_cmyk(l)
+                    if ck is not None:
+                        key = (1, 2, 3 + len(exact)); exact[key] = ck; color = '#%02x%02x%02x' % key
+                    else:
+                        warns.append('%s: CMYK 글자 색을 읽지 못해 RGB 값(%s)을 ICC로 바꿨습니다' % (l.name, color))
+                op = (l.opacity / 255.0) if l.opacity is not None else 1
+                size_in = (ex['size'] or l.height * 0.8) / ppi
+                cx, cy = (l.left + l.width / 2.0) / ppi, (l.top + l.height / 2.0) / ppi
+                rad = math.radians(ex['angle'])
+                target_in = max(0.05, (l.width / ppi - abs(math.sin(rad)) * size_in) / max(0.5, math.cos(rad)))
+                css = ['position:absolute', 'left:%.5fin' % cx, 'top:%.5fin' % cy,
+                       'transform:translate(-50%%,-50%%) rotate(%.2fdeg)' % ex['angle'], 'white-space:pre', 'line-height:1',
+                       "font-family:'%s'" % fam, 'font-weight:%d' % weight, 'font-size:%.5fin' % size_in,
+                       'color:%s' % color, 'letter-spacing:%.4fem' % (ex['spacing'] / 1000.0), 'opacity:%.2f' % op]
+                if ex['stroke'] and ex['sw']:
+                    css += ['-webkit-text-stroke:%.5fin %s' % (ex['sw'] * 2 / ppi, ex['stroke']), 'paint-order:stroke fill']
+                if ex['glow'] and ex['glow_size']:
+                    css.append('text-shadow:0 0 %.5fin %s' % (ex['glow_size'] * 1.5 / ppi, ex['glow']))
+                names.append(l.name if edited else None)
+                if cur is None or cur[0] != 'text':
+                    push(); cur = ('text', [])
+                cur[1].append('<div data-w="%.5f" data-n="%d" style="%s">%s</div>'
+                              % (target_in, len(names) - 1, html.escape(';'.join(css)), html.escape(text)))
+                continue
             if l.width <= 0 or l.height <= 0: continue
-            fp = os.path.join(work, 'l%d.png' % i)
             if l.name in i_edits:
-                from PIL import Image
-                ds_spec.check_image_file(i_edits[l.name]['file'], cfg)    # PNG/JPEG, 크기·화소 한도(D20) 재확인
-                with Image.open(i_edits[l.name]['file']) as im0:
-                    im = im0.convert('RGBA')
-                tw_, th_ = l.width, l.height
-                k = max(tw_ / im.width, th_ / im.height)         # 영역을 채우도록(cover) 맞춤
-                im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))))
-                ox, oy = (im.width - tw_) // 2, (im.height - th_) // 2
-                im.crop((ox, oy, ox + tw_, oy + th_)).save(fp); seen.add(('i', l.name))
-            else:
-                im = l.topil()
-                if im is None: continue
-                im.save(fp)
-            parts.append('<img src="%s" style="position:absolute;left:%.5fin;top:%.5fin;width:%.5fin;height:%.5fin;opacity:%.2f">'
-                         % (html.escape('file://' + urllib.parse.quote(fp)), left, top, l.width / ppi, l.height / ppi, op))
-    for n in t_edits:
+                px, al, md, icc, eff = member_image(i_edits[l.name]['file'], l.width, l.height, ppi, cfg, warns, l.name)
+                seen.add(('i', l.name)); img_ppi.append((l.name, eff))
+                push()
+                draws.append(('img', (px, al, md, icc, (l.left, l.top, l.width, l.height), None)))
+                continue
+            r = _layer_pixels(l, mode)
+            if r is None: continue
+            if cur is None or cur[0] != 'band':
+                push(); cur = ('band', Canvas(W, H, mode, not draws, strip))
+            cur[1].over(*r)
+            del r
+        push()
+    tm['compose'] = round(time.time() - t_, 2)
+    for n in (t_edits if render != 'flat' else ()):
         if ('t', n) not in seen: raise JobError('편집 대상 글자 레이어를 찾을 수 없습니다: %s' % n)
-    for n in i_edits:
+    for n in (i_edits if render != 'flat' else ()):
         if ('i', n) not in seen: raise JobError('편집 대상 이미지 레이어를 찾을 수 없습니다: %s' % n)
-    doc = ('<!doctype html><meta charset=utf-8><style>@page{size:%.5fin %.5fin;margin:0}html,body{margin:0;padding:0}'
-           '#p{position:relative;width:%.5fin;height:%.5fin;overflow:hidden;background:#fff}</style><div id=p>%s</div>'
-           % (tw, th, tw, th, ''.join(parts)))
-    hp = os.path.join(work, 'page.html')
-    with open(hp, 'w', encoding='utf8') as f: f.write(doc)
-    out = os.path.join(work, 'composed.pdf')
-    # 글꼴이 달라 원본 글자 폭보다 넓어지면 폭에 맞춰 줄인다(최소 text_min_scale_pct). 그래도 넘치면 보류(R1).
-    r = chromium_pdf(hp, out, tw, th, work, cfg, evaluate='() => (%s)(%f)' % (FIT_JS, cfg['text_min_scale_pct'] / 100.0))
-    for idx, pct in (r['eval'] or []):
-        nm = names[int(idx)] if int(idx) < len(names) else None
-        if nm is not None:
-            checks.append(('글자 넘침', 'fail', '%s: 줄여도 원래 폭의 %d%%' % (nm, pct)))
+    # ---- 글자: 글자 묶음마다 한 쪽(레이어 순서상 그림 사이에 끼면 묶음이 여러 개)
+    groups = [d[1] for d in draws if d[0] == 'text']
+    tpdf, blocked, fit_over = None, 0, []
+    if groups:
+        ph = th - 2.0 / 96       # Chromium이 쪽 높이를 화소 단위로 잘라 1화소 이하로 작게 낸다: 넘쳐서 빈 쪽이 생기지 않게
+        doc = ('<!doctype html><meta charset=utf-8><style>@page{size:%.5fin %.5fin;margin:0}html,body{margin:0;padding:0;background:transparent}'
+               '.p{position:relative;width:%.5fin;height:%.5fin;overflow:hidden;break-after:page}.p:last-child{break-after:auto}</style>%s'
+               % (tw, th, tw, ph, ''.join('<div class=p>%s</div>' % ''.join(g) for g in groups)))
+        hp = os.path.join(work, 'page.html')
+        with open(hp, 'w', encoding='utf8') as f: f.write(doc)
+        tpdf = os.path.join(work, 'texts.pdf')
+        # 글꼴이 달라 원본 글자 폭보다 넓어지면 폭에 맞춰 줄인다(최소 text_min_scale_pct). 그래도 넘치면 보류(R1).
+        r = chromium_pdf(hp, tpdf, tw, th, work, cfg, evaluate='() => (%s)(%f)' % (FIT_JS, cfg['text_min_scale_pct'] / 100.0))
+        blocked = len(r['blocked'])
+        for idx, pct in (r['eval'] or []):
+            nm = names[int(idx)] if int(idx) < len(names) else None
+            if nm is not None:
+                checks.append(('글자 넘침', 'fail', '%s: 줄여도 원래 폭의 %d%%' % (nm, pct)))
+        if len(PdfReader(tpdf).pages) != len(groups):
+            raise JobError('글자 덧그림 쪽 수가 맞지 않습니다(%d != %d)' % (len(PdfReader(tpdf).pages), len(groups)))
+        tm['chromium'] = round(time.time() - t_, 2)
     if t_edits:
         if not any(x[0] == '글자 넘침' for x in checks): checks.append(('글자 넘침', 'ok', '바꾼 글자 %d개' % len(t_edits)))
         if not any(x[0] == '글꼴에 없는 글자' for x in checks): checks.append(('글꼴에 없는 글자', 'ok', '없음'))
-    # Chromium은 페이지 크기를 CSS 화소 단위로 잘라 재단 크기보다 1화소 이하로 작게 낸다(시험: 236.22pt -> 235.92pt).
-    # 실제 페이지 상자를 재단 사각형으로 쓰고, layout_page가 이것을 원래 재단 크기로 맞춘다(fit). 흰 띠가 도련에 뒤집혀 들어가지 않게.
-    from pypdf import PdfReader
-    mb = [float(v) for v in PdfReader(out).pages[0].mediabox]
-    fit = (tw * 72.0 / (mb[2] - mb[0]), th * 72.0 / (mb[3] - mb[1]))
-    return out, tuple(mb), (tw * 25.4, th * 25.4), {'px': (W, H), 'ppi': ppi, 'blocked': len(r['blocked']), 'fit': fit}
+    # ---- 레이어 순서대로 겹치기: 그림은 바로 파일로 쓴 1쪽 PDF, 글자는 Chromium 쪽
+    w = PdfWriter()
+    base = w.add_blank_page(width=Wpt, height=Hpt)
+    treader = PdfReader(tpdf) if tpdf else None
+    k = 0
+    for j, (kind, d) in enumerate(draws):
+        if kind == 'img':
+            px, al, md, icc, a4, a5 = d
+            if isinstance(a4, tuple):                      # 회원 그림: 칸(레이어 사각형)에 맞춰 놓음
+                x, y, sw, sh_ = a4
+                rect = (x / ppi * 72, y / ppi * 72, sw / ppi * 72, sh_ / ppi * 72)
+            else:
+                x, y = a4, a5
+                rect = (x / ppi * 72, y / ppi * 72, px.shape[1] / ppi * 72, px.shape[0] / ppi * 72)
+            ftf = None
+            if md == 'rgb' and cfg['icc']:
+                ftf = ColorPrep(cfg, cfg['icc']).transform(icc) if icc else tf
+            ip = image_pdf(os.path.join(work, 'img%d.pdf' % j), (Wpt, Hpt), rect, px, al, md, ftf, strip)
+            draws[j] = (kind, None); del px, al, d
+            base.merge_page(PdfReader(ip).pages[0])
+        else:
+            tp = treader.pages[k]; k += 1
+            base.merge_translated_page(tp, 0, Hpt - float(tp.mediabox.height))
+    out = os.path.join(work, 'composed.pdf')
+    with open(out, 'wb') as f: w.write(f)
+    tm['pdf'] = round(time.time() - t_, 2)
+    return out, (0.0, 0.0, Wpt, Hpt), (tw * 25.4, th * 25.4), {
+        'px': (W, H), 'ppi': ppi, 'blocked': blocked, 'fit': (1.0, 1.0), 'image_ppi': img_ppi, 'exact_colors': exact,
+        'psd_mode': mode, 'psd_render': render, 'psd_issues': ['%s: %s' % x for x in issues], 'psd_diff_pct': None if diff is None else round(diff, 3),
+        'timings': tm}
 
 
 # ------------------------------------------------------------ 색 준비 (A05 검정, A06 ICC)
@@ -420,8 +915,10 @@ class ColorPrep:
     - 나머지 RGB 벡터 색과 RGB 그림(8비트, Flate/DCT/무압축, Indexed 포함) -> 설정 ICC로 변환(D02)
     - 처리하지 못한 RGB(음영, 인라인 그림, 16비트 등)는 Ghostscript 기본 변환으로 넘어가고 개수를 기록한다."""
 
-    def __init__(self, cfg, icc):
+    def __init__(self, cfg, icc, exact=None):
         self.cfg, self.icc = cfg, icc
+        # exact: {(r, g, b) 0~255: [c, m, y, k] 0~1} — 이 RGB 값은 ICC 대신 정해진 CMYK로 바꾼다(CMYK PSD 글자 색, A33)
+        self.exact = {tuple(int(v) for v in k): [float(x) for x in c] for k, c in (exact or {}).items()}
         self.black = cfg['black_rgb_max'] / 255.0 + 1e-6
         self.stats = {'black_ops': 0, 'rgb_vector': 0, 'rgb_images': 0, 'rgb_left': 0}
         self._t, self._vec = {}, {}
@@ -449,6 +946,12 @@ class ColorPrep:
             px = self.transform().apply(Image.new('RGB', (1, 1), key)).getpixel((0, 0))
             self._vec[key] = [round(v / 255.0, 4) for v in px]
         return self._vec[key]
+
+    def _exact(self, v):
+        if not self.exact: return None
+        try: key = tuple(round(min(1.0, max(0.0, float(x))) * 255) for x in v)
+        except (TypeError, ValueError): return None
+        return self.exact.get(key)
 
     def is_black(self, v):
         try: v = [float(x) for x in v]
@@ -484,6 +987,9 @@ class ColorPrep:
             elif op == b'Q' and stack: cur = stack.pop()
             if op in (b'rg', b'RG') and len(operands) == 3:
                 fill = op == b'rg'
+                ex = self._exact(operands)
+                if ex is not None:
+                    out.append((fl(ex), b'k' if fill else b'K')); self.stats['exact'] = self.stats.get('exact', 0) + 1; continue
                 if self.is_black(operands):
                     out.append((fl([float(operands[0])]), b'g' if fill else b'G')); self.stats['black_ops'] += 1; continue
                 if self.icc:
@@ -497,6 +1003,9 @@ class ColorPrep:
             elif op in (b'sc', b'scn', b'SC', b'SCN'):
                 key = 'f' if op in (b'sc', b'scn') else 'S'
                 if cur[key] and len(operands) == 3:
+                    ex = self._exact(operands)
+                    if ex is not None:
+                        out.append((fl(ex), op)); self.stats['exact'] = self.stats.get('exact', 0) + 1; continue
                     if self.is_black(operands):
                         out.append((fl([0, 0, 0, 1 - float(operands[0])]), op)); self.stats['black_ops'] += 1; continue
                     if self.icc:
@@ -927,7 +1436,8 @@ def preflight(pdf, trim_mm, bleed_mm, pr, geom=None):
     eff = geom.get('psd_eff_ppi')
     if eff is not None:                     # PSD: 원본 화소 / 출력 크기(D12). 기준 미만 warn, 절반 미만 hold
         s = 'ok' if eff >= need else 'warn' if eff >= need / 2.0 else 'fail'
-        add('유효 해상도', s, '유효 %.0fppi (기준 %d, 절반 미만이면 보류)' % (eff, need))
+        src_ = geom.get('psd_eff_src')
+        add('유효 해상도', s, '유효 %.0fppi (기준 %d, 절반 미만이면 보류)%s' % (eff, need, (' — 교체 그림 "%s"' % src_) if src_ else ''))
     fx = pdf_facts(pdf)
     # 벡터 RGB 연산자: 페이지와 안쪽 묶음(Form XObject)까지 (R9)
     add('벡터 색상', 'ok' if fx['rgb_ops'] == 0 else 'fail', 'RGB 연산자 %d개(안쪽 묶음 %d개)' % (fx['rgb_ops'], fx['rgb_ops_in_forms']))
@@ -1104,7 +1614,9 @@ def main():
                 warns.append('도련 %gmm를 재단선 안쪽 가장자리를 뒤집어 채웠습니다(도련에 글자·로고가 걸리는지는 검사하지 않음)' % bleed_mm)
             # 색 준비(A05, A06)
             prepped = os.path.join(work, 'colors.pdf')
-            cstats = ColorPrep(cfg, cfg['icc'] if intent else None).run(composed, prepped)
+            st_ = info.setdefault('timings', {}); st_['source'] = round(time.time() - t0, 2)
+            cstats = ColorPrep(cfg, cfg['icc'] if intent else None, info.get('exact_colors')).run(composed, prepped)
+            st_['colors'] = round(time.time() - t0, 2)
             if cstats['rgb_left']:
                 warns.append('ICC로 바꾸지 못한 RGB %d개는 Ghostscript 기본 변환을 썼습니다' % cstats['rgb_left'])
             laid = os.path.join(work, 'laid.pdf')
@@ -1115,6 +1627,7 @@ def main():
             g = layout_page(prepped, laid, trim, (scale * info['fit'][0], scale * info['fit'][1]), bleed_mm * MM, slug_pt, fill,
                             marks={'text': mtext} if marks else None, cfg=cfg)
             # x1a: 투명도가 있으면 Ghostscript가 페이지를 평탄화한다(PDF 1.3) — 그 해상도를 정한다
+            st_['layout'] = round(time.time() - t0, 2)
             flat = None
             lf = pdf_facts(laid)
             if cfg['pdfx'] == 'x1a' and lf['trans']:
@@ -1126,16 +1639,23 @@ def main():
                 warns.append('투명도가 있어 페이지 전체를 %dppi 그림으로 평탄화했습니다(PDF/X-1a 조건, 글자·벡터도 그림이 됨)' % flat)
             else:
                 flat = None             # 쓰이지 않는 투명도 자원만 있었던 경우: Ghostscript가 평탄화하지 않음
+            st_['ghostscript'] = round(time.time() - t0, 2)
             finalize_pdf(final, trim_mm, bleed_mm, jid, now, boxes=g, intent=intent)
+            st_['finalize'] = round(time.time() - t0, 2)
             size_b = os.path.getsize(final)
             if size_b > cfg['max_output_mb'] * (1 << 20):
                 raise JobError('결과 PDF가 너무 큽니다(%.1fMB, 한도 %gMB)' % (size_b / 1048576.0, cfg['max_output_mb']))
-            eff = None
+            eff, eff_src, img_eff = None, None, {}
             if typ == 'psd':
                 eff = min(info['px'][0] / (out_mm[0] / 25.4), info['px'][1] / (out_mm[1] / 25.4))
+                # 교체한 회원 그림의 유효 해상도 = 칸에 들어간 그림 화소 / 출력 크기(A21). 가장 낮은 값을 검사에 쓴다.
+                for nm_, p_ in info.get('image_ppi') or []:
+                    v = p_ / scale; img_eff[nm_] = round(v, 1)
+                    if v < eff: eff, eff_src = v, nm_
             geom = {'page_mm': (g['page'][0] / MM, g['page'][1] / MM), 'out_mm': out_mm, 'pdfx': cfg['pdfx'],
-                    'intent_name': intent[0] if intent else None, 'psd_eff_ppi': eff}
+                    'intent_name': intent[0] if intent else None, 'psd_eff_ppi': eff, 'psd_eff_src': eff_src}
             pf = checks + preflight(final, trim_mm, bleed_mm, dict(rprof, bleed_mm=bleed_mm), geom)
+            st_['preflight'] = round(time.time() - t0, 2)
             fails = [x for x in pf if x[1] == 'fail']
             status = 'ready' if not fails else 'hold'
             names = {x[0] for x in pf if x[1] != 'ok'}
@@ -1147,11 +1667,18 @@ def main():
                      'out_trim_mm': [round(out_mm[0], 2), round(out_mm[1], 2)], 'page_mm': [round(v / MM, 2) for v in g['page']],
                      'pdfx': pdfx, 'output_intent': intent[0] if intent else None, 'flattened_ppi': flat, 'colors': cstats,
                      'outside_mm': info.get('outside_mm'), 'psd_eff_ppi': round(eff, 1) if eff else None}
-            if typ == 'psd': extra['isolation_blocked'] = info['blocked']
+            if typ == 'psd':
+                extra.update({'isolation_blocked': info['blocked'], 'image_eff_ppi': img_eff, 'psd_mode': info.get('psd_mode'),
+                              'psd_render': info.get('psd_render'), 'psd_issues': info.get('psd_issues'),
+                              'psd_diff_pct': info.get('psd_diff_pct')})
+            extra['timings'] = st_
+            if typ == 'ai':
+                extra.update({'text_boxes': info.get('text_boxes')})
         except RetryableError as e:
             err, retry, final = '%s: %s' % (type(e).__name__, e), True, None
-        except MemoryError:
-            err, retry, final = 'MemoryError: 메모리 상한(%sMB)에 걸렸습니다' % (cfg or {}).get('render_max_mem_mb'), True, None
+        except MemoryError as e:
+            err, retry, final = 'MemoryError: 메모리 부족(렌더 메모리 상한 %sMB에 걸림)%s' % (
+                (cfg or {}).get('render_max_mem_mb'), (': %s' % str(e)[:200]) if str(e) else ''), True, None
         except Exception as e:
             err = '%s: %s' % (type(e).__name__, e)
             final = None

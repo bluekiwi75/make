@@ -120,14 +120,15 @@ def test_lost_lease_on_real_queue_stops_without_upload(tmp_path, monkeypatch):
         jid = m.submit(SPEC).json()['id']
         w = DW.Worker('http://127.0.0.1:%d' % srv.port, str(cat), str(tmp_path / 'out'), render=stub,
                       interval=0.2, log=lambda *a: None)
-        job = json.loads(DW.call('http://127.0.0.1:%d/api/worker/claim' % srv.port, 'POST', b'', srv.worker())[1])
+        job = json.loads(DW.call('http://127.0.0.1:%d/api/worker/claim' % srv.port, 'POST', json.dumps({'worker': w.name}).encode(),
+                                 srv.worker(**{'Content-Type': 'application/json'}))[1])
         assert job['id'] == jid
         import threading
         res = []
         t = threading.Thread(target=lambda: res.append(w.process(job)))
         t.start()
         time.sleep(1.5)
-        # 다른 이름의 작업기가 같은 작업을 연장하려 하면 lost (점유는 처음 연장한 작업기 것)
+        # 다른 이름의 작업기가 같은 작업을 연장하려 하면 lost (점유는 claim 때 이름을 댄 작업기 것)
         r = srv.req('POST', '/api/worker/heartbeat', json.dumps({'worker': 'other', 'jobs': [jid]}).encode(),
                     srv.worker(**{'Content-Type': 'application/json'}))
         assert r.status == 200 and r.json()['lost'] == [jid]

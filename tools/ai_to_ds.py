@@ -8,7 +8,7 @@
 - 작업 영역(재단 크기) 판정은 area_pick() 참고. 결과는 info['area_src']에 남는다.
 - 투명도는 원본의 ExtGState(/ca, /CA) 값을 그대로 읽는다(읽지 못하면 1).
 """
-import contextlib, json, re, sys
+import contextlib, json, math, re, sys
 import pdfplumber
 from pypdf import PdfReader
 
@@ -30,29 +30,164 @@ def tokens(s):
     return re.findall(r'\[.*?\]|<[0-9A-Fa-f\s]*>|/[^\s/\[\]<>()]+|[-+]?\d*\.?\d+|[A-Za-z\*\'"]+', s)
 
 def text_segments(page):
-    """BT~ET 블록에서 Tj/TJ 단위 세그먼트를 뽑는다: CID 개수, 색, 크기, 줄 이동량."""
+    """BT~ET 블록에서 Tj/TJ 단위 세그먼트를 뽑는다: CID 개수, 색, 크기, 줄 이동량, 자간(Tc), 글꼴 크기(Tf).
+    색은 참고용(옛 키). 실제 글자 색은 pdfplumber 글자의 non_stroking_color·ncs(BT 밖에서 정한 색, rg·sc·scn 포함)를 쓴다."""
     data = page.get_contents().get_data().decode('latin1')
     segs = []
     fill = (0, 0, 0, 1)
+    tc, tfs, tz = 0.0, 1.0, 100.0          # 글자 상태는 BT/ET를 넘어 이어진다(PDF 규격)
     for blk in re.finditer(r'BT(.*?)ET', data, flags=re.S):
         size = 1; first = True; dx_since = 0.0
         stack = []
         for t in tokens(blk.group(1)):
             if re.fullmatch(r'[A-Za-z\*\'"]+', t):
                 op = t
-                if op == 'k' and len(stack) >= 4: fill = tuple(float(x) for x in stack[-4:])
-                elif op == 'g' and stack: fill = (float(stack[-1]),)
-                elif op == 'Tm' and len(stack) >= 6: size = abs(float(stack[3])); dx_since = 99; first = True
-                elif op == 'Td' and len(stack) >= 2: dx_since = abs(float(stack[0]))
-                elif op in ('Tj', 'TJ'):
+                try:
+                    if op == 'k' and len(stack) >= 4: fill = tuple(float(x) for x in stack[-4:])
+                    elif op == 'g' and stack: fill = (float(stack[-1]),)
+                    elif op == 'rg' and len(stack) >= 3: fill = tuple(float(x) for x in stack[-3:])
+                    elif op == 'Tm' and len(stack) >= 6: size = abs(float(stack[3])); dx_since = 99; first = True
+                    elif op == 'Td' and len(stack) >= 2: dx_since = abs(float(stack[0]))
+                    elif op == 'Tc' and stack: tc = float(stack[-1])
+                    elif op == 'Tf' and stack: tfs = abs(float(stack[-1])) or 1.0
+                    elif op == 'Tz' and stack: tz = float(stack[-1]) or 100.0
+                except ValueError:
+                    pass
+                if op in ('Tj', 'TJ'):
                     arg = stack[-1] if stack else ''
-                    n = sum(len(h) // 4 for h in re.findall(r'<([0-9A-Fa-f\s]*)>', arg))
-                    segs.append({'n': n, 'fill': fill, 'size': size, 'jump': dx_since if dx_since is not None else 0})
+                    n = sum(len(re.sub(r'\s', '', h)) // 4 for h in re.findall(r'<([0-9A-Fa-f\s]*)>', arg))
+                    kern = 0.0                    # TJ 배열 안의 숫자(1/1000 글자 공간) 합: 글자 위치를 옮긴다
+                    if arg.startswith('['):
+                        for num in re.findall(r'(?:^|(?<=[\]>\s\[]))([-+]?\d*\.?\d+)', re.sub(r'<[^>]*>', ' ', arg)):
+                            try: kern += float(num)
+                            except ValueError: pass
+                    segs.append({'n': n, 'fill': fill, 'size': size, 'jump': dx_since if dx_since is not None else 0,
+                                 'tc': tc, 'tfs': tfs, 'tz': tz, 'kern': kern})
                     dx_since = 0.0
                 stack = []
             else:
                 stack.append(t)
     return segs
+
+
+# ------------------------------------------------------------ 글자 색·정렬 (REVIEW R4, wave4)
+DEVICE_N = {'DeviceGray': 1, 'DeviceRGB': 3, 'DeviceCMYK': 4, 'G': 1, 'RGB': 3, 'CMYK': 4}
+
+
+def text_color(ch, reader_page):
+    """글자의 채우기 색 -> (값 튜플 1·3·4개, None) 또는 (None, 못 읽은 이유).
+    장치 색(회색·RGB·CMYK)과 성분 수가 맞는 ICC 기반·Cal 색만 읽는다. 별색(Separation)·DeviceN·패턴·Lab·인덱스는 못 읽음."""
+    v = ch.get('non_stroking_color')
+    ncs = str(ch.get('ncs') or '').lstrip('/')
+    if v is None: v = (0.0,)                 # 처음 상태: 회색 검정
+    if not isinstance(v, (tuple, list)): v = (v,)
+    try: v = tuple(float(x) for x in v)
+    except (TypeError, ValueError): return None, '글자 색이 패턴 등 숫자가 아닌 값(%s)' % (ncs or '?')
+    kind = DEVICE_N.get(ncs)
+    if kind is None and ncs:
+        try:
+            cs = reader_page['/Resources']['/ColorSpace'][('/' + ncs)].get_object()
+            k = str(cs[0]) if isinstance(cs, list) else str(cs)
+            if k == '/ICCBased': kind = int(cs[1].get_object().get('/N', 0))
+            elif k == '/CalRGB': kind = 3
+            elif k == '/CalGray': kind = 1
+            else: return None, '글자 색공간 %s' % k.lstrip('/')
+        except Exception:
+            if ncs in ('ICCBased', 'CalRGB', 'CalGray'): kind = len(v)
+            else: return None, '글자 색공간 %s' % ncs
+    if kind is None: kind = len(v)
+    if kind != len(v) or kind not in (1, 3, 4):
+        return None, '글자 색 값 %d개(색공간 %s)' % (len(v), ncs or '?')
+    return v, None
+
+
+_PS_ESC = {'n': '\n', 'r': '\r', 't': '\t', 'b': '\b', 'f': '\f'}
+
+
+def _ps_string(s):
+    out = bytearray(); i = 0
+    while i < len(s):
+        c = s[i]
+        if c == '\\' and i + 1 < len(s):
+            n = s[i + 1]
+            m = re.match(r'[0-7]{1,3}', s[i + 1:])
+            if m: out.append(int(m.group(0), 8) & 255); i += 1 + len(m.group(0)); continue
+            if n in _PS_ESC: out += _PS_ESC[n].encode('latin1')
+            elif n in '\r\n': pass
+            else: out += n.encode('latin1')
+            i += 2; continue
+        out += c.encode('latin1'); i += 1
+    return bytes(out)
+
+
+def _font_codec(font):
+    f = font or ''
+    if re.search(r'KSC|UHC|KSCms|Korea', f): return 'cp949'
+    if re.search(r'RKSJ|90ms|90pv|Japan', f): return 'cp932'
+    if re.search(r'GBK|GBpc|GB-|GBT', f): return 'gbk'
+    if re.search(r'B5|ETen|HKscs', f): return 'big5'
+    if re.search(r'UCS2|UTF16', f): return 'utf-16-be'
+    return 'latin1'
+
+
+ALIGN = {0: 'left', 1: 'center', 2: 'right', 3: 'justify', 4: 'justify'}
+
+
+def ai_private_text(reader_page):
+    """일러스트레이터 자체 데이터(PieceInfo의 AIPrivateData)에서 옛 형식 글자 객체(To … TO)의 글자·정렬(Ta)·종류(To)를 읽는다.
+    -> [{'text', 'align': 'left'|'center'|'right'|'justify', 'kind': 'point'|'area'|'path'}] 또는 None(자체 데이터가 없거나
+    이 형식이 아님 = 정렬 미확인). AI CS 이후의 새 글자 형식(AI11 TextDocument)·압축 방식은 읽지 못한다(None)."""
+    import zlib as _z
+    try:
+        priv = reader_page['/PieceInfo']['/Illustrator']['/Private'].get_object()
+        n = int(priv.get('/NumBlock', 0))
+        data = b''.join(priv['/AIPrivateData%d' % i].get_object().get_data() for i in range(1, n + 1))
+    except Exception:
+        return None
+    m = re.search(rb'%AI12_CompressedData', data)
+    if m:
+        try: data = _z.decompressobj().decompress(data[m.end():].lstrip(b'\r\n'))
+        except Exception: return None
+    s = data.decode('latin1')
+    if not re.search(r'(?m)^\s*\d\s+To\s*$', s): return None
+    out = []; align = 0; font = ''
+    for blk in re.finditer(r'(?ms)^\s*(\d)\s+To\s*$(.*?)^\s*TO\s*$', s):
+        kind = {0: 'point', 1: 'area', 2: 'path'}.get(int(blk.group(1)), 'path')
+        body = blk.group(2); parts = []
+        for m in re.finditer(r'/(_?[^\s/\[\]()<>]+)\s+[-\d.\s]*Tf|(-?\d+)\s+Ta\b|\(((?:\\.|[^\\)])*)\)\s*T[xXj]\b', body, re.S):
+            if m.group(1): font = m.group(1)
+            elif m.group(2) is not None: align = int(m.group(2))
+            else:
+                raw = _ps_string(m.group(3))
+                try: parts.append(raw.decode(_font_codec(font)))
+                except UnicodeDecodeError: parts.append(raw.decode('latin1'))
+        out.append({'text': ''.join(parts), 'align': ALIGN.get(align, 'left'), 'kind': kind})
+    return out
+
+
+def _norm(s):
+    return re.sub(r'\s+', '', s or '')
+
+
+def match_alignment(runs_text, blocks):
+    """글자 묶음(텍스트 N)마다 자체 데이터의 글자 객체를 이어 붙여 같은 글자가 되는 것을 찾는다 -> [(정렬 또는 None, 종류 또는 None)]"""
+    res = []
+    bl = [(_norm(b['text']), b) for b in (blocks or [])]
+    for rt in runs_text:
+        r = _norm(rt); found = None
+        if blocks and r:
+            for i in range(len(bl)):
+                acc, grp = '', []
+                for j in range(i, len(bl)):
+                    acc += bl[j][0]; grp.append(bl[j][1])
+                    if acc == r: found = grp; break
+                    if not r.startswith(acc): break
+                if found: break
+        if not found:
+            res.append((None, None)); continue
+        al = {b['align'] for b in found}; kd = {b['kind'] for b in found}
+        res.append((al.pop() if len(al) == 1 else None, kd.pop() if len(kd) == 1 else 'mixed'))
+    return res
 
 
 # ------------------------------------------------------------ 투명도·그리기 순서 읽기
@@ -350,23 +485,65 @@ def convert(src, S=4.0):
 
     # 텍스트
     segs = text_segments(rp)
-    pos = 0; runs = []
+    pos = 0; runs = []; seg_tj = []
     for si, s in enumerate(segs):
         cs = chars[pos:pos + s['n']]; pos += s['n']
+        # 이 세그먼트가 글자 위치를 옮기는 양(글자 공간, PDF 규격: 글자마다 폭×Tf×Tz + Tc×Tz, TJ 숫자는 빼기) ->
+        # 같은 양을 옮기는 TJ 숫자. 렌더가 글자를 숨길 때 [숫자] TJ로 바꿔 뒤 글자 위치를 지킨다
+        # (Ghostscript 10.02.1은 보이지 않는 글자(Tr 3)의 이동을 빼먹어 뒤 글자가 앞으로 당겨졌다: wave2 R1 겹침의 원인).
+        th_ = s['tz'] / 100.0
+        tot = sum(float(c.get('adv') or 0) for c in cs) + s['n'] * s['tc'] * th_ - s['kern'] / 1000.0 * s['tfs'] * th_
+        seg_tj.append(round(-tot / (s['tfs'] * th_) * 1000.0, 4) if s['tfs'] * th_ else 0.0)
         if not cs: continue
+        col, why = text_color(cs[0], rp)                  # BT 밖·rg·sc/scn까지 반영된 실제 채우기 색(R5, wave4)
+        for c in cs[1:]:
+            if text_color(c, rp)[0] != col: col, why = None, '한 덩어리 안에서 글자 색이 바뀜'; break
         run = {'text': ''.join(c['text'] for c in cs), 'x': cs[0]['x0'], 'x1': cs[-1]['x1'], 'top': cs[0]['top'],
-               'size': s['size'], 'fill': s['fill'], 'jump': s['jump'], 'segs': [si],
+               'size': s['size'], 'fill': col, 'why': why, 'jump': s['jump'], 'segs': [si], 'chars': list(cs),
+               'tcs': [(s['tc'] / s['tfs'], s['n'])], 'advk': [s['tfs'] * s['tz'] / 100.0] * len(cs),
                'font': cs[0]['fontname'].split('+')[-1], 'ox': cs[0]['matrix'][4], 'oy': cs[0]['matrix'][5]}
-        if runs and run['fill'] == runs[-1]['fill'] and abs(run['size'] - runs[-1]['size']) < .01 \
+        if runs and run['fill'] == runs[-1]['fill'] and run['why'] == runs[-1]['why'] and abs(run['size'] - runs[-1]['size']) < .01 \
                 and abs(run['top'] - runs[-1]['top']) < .5 and run['jump'] < 2:
-            runs[-1]['text'] += run['text']; runs[-1]['x1'] = run['x1']; runs[-1]['segs'] += run['segs']
+            p_ = runs[-1]
+            p_['text'] += run['text']; p_['x1'] = run['x1']; p_['segs'] += run['segs']; p_['chars'] += run['chars']; p_['tcs'] += run['tcs']; p_['advk'] += run['advk']
         else: runs.append(run)
+    blocks = ai_private_text(rp)
+    aligns = match_alignment([r['text'] for r in runs], blocks)
+    PH = float(pg.height)
     for i, r in enumerate(runs):
         x, y = P(r['x'], r['top'])
+        cs = r['chars']; m0 = [float(v) for v in cs[0]['matrix']]
+        sv = math.hypot(m0[2], m0[3]) or 1.0               # 세로 글자 크기(pt). 가로 배율(Tz·Tm)은 hscale
+        ink = [c for c in cs if not c['text'].isspace()] or cs
+        # 글자 방향 단위 벡터와 원점에서 잉크 끝까지 거리(뒤쪽 공백 제외): 정렬·겹침 계산용
+        ux, uy = (m0[0], m0[1]); un = math.hypot(ux, uy) or 1.0; ux, uy = ux / un, uy / un
+        lc = ink[-1]; lm = [float(v) for v in lc['matrix']]
+        # pdfminer의 adv는 글자 공간 값(글꼴 크기·가로 배율 포함, Tm 제외) -> 사용자 공간 길이 = adv × |행렬 첫 행| / (Tf × Tz)
+        k_ = r['advk'][cs.index(lc)] or 1.0
+        end = (lm[4] - m0[4]) * ux + (lm[5] - m0[5]) * uy + float(lc.get('adv') or 0) * math.hypot(lm[0], lm[1]) / k_
+        fc = ink[0]; fm = [float(v) for v in fc['matrix']]
+        start = (fm[4] - m0[4]) * ux + (fm[5] - m0[5]) * uy
+        tc = max(r['tcs'], key=lambda z: z[1])[0] if r['tcs'] else 0.0
+        al, kd = aligns[i]
+        block = []
+        if r['fill'] is None: block.append('글자 색 미확인: %s' % r['why'])
+        if kd == 'path': block.append('경로 위 글자')
+        if kd == 'mixed': block.append('글자 객체 종류가 섞임')
+        if any(abs(float(c['matrix'][k]) - m0[k]) > 1e-3 for c in cs for k in range(4)): block.append('글자마다 크기·회전이 다름')
+        fill = r['fill'] if r['fill'] is not None else (0.0, 0.0, 0.0, 1.0)
         layers.append({'kind': 'text', 'name': '텍스트 %d' % (i + 1), 'text': r['text'].strip(),
                        'x': x, 'y': y, 'w': round((r['x1'] - r['x']) * S, 2), 'size': round(r['size'] * S, 2),
-                       'fill': cmyk_hex(r['fill']), 'cmyk': list(r['fill']), 'segs': r['segs'], 'font': r['font'],
-                       'ox': round(r['ox'], 3), 'oy': round(r['oy'], 3), 'size_pt': round(r['size'], 3), 'w_pt': round(r['x1'] - r['x'], 3)})
+                       'fill': cmyk_hex(fill), 'cmyk': list(fill), 'segs': r['segs'], 'font': r['font'],
+                       'ox': round(r['ox'], 3), 'oy': round(r['oy'], 3), 'size_pt': round(r['size'], 3), 'w_pt': round(r['x1'] - r['x'], 3),
+                       # --- wave4 추가(R4, 겹침 검사): 글자 행렬, 회전, 가로 배율, 자간, 잉크 범위, 정렬, 편집 막는 사유, 글자 상자
+                       'matrix': [round(v, 5) for v in m0], 'size_v': round(sv, 4),
+                       'angle': round(math.degrees(math.atan2(m0[1], m0[0])), 3),
+                       'hscale': round(un / sv, 5), 'tc_em': round(tc, 5),
+                       'ink': [round(start, 3), round(end, 3)],
+                       'align': al, 'align_src': ('ai-private' if al else ('없음' if blocks is None else '찾지 못함')), 'text_kind': kd,
+                       'edit_block': block,
+                       'boxes': [[round(float(c['x0']), 2), round(PH - float(c['bottom']), 2), round(float(c['x1']), 2), round(PH - float(c['top']), 2)]
+                                 for c in cs if not c['text'].isspace()]})
 
     # 실태 조사(ds_batch A02)용 사실
     spots, trans, cs_kinds = _resource_facts(rp)
@@ -388,7 +565,7 @@ def convert(src, S=4.0):
     except Exception: pass
     try: ver = reader.pdf_header.replace('%PDF-', '')
     except Exception: ver = None
-    info = {'segs': len(segs), 'paths': sum(len(l['paths']) for l in layers if l['kind'] == 'group'),
+    info = {'seg_tj': seg_tj, 'segs': len(segs), 'paths': sum(len(l['paths']) for l in layers if l['kind'] == 'group'),
             'texts': sum(1 for l in layers if l['kind'] == 'text'),
             'rasters': len(pg.images), 'page_pt': [float(pg.width), float(pg.height)],
             'area_pt': [round(X0, 2), round(T0, 2), round(X1, 2), round(B1, 2)],

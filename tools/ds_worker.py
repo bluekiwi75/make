@@ -790,6 +790,8 @@ class Worker:
                     if why:
                         kill_tree(p)
                         break
+            if not why:
+                kill_group(p.pid)       # 렌더가 끝났는데 남은 자식(Ghostscript 등)이 있으면 정리
             if why == 'lost':
                 raise LeaseLost()
             if why == 'timeout':
@@ -1031,6 +1033,14 @@ def is_transient_error(err):
     """render_job의 'fail' 사유 중 다시 해 볼 만한 것(시간 초과, 메모리, 설정, 디스크)"""
     return bool(re.search(r'TimeoutExpired|timed out|시간 초과|MemoryError|메모리|Killed|ConfigError|'
                           r'No space left|BrokenPipe|ResourceWarning|Resource temporarily', err, re.I))
+
+
+def kill_group(pgid):
+    """끝난 렌더의 프로세스 그룹에 남은 것(고아가 된 자식)을 끝낸다. 남은 것이 없으면 아무 일도 하지 않음"""
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
 
 
 def kill_tree(p):

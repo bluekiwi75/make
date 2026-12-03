@@ -6,6 +6,7 @@
   STUB_RESULT  1이면 --result-json을 안다(도움말에 나옴)
   STUB_COUNT   호출마다 한 줄씩 붙일 파일
   STUB_LAST    받은 작업 명세를 복사해 둘 파일
+  STUB_ARGV    받은 --work 경로를 한 줄씩 적을 파일
   STUB_ERR     실패 사유 문장(기본: 모드별), STUB_RETRY 1/0이면 결과 파일의 retryable을 그 값으로
   STUB_LINE    출력 문장 앞부분(기본 '작업') — 결과 파일 방식이 출력 문구에 기대지 않음을 보이는 데 씀
 """
@@ -26,6 +27,10 @@ if RES: ap.add_argument('--result-json')
 a = ap.parse_args()
 if os.environ.get('STUB_COUNT'):
     with open(os.environ['STUB_COUNT'], 'a') as f: f.write('x\n')
+if os.environ.get('STUB_ARGV'):     # 받은 --work 폴더와 그 안에 쓸 수 있는지 기록
+    w_ok = bool(a.work) and os.path.isdir(a.work) and os.access(a.work, os.W_OK)
+    with open(os.environ['STUB_ARGV'], 'a', encoding='utf8') as f:
+        f.write(json.dumps({'work': os.path.abspath(a.work) if a.work else None, 'work_ok': w_ok}) + '\n')
 job = json.load(open(a.job, encoding='utf8'))
 if os.environ.get('STUB_LAST'):
     json.dump(job, open(os.environ['STUB_LAST'], 'w', encoding='utf8'), ensure_ascii=False)

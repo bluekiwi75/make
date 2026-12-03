@@ -1,0 +1,145 @@
+# 디스(DS) 웹서버 앞단 프록시 예시 (nginx) — PLAN B06, wave3-Q "다른 파일" / wave2-C 걱정(X-Forwarded-For)
+#
+# 하는 일
+#   1) HTTPS를 여기서 끝내고(TLS 종료) 대기열 서버(ds_queue.py, 127.0.0.1:8800, 평문 HTTP)로 넘긴다.
+#   2) 편집기 정적 파일(ds-editor/)과 API를 **같은 출처**(https://ds.example.invalid)로 제공한다
+#      → 편집기 config.js의 apiBase: ''(기본) 그대로, CORS 없음. 세션 쿠키(Secure, SameSite=Lax)가 그대로 붙는다.
+#   3) /admin 은 사내 IP만 허용한다(그 밖은 404 — 관리자 화면이 있다는 사실도 숨김). 대기열의 DS_ADMIN_KEY 로그인과 별개의 바깥 울타리.
+#   4) 대기열이 보는 회원 IP: X-Forwarded-For를 **$remote_addr 하나로 덮어쓴다.** 대기열은 DS_TRUST_PROXY=1일 때
+#      마지막 값을 쓰므로, 회원이 보낸 가짜 X-Forwarded-For는 버려지고 nginx가 본 주소만 남는다.
+#
+# 설치(사람이, 진행자 확인 뒤): /etc/nginx/sites-available/ds 로 복사 → 아래 "고칠 곳" 수정 → sudo nginx -t → sudo systemctl reload nginx
+# 고칠 곳: server_name, 인증서 경로, 사내 IP 대역(allow), 편집기 경로(root), 대기열 포트.
+# 대기열 서버 쪽 설정: DS_TRUST_PROXY=1, --host 127.0.0.1(기본) — 바깥에서 8800에 직접 닿지 않게 방화벽에서도 막을 것.
+# [확인 못 함] 이 저장소 환경에 nginx가 없어 `nginx -t` 문법 확인을 하지 못했습니다.
+
+upstream ds_queue {
+    server 127.0.0.1:8800;
+    keepalive 16;
+}
+
+# http -> https
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ds.example.invalid;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name ds.example.invalid;
+
+    ssl_certificate     /etc/letsencrypt/live/ds.example.invalid/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/ds.example.invalid/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:ds_tls:10m;
+    ssl_session_tickets off;
+
+    server_tokens off;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "same-origin" always;
+
+    # 로그에 /d/… (다운로드 확인 화면 서명값)과 쿼리 문자열이 남지 않게 줄여 적는다(형식은 파일 끝, http 구역)
+    access_log /var/log/nginx/ds_access.log ds_noquery;
+
+    # 회원 요청 본문 기본 한도: 그림 업로드(DS_IMAGE_MAX_BYTES 20MB) + 여유. JSON은 대기열이 64KB로 다시 막는다
+    client_max_body_size 25m;
+    client_body_timeout 60s;
+
+    # ---- 공통 프록시 설정
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;      # 덧붙이지 않고 덮어쓴다(위 4번)
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+
+    # ---- 편집기 정적 파일 (같은 출처)
+    root /opt/ds/ds-editor;
+    index index.html;
+    location = / {
+        try_files /index.html =404;
+        add_header Cache-Control "no-cache" always;
+        add_header Strict-Transport-Security "max-age=31536000" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+    }
+    location ~ ^/(app\.js|config\.js|style\.css|samples\.js|fonts\.json)$ {
+        add_header Cache-Control "no-cache" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+    location /vendor/ {
+        expires 7d;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+    # README 등 그 밖의 편집기 폴더 파일은 내보내지 않는다
+    location ~ ^/[^/]+\.(md|txt|json|py|sh)$ { return 404; }
+
+    # ---- 대기열 API·인증·다운로드 확인 화면
+    location /api/ {
+        proxy_pass http://ds_queue;
+    }
+    location /auth/ {
+        proxy_pass http://ds_queue;
+    }
+    # 다운로드(인쇄 PDF, 최대 500MB): nginx 디스크에 다시 쌓지 않고 흘려 보낸다
+    location /d/ {
+        proxy_pass http://ds_queue;
+        proxy_buffering off;
+        proxy_max_temp_file_size 0;
+        proxy_read_timeout 600s;
+    }
+
+    # ---- 작업기 (로컬 작업기 → 결과 PDF 업로드, 최대 DS_MAX_PDF 500MB). 작업기 토큰으로 대기열이 확인한다.
+    # 작업기 장비의 공인 IP가 고정이면 아래 allow 한 줄 + deny all 로 더 좁힐 수 있다.
+    location /api/worker/ {
+        client_max_body_size 510m;
+        proxy_request_buffering off;       # 흘려 올리기(대기열이 SHA-256을 확인하며 받음)
+        proxy_buffering off;
+        proxy_read_timeout 900s;
+        proxy_send_timeout 900s;
+        client_body_timeout 300s;
+        proxy_pass http://ds_queue;
+    }
+    # 그림 업로드: 대기열이 다시 인코딩하는 동안 기다린다
+    location = /api/assets {
+        client_max_body_size 25m;
+        proxy_request_buffering off;
+        proxy_read_timeout 300s;
+        proxy_pass http://ds_queue;
+    }
+
+    # ---- 관리자 화면: 사내 IP만. 그 밖은 404(존재를 숨김)
+    location /admin {
+        allow 10.0.0.0/8;          # 고칠 곳: 사내 대역(예시)
+        allow 192.168.0.0/16;      # 고칠 곳: 사무실 공유기 대역(예시)
+        # allow 203.0.113.10;      # 사무실 고정 공인 IP라면 이렇게
+        deny all;
+        error_page 403 =404 /__ds_not_found;
+        proxy_pass http://ds_queue;
+    }
+    location = /__ds_not_found {
+        internal;
+        return 404;
+    }
+
+    # 그 밖의 경로는 없음
+    location / {
+        return 404;
+    }
+}
+
+# ---- 아래는 http 구역 지시어입니다(sites-available 파일은 http 안에 포함되므로 이 자리에 두면 됨).
+# $uri_masked: /d/<서명값> 을 /d/… 로 가린 경로 (로그 전용)
+map $uri $uri_masked {
+    ~^/d/   "/d/...";
+    default $uri;
+}
+log_format ds_noquery '$remote_addr [$time_local] "$request_method $uri_masked" $status $body_bytes_sent $request_time';

@@ -71,11 +71,15 @@ def _color_op(c):
     return {1: '%g g', 3: '%g %g %g rg', 4: '%g %g %g %g k'}[len(c)] % tuple(c)
 
 
-def make_ai(path, margin_mm=0.0, lines=None, font_name='NanumGothic', transparent=False):
+def make_ai(path, margin_mm=0.0, lines=None, font_name='NanumGothic', transparent=False, content_fn=None, private=None,
+            colorspaces=''):
     """PDF 호환 AI 대용 파일. margin_mm>0이면 페이지를 작업 영역보다 크게 만들고 배경을 페이지 끝까지 그린다
     (아트보드 밖 그림이 있는 원본 흉내; 첫 사각형=작업 영역은 그대로).
     lines: AI_LINES 형식(색은 회색 1값·RGB 3값·CMYK 4값 가능). font_name: PDF 안 글꼴 이름(표에 없는 글꼴 시험용).
-    transparent: 불투명도 50% 사각형(ExtGState /ca 0.5)을 하나 그린다(투명도 평탄화 시험용)."""
+    transparent: 불투명도 50% 사각형(ExtGState /ca 0.5)을 하나 그린다(투명도 평탄화 시험용).
+    content_fn(hexs, m): 글자 부분 내용을 직접 만든다(hexs(글자) -> 16진 글리프 문자열, m = 여백 pt). lines 대신 쓴다(wave4).
+    private: 일러스트레이터 자체 데이터(AIPrivateData1) 바이트(옛 글자 형식 To…TO, 정렬 Ta 시험용).
+    colorspaces: 페이지 /ColorSpace 자원 사전 안쪽(예: '/CS0 [/Separation /Gold /DeviceCMYK …]')"""
     from reportlab.pdfbase.ttfonts import TTFontFile
     lines = AI_LINES if lines is None else lines
     fp = find_font()
@@ -97,13 +101,19 @@ def make_ai(path, margin_mm=0.0, lines=None, font_name='NanumGothic', transparen
             cs.append('%.3f %.3f %.3f %.3f re f' % r)
     if transparent:
         cs.append('q /GS0 gs 0 0 0 1 k %.3f %.3f %.3f %.3f re f Q' % (m + aw * 0.6, m + ah * 0.2, aw * 0.3, ah * 0.6))
-    for text, size, x, y, cmyk in lines:
+    def hexs_of(text):
         hexs = ''
         for ch in text:
             g = tt.charToGlyph.get(ord(ch))
             if g is None: raise SystemExit('글꼴에 없는 글자: %r' % ch)
             used[g] = (ch, tt.charWidths.get(ord(ch), tt.defaultWidth))
             hexs += '%04X' % g
+        return hexs
+    if content_fn is not None:
+        cs += list(content_fn(hexs_of, m))
+        lines = []
+    for text, size, x, y, cmyk in lines:
+        hexs = hexs_of(text)
         cs += ['BT', _color_op(cmyk), '/C0_0 1 Tf',
                '%g 0 0 %g %.3f %.3f Tm' % (size, size, x + m, y + m), '<%s>Tj' % hexs, 'ET']
     content = ('\n'.join(cs) + '\n').encode('latin1')
@@ -125,14 +135,17 @@ def make_ai(path, margin_mm=0.0, lines=None, font_name='NanumGothic', transparen
            % (SECRET_AUTHOR, SECRET_AUTHOR_KO, SECRET_PATH)).encode('utf8')
     bbox = ' '.join(str(v) for v in tt.bbox)
     box = '[%.3f %.3f %.3f %.3f]' % (m, m, m + aw, m + ah)
+    priv = ''
+    if private is not None:
+        priv = ' /AIPrivateData1 12 0 R /NumBlock 1'
     objs = [
         b'<< /Type /Catalog /Pages 2 0 R /Metadata 9 0 R >>',
         b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
         ('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.3f %.3f] /ArtBox %s /TrimBox %s '
-         '/Resources << /Font << /C0_0 5 0 R >> %s>> /Contents 4 0 R '
-         '/PieceInfo << /Illustrator << /LastModified (D:20160125150609) /Private << /AIMetaData %s /RoundTripVersion 16 >> >> >> >>'
+         '/Resources << /Font << /C0_0 5 0 R >> %s%s>> /Contents 4 0 R '
+         '/PieceInfo << /Illustrator << /LastModified (D:20160125150609) /Private << /AIMetaData %s /RoundTripVersion 16%s >> >> >> >>'
          % (W, H, box, box, '/ExtGState << /GS0 << /Type /ExtGState /ca 0.5 /CA 0.5 >> >> ' if transparent else '',
-            _pdf_str_utf16(SECRET_PATH))).encode('latin1'),
+            ('/ColorSpace << %s >> ' % colorspaces) if colorspaces else '', _pdf_str_utf16(SECRET_PATH), priv)).encode('latin1'),
         _stream(content),
         ('<< /Type /Font /Subtype /Type0 /BaseFont /%s /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>' % font_name).encode('latin1'),
         ('<< /Type /Font /Subtype /CIDFontType2 /BaseFont /%s /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> '
@@ -145,8 +158,23 @@ def make_ai(path, margin_mm=0.0, lines=None, font_name='NanumGothic', transparen
         ('<< /Title %s /Author %s /Creator (Adobe Illustrator CS6 \\(Windows\\)) /Producer (Adobe PDF library 10.01) '
          '/CreationDate (D:20160125150609+09\'00\') >>' % (_pdf_str_utf16(SECRET_PATH), _pdf_str_utf16(SECRET_AUTHOR + ' ' + SECRET_AUTHOR_KO))).encode('latin1'),
     ]
+    if private is not None:
+        objs.append(_stream(private))
     _write_pdf(path, objs, '/Info 11 0 R ')
     return path
+
+
+def ai_legacy_private(blocks):
+    """옛 일러스트레이터 글자 형식(To … TO)의 자체 데이터. blocks: [(글자, 정렬 번호 0 왼쪽/1 가운데/2 오른쪽, 종류 0 점/2 경로)]
+    한글은 EUC-KR(KSCpc-EUC-H 글꼴 이름)로 넣는다(실제 샘플과 같은 방식)."""
+    out = ['%AI9_BeginDocumentData', '%%EndSetup', '%AI5_BeginLayer']
+    for text, align, kind in blocks:
+        raw = text.encode('cp949')
+        esc = ''.join('\\%03o' % b if b > 126 or b < 32 or chr(b) in '()\\' else chr(b) for b in raw)
+        out += ['%d To' % kind, '1 0 0 1 10 10 0 Tp', 'TP', '1 0 0 1 10 10 Tm',
+                '/_NanumGothic-KSCpc-EUC-H 12 10 -3 Tf', '%d Ta' % align, '(%s) Tx 1 0 Tk' % esc, 'TO']
+    out += ['%AI5_EndLayer--']
+    return ('\r\n'.join(out) + '\r\n').encode('latin1')
 
 
 def make_psd(path, with_text=True):
@@ -183,6 +211,80 @@ def make_psd(path, with_text=True):
     psd.save(path)
     chk = PSDImage.open(path)
     return any(l.kind == 'type' for l in chk.descendants())
+
+
+def _attach_text(layer, text, font='NanumGothicBold', size=54.0, transform=(1.0, 0.0, 0.0, 1.0, 40.0, 80.0), box=(0, 0, 300, 70),
+                 fill=(1.0, 0.0, 0.0, 0.0)):
+    """픽셀 레이어에 글자 설정(TySh, EngineData)을 붙여 글자 레이어로 만든다(make_psd와 같은 방식)"""
+    from psd_tools.constants import Tag
+    from psd_tools.psd.tagged_blocks import TypeToolObjectSetting, TaggedBlock
+    from psd_tools.psd.descriptor import DescriptorBlock, String, RawData
+
+    def estr(s):
+        raw = ('\ufeff' + s).encode('utf-16-be').decode('latin1')
+        return '(' + raw.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)') + ')'
+    eng = ('<<\n/EngineDict\n<<\n/Editor << /Text %s >>\n/StyleRun\n<<\n/RunArray [ << /StyleSheet << /StyleSheetData << '
+           '/Font 0 /FontSize %s /FillColor << /Type 1 /Values [ %s ] >> >> >> >> ]\n/RunLengthArray [ %d ]\n>>\n>>\n'
+           '/ResourceDict\n<<\n/FontSet [ << /Name %s /Type 0 >> ]\n>>\n>>\n'
+           % (estr(text + '\r'), size, ' '.join('%g' % v for v in fill), len(text) + 1, estr(font)))
+    db = DescriptorBlock(classID=b'TxLr')
+    db[b'Txt '] = String(text + '\x00')
+    db[b'EngineData'] = RawData(eng.encode('latin1'))
+    ts = TypeToolObjectSetting(version=1, transform=transform, text_version=50, text_data=db,
+                               warp_version=1, warp=DescriptorBlock(classID=b'warp'), left=box[0], top=box[1], right=box[2], bottom=box[3])
+    layer.tagged_blocks[Tag.TYPE_TOOL_OBJECT_SETTING] = TaggedBlock(key=Tag.TYPE_TOOL_OBJECT_SETTING, data=ts)
+
+
+CMYK_C100_BOX = (60, 50, 260, 200)       # (left, top, right, bottom) px: C100 단색 레이어
+CMYK_TEXT_INK = (0, 255, 0, 0)            # CMYK PSD 글자 레이어 화소 색 = M100
+
+
+def make_cmyk_psd(path, with_text=True):
+    """CMYK PSD (600x300px, 300ppi): 흰 바탕 + C100 단색 레이어 'cyan' + (선택) 글자 레이어 'title'(저장된 화소 M100)
+    + 그림 레이어 'photo'(C20 Y60, 회원 그림 교체 칸). 반환: 글자 레이어 생성 여부."""
+    from PIL import Image, ImageDraw
+    from psd_tools import PSDImage
+    psd = PSDImage.new('CMYK', (600, 300), color=(0, 0, 0, 0))
+    psd.create_pixel_layer(Image.new('CMYK', (600, 300), (0, 0, 0, 0)), name='background', top=0, left=0)
+    l, tp, r, b = CMYK_C100_BOX
+    psd.create_pixel_layer(Image.new('CMYK', (r - l, b - tp), (255, 0, 0, 0)), name='cyan', top=tp, left=l)
+    psd.create_pixel_layer(Image.new('CMYK', (200, 150), (51, 0, 153, 0)), name='photo', top=120, left=360)
+    if with_text:
+        import numpy as np
+        arr = np.zeros((60, 220, 5), np.uint8); arr[..., :4] = 255 - np.array(CMYK_TEXT_INK)   # psd-tools 배열은 CMYK를 뒤집어 받음(0 = 잉크 100%)
+        a = Image.new('L', (220, 60), 0); ImageDraw.Draw(a).rectangle((10, 10, 210, 50), fill=255)   # 글자 모양 대신 막대
+        arr[..., 4] = np.asarray(a)
+        tl = psd.create_pixel_layer_from_array(arr, name='title', top=230, left=40)
+        _attach_text(tl, PSD_TEXT, size=40.0, transform=(1.0, 0.0, 0.0, 1.0, 40.0, 275.0), box=(0, -40, 220, 10))
+    psd.save(path)
+    chk = PSDImage.open(path)
+    return any(x.kind == 'type' for x in chk.descendants())
+
+
+def make_psd_feature(path, feature, with_text=True):
+    """반영 못 하는 요소 시험용 RGB PSD(make_psd + 요소 하나, A35). 저장할 때 psd-tools가 합성 그림을 다시 만든다.
+    feature: 'mask'(photo 왼쪽 절반을 가리는 래스터 마스크: 반영함) / 'multiply'(넓은 '곱하기' 레이어: 차이 큼)
+             / 'tiny_multiply'(작은 곱하기 레이어: 차이 2% 미만) / 'clip'(photo 위 클리핑 레이어)"""
+    from PIL import Image
+    from psd_tools import PSDImage
+    from psd_tools.constants import BlendMode
+    make_psd(path, with_text=with_text)
+    psd = PSDImage.open(path)
+    photo = [l for l in psd.descendants() if l.name == 'photo'][0]
+    if feature == 'mask':
+        m = Image.new('L', (200, 150), 255); m.paste(0, (0, 0, 100, 150))
+        photo.create_mask(m)
+    elif feature in ('multiply', 'tiny_multiply'):
+        size = (600, 300) if feature == 'multiply' else (12, 12)
+        l = psd.create_pixel_layer(Image.new('RGB', size, (128, 128, 128)), name='shade', top=0, left=0)
+        l.blend_mode = BlendMode.MULTIPLY
+    elif feature == 'clip':
+        l = psd.create_pixel_layer(Image.new('RGB', (600, 300), (200, 0, 0)), name='clipped', top=0, left=0)
+        l.clipping = True
+    else:
+        raise ValueError(feature)
+    psd.save(path)
+    return path
 
 
 def make_type3_pdf(path):

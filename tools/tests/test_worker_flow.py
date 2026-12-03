@@ -249,7 +249,7 @@ def test_without_heartbeat_render_limit_shrinks_below_lease(env, monkeypatch):
     fq2 = env.fq([])
     w2 = env.worker(fq2)
     w2.heartbeat([])
-    assert w2.hb_supported is True and w2.effective_timeout() == 1800
+    assert w2.hb_supported is True and w2.effective_timeout() == 1800 + DW.RENDER_GRACE_SEC
 
 
 def test_lease_lost_stops_render(env, monkeypatch):

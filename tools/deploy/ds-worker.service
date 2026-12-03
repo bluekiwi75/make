@@ -3,7 +3,9 @@
 # 설치 순서와 확인 방법은 tools/deploy/README.md. 이 파일을 그대로 쓰기 전에 아래 경로를 장비에 맞게 고치세요.
 #   /opt/ds                    코드(root 소유, 작업기 계정은 읽기만)          /opt/ds/venv  파이썬 가상환경
 #   /etc/ds/worker.env         환경 파일(root:root 600, 토큰이 들어감)       /etc/ds/catalog.json  카탈로그
-#   /srv/ds/endprintfile       결과 보관 폴더(ds-worker 소유, 유일한 쓰기 위치)
+#   /srv/ds/endprintfile       결과 보관 폴더(ds-worker 소유)
+#   /srv/ds/work               작업 전용 폴더(ds-worker 소유 700). 작업마다 dsw_…를 만들고 render_job.py도 그 안(--work)에서 돈다
+#   /opt/ds/icc/*.icc          인쇄소 CMYK ICC(DS_ICC, 필수). root 소유 644
 #   /srv/ds-originals          원본 5만 개(운영체제 수준에서도 읽기 전용으로 마운트할 것)
 #
 # 비밀값(DS_WORKER_TOKEN)은 이 파일에 쓰지 않습니다. /etc/ds/worker.env에만 둡니다.
@@ -24,10 +26,11 @@ Group=ds-worker
 EnvironmentFile=/etc/ds/worker.env
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=HOME=/var/lib/ds-worker
-# 작업 임시 폴더(dsw_…): 이 서비스 전용 /var/tmp(PrivateTmp)에 둔다. 디스크에 있어 큰 PSD 레이어도 들어감
-Environment=DS_WORKER_TMP=/var/tmp
 WorkingDirectory=/opt/ds
-ExecStart=/opt/ds/venv/bin/python -I /opt/ds/tools/ds_worker.py --server ${DS_SERVER} --catalog /etc/ds/catalog.json --out /srv/ds/endprintfile
+# 작업 전용 폴더(--work): 큰 PSD 레이어도 들어가는 디스크. 작업기가 시작할 때·한 시간마다 강제 종료로 남은 오래된 dsw_…를 지운다.
+# 시작 점검: DS_ICC가 없거나 CMYK ICC가 아니면 작업을 하나도 가져오지 않고 이유를 남기며 끝난다(journalctl -u ds-worker).
+#   그때는 Restart=always로 RestartSec마다 다시 시도하며 같은 오류를 남긴다 — /etc/ds/worker.env를 고치면 저절로 풀림.
+ExecStart=/opt/ds/venv/bin/python -I /opt/ds/tools/ds_worker.py --server ${DS_SERVER} --catalog /etc/ds/catalog.json --out /srv/ds/endprintfile --work /srv/ds/work
 
 # ---- 재시작 정책
 Restart=always
@@ -53,9 +56,9 @@ PrivateTmp=yes
 PrivateDevices=yes
 StateDirectory=ds-worker
 StateDirectoryMode=0700
-ReadWritePaths=/srv/ds/endprintfile
+ReadWritePaths=/srv/ds/endprintfile /srv/ds/work
 ReadOnlyPaths=/srv/ds-originals
-# 코드·설정은 ProtectSystem=strict로 읽기 전용. 결과 폴더와 StateDirectory(HOME)만 쓸 수 있다
+# 코드·설정·ICC는 ProtectSystem=strict로 읽기 전용. 결과 폴더, 작업 전용 폴더, StateDirectory(HOME)만 쓸 수 있다
 
 # ---- 권한·커널 보호
 NoNewPrivileges=yes

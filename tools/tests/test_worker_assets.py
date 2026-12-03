@@ -243,7 +243,7 @@ def test_heartbeat_autodetect_upgrade(aenv, monkeypatch):
     jid2 = JID[:-1] + 'C'
     fq.jobs.append(job(jid=jid2))
     w.run(once=True)
-    assert w.hb_supported is True and w.effective_timeout() == 1800 and len(fq.uploads) == 2
+    assert w.hb_supported is True and w.effective_timeout() == 1800 + DW.RENDER_GRACE_SEC and len(fq.uploads) == 2
     assert {'worker': w.name, 'jobs': [jid2]} in fq.beats
 
 
