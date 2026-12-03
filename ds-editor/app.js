@@ -100,6 +100,8 @@
     if (!m) return '';
     try { return decodeURIComponent(m[1]); } catch (e) { return ''; }
   }
+  /* 서버 시각: A22 실제 응답은 updated(유닉스 초), 계약 초안은 updated_at(ISO). 둘 다 받는다 */
+  function when(d) { return d ? (d.updated != null ? d.updated : d.updated_at) : null; }
   function fmtTime(v) {
     var d = typeof v === 'number' ? new Date(v < 1e12 ? v * 1000 : v) : new Date(String(v || ''));
     if (isNaN(d.getTime())) return '';
@@ -1276,8 +1278,8 @@
   function currentDoc() {
     var d = { app: 'ds-editor', version: 2, mode: mode, product_id: mode === 'template' && tpl ? tpl.product_id : null, width: W, height: H };
     if (mode === 'template' && tpl) {
-      d.template = tpl.source === 'sample' ? { source: 'sample', sample_id: tpl.sample_id } : { source: 'server' };
-      d.canvas = null;
+      /* 서버(A22)는 정해진 키만 받고 canvas는 해석하지 않으므로, 템플릿 출처는 canvas 안에 둔다 */
+      d.canvas = { ds_template: tpl.source === 'sample' ? { source: 'sample', sample_id: tpl.sample_id } : { source: 'server' } };
       d.edits = getEdits();
     } else {
       d.canvas = canvas.toJSON();
@@ -1313,7 +1315,8 @@
     if (!doc || typeof doc !== 'object' || doc.app !== 'ds-editor') return Promise.reject(userErr('디스 편집 JSON 파일이 아닙니다'));
     if (doc.version === 2 && doc.mode === 'template') {
       if (!validPid(doc.product_id)) return Promise.reject(userErr('상품 번호 형식이 올바르지 않습니다'));
-      return getTemplate(doc.product_id, doc.template).then(openTemplate).then(function () {
+      var ref = doc.template || (doc.canvas && doc.canvas.ds_template) || null;
+      return getTemplate(doc.product_id, ref).then(openTemplate).then(function () {
         return applyDocEdits(doc.edits);
       }).then(function () { resetHistory(); snapNow(opt.quiet === true); });
     }
@@ -1508,13 +1511,13 @@
           srv.designId = r.data.id; setUrlDesign(r.data.id);
         }
         srv.rev = r.data.rev;
-        if (srv.seq === seq) { srv.dirty = false; setStatus('saved', r.data.updated_at ? '서버 저장 ' + fmtTime(r.data.updated_at) : ''); }
+        if (srv.seq === seq) { srv.dirty = false; setStatus('saved', '서버 저장 ' + fmtTime(when(r.data))); }
         else setStatus('pending');
         clearTimeout(srv.retry);
         persist();
         return;
       }
-      if (r.status === 409) { showConflict(r.data || {}); return; }
+      if (r.status === 409 && srv.designId && !(r.data && r.data.code === 'design_limit')) { showConflict(r.data || {}); return; }
       if (r.status === 401) { loggedOut(); return; }
       if (r.status === 404 && srv.designId) {
         notice('gone', '서버에서 이 디자인이 지워졌습니다. 계속 고치면 새 디자인으로 저장합니다.');
@@ -1548,11 +1551,11 @@
 
   /* 충돌 (D19): 덮어쓰지 않고 묻는다 */
   function showConflict(d) {
-    srv.conflict = { rev: d.rev, updated_at: d.updated_at };
+    srv.conflict = { rev: d.rev };
     clearTimeout(srv.timer);
     setStatus('conflict');
-    var when = fmtTime(d.updated_at);
-    $('dlg-conflict-text').textContent = '이 디자인이 다른 창이나 기기에서 먼저 저장되었습니다' + (when ? ' (서버 저장 시각 ' + when + ')' : '') +
+    var at = fmtTime(when(d));
+    $('dlg-conflict-text').textContent = '이 디자인이 다른 창이나 기기에서 먼저 저장되었습니다' + (at ? ' (서버 저장 시각 ' + at + ')' : '') +
       '. 서버에 있는 것을 불러올까요, 지금 화면의 내 것으로 덮어쓸까요?';
     var dlg = $('dlg-conflict');
     if (!dlg.open) dlg.showModal();
@@ -1596,7 +1599,7 @@
         srv.rev = local.rev;
         return openDoc(local.doc, { quiet: true }).then(function () {
           srv.dirty = true;
-          showConflict({ rev: d.rev, updated_at: d.updated_at });
+          showConflict(d);
         });
       }
       srv.designId = id; srv.rev = d.rev; srv.name = d.name; srv.dirty = false;
@@ -1665,7 +1668,7 @@
       var info = document.createElement('div'); info.className = 'info';
       var b = document.createElement('b'); b.textContent = typeof d.name === 'string' && d.name ? d.name : '(이름 없음)';
       var sp = document.createElement('span');
-      sp.textContent = '수정 ' + fmtTime(d.updated_at) + (d.mode === 'template' ? ' · 템플릿 ' + String(d.product_id || '').slice(0, 40) : ' · 자유 모드') + (d.id === srv.designId ? ' · 지금 편집 중' : '');
+      sp.textContent = '수정 ' + fmtTime(when(d)) + (d.mode === 'template' ? ' · 템플릿 ' + String(d.product_id || '').slice(0, 40) : ' · 자유 모드') + (d.id === srv.designId ? ' · 지금 편집 중' : '');
       info.appendChild(b); info.appendChild(sp);
       var acts = document.createElement('div'); acts.className = 'acts';
       acts.appendChild(btn('열기', function () { openFromList(d); }));
@@ -1737,7 +1740,7 @@
         var li = document.createElement('li');
         li.setAttribute('data-v', String(v.v));
         var sp = document.createElement('span');
-        sp.textContent = (v.kind === 'named' ? '★ ' + String(v.name || '').slice(0, 60) : '자동 저장') + ' · ' + fmtTime(v.created_at);
+        sp.textContent = (v.kind === 'named' ? '★ ' + String(v.name || '').slice(0, 60) : '자동 저장') + ' · ' + fmtTime(v.created != null ? v.created : v.created_at);
         li.appendChild(sp);
         li.appendChild(btn('되돌리기', function () { restoreVersion(d, v); }));
         ul.appendChild(li);
@@ -1745,7 +1748,7 @@
     }, function () { dsMsg('서버에 연결하지 못했습니다'); });
   }
   function restoreVersion(d, v) {
-    askConfirm('이 버전(' + fmtTime(v.created_at) + ')으로 되돌릴까요? 지금 상태는 자동 저장 버전으로 남습니다.', '되돌리기').then(function (yes) {
+    askConfirm('이 버전(' + fmtTime(v.created != null ? v.created : v.created_at) + ')으로 되돌릴까요? 지금 상태는 자동 저장 버전으로 남습니다.', '되돌리기').then(function (yes) {
       if (!yes) return;
       var pre = d.id === srv.designId && srv.dirty ? flushSave() : Promise.resolve();
       pre.then(function () {

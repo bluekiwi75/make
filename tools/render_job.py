@@ -111,6 +111,25 @@ def fmt(v):
     return '0' if s in ('', '-0') else s
 
 
+def retag_subset_fonts(pdf):
+    """reportlab은 글꼴 부분집합 이름을 늘 AAAAAA+이름으로 짓는다. 따로 만든 덧그림 두 개(바꾼 글자, 재단선 글자)가
+    같은 이름의 서로 다른 부분집합을 갖게 되면 Ghostscript가 하나로 보고 글자를 잘못 그린다(시험에서 확인).
+    그래서 부분집합 이름 앞 6글자를 무작위로 바꾼다."""
+    import secrets, string
+    from pypdf import PdfWriter
+    from pypdf.generic import NameObject
+    tag = ''.join(secrets.choice(string.ascii_uppercase) for _ in range(6))
+    w = PdfWriter(clone_from=pdf)
+    for obj in w._objects:
+        o = obj.get_object() if obj is not None else None
+        if not hasattr(o, 'keys'): continue
+        for key in ('/BaseFont', '/FontName'):
+            v = o.get(key)
+            if v is not None and re.match(r'/[A-Z]{6}\+', str(v)):
+                o[NameObject(key)] = NameObject('/' + tag + str(v)[7:])
+    with open(pdf, 'wb') as f: w.write(f)
+
+
 # ------------------------------------------------------------ AI
 def render_ai(job, work, warns, checks, cfg):
     """-> (합성 PDF, 재단 사각형(PDF 좌표), 재단 mm, 정보). 페이지 크기는 원본 그대로 두고 배치는 layout_page가 한다."""
@@ -204,6 +223,7 @@ def render_ai(job, work, warns, checks, cfg):
         if not any(x[0] == '글꼴에 없는 글자' for x in checks): checks.append(('글꼴에 없는 글자', 'ok', '없음'))
     c.showPage(); c.save()
     if edits:
+        retag_subset_fonts(ov_path)
         page.merge_page(PdfReader(ov_path).pages[0])
     out = os.path.join(work, 'composed.pdf')
     with open(out, 'wb') as f: w.write(f)
@@ -629,15 +649,18 @@ def layout_page(src, dst, trim, scale, bleed, slug, mode, marks=None, cfg=None):
     B = (slug, slug, PW - slug, PH - slug)
     ops = []
     if mode == 'mirror' and bleed > 0:
-        ops.append('q %s %s /DSPage Do Q' % (clip(*T), cm(M)))
-        xs = {-1: (B[0], T[0]), 0: (T[0], T[2]), 1: (T[2], B[2])}
-        ys = {-1: (B[1], T[1]), 0: (T[1], T[3]), 1: (T[3], B[3])}
+        # 도련 띠를 먼저 그리고(재단선 쪽으로 e만큼 겹치게) 재단 영역을 마지막에 덮는다: 화면의 앤티에일리어싱으로
+        # 이음매에 가는 흰 선이 보이지 않도록. 겹친 부분은 가장자리를 뒤집은 것이라 원래 그림과 이어진다.
+        e = min(0.3, bleed / 2.0)
+        xs = {-1: (B[0], T[0] + e), 0: (T[0], T[2]), 1: (T[2] - e, B[2])}
+        ys = {-1: (B[1], T[1] + e), 0: (T[1], T[3]), 1: (T[3] - e, B[3])}
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
                 if dx == 0 and dy == 0: continue
                 R = (-1 if dx else 1, 0, 0, -1 if dy else 1,
                      2 * tx0 if dx == -1 else 2 * tx1 if dx == 1 else 0, 2 * ty0 if dy == -1 else 2 * ty1 if dy == 1 else 0)
                 ops.append('q %s %s %s /DSPage Do Q' % (clip(xs[dx][0], ys[dy][0], xs[dx][1], ys[dy][1]), cm(M), cm(R)))
+        ops.append('q %s %s /DSPage Do Q' % (clip(*T), cm(M)))
     else:
         ops.append('q %s %s /DSPage Do Q' % (clip(*B), cm(M)))
     for k in ('/TrimBox', '/BleedBox', '/ArtBox', '/CropBox', '/Group', '/Annots'):
@@ -677,6 +700,7 @@ def marks_overlay(work, size, T, bleed, slug, text, cfg):
     c.setFont(fn, sz)
     c.drawString(T[0] + gap + 1 * MM, max(0.3 * MM, slug / 2.0 - sz * 0.35), text)
     c.showPage(); c.save()
+    retag_subset_fonts(p)
     return p
 
 
@@ -1084,7 +1108,10 @@ def main():
                 warns.append('ICC로 바꾸지 못한 RGB %d개는 Ghostscript 기본 변환을 썼습니다' % cstats['rgb_left'])
             laid = os.path.join(work, 'laid.pdf')
             mtext = '%s   재단 %.1f x %.1f mm' % (jid, out_mm[0], out_mm[1])
-            g = layout_page(prepped, laid, trim, (scale * info['fit'][0], scale * info['fit'][1]), bleed_mm * MM, slug_mm * MM, fill,
+            # 여백은 0.1pt(=1/720인치, Ghostscript 윤곽선 좌표 격자)의 배수로 맞춘다: 재단선 포함본과 없는 본의
+            # 재단·도련 영역 그림이 화소 단위로 같도록(5mm -> 14.2pt, 차이 0.01mm)
+            slug_pt = round(slug_mm * MM * 10) / 10.0
+            g = layout_page(prepped, laid, trim, (scale * info['fit'][0], scale * info['fit'][1]), bleed_mm * MM, slug_pt, fill,
                             marks={'text': mtext} if marks else None, cfg=cfg)
             # x1a: 투명도가 있으면 Ghostscript가 페이지를 평탄화한다(PDF 1.3) — 그 해상도를 정한다
             flat = None

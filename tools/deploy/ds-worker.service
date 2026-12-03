@@ -1,0 +1,86 @@
+# 디스(DS) 로컬 작업기 — systemd 서비스 예시 (PLAN A17, A19 / DECISIONS D14)
+#
+# 설치 순서와 확인 방법은 tools/deploy/README.md. 이 파일을 그대로 쓰기 전에 아래 경로를 장비에 맞게 고치세요.
+#   /opt/ds                    코드(root 소유, 작업기 계정은 읽기만)          /opt/ds/venv  파이썬 가상환경
+#   /etc/ds/worker.env         환경 파일(root:root 600, 토큰이 들어감)       /etc/ds/catalog.json  카탈로그
+#   /srv/ds/endprintfile       결과 보관 폴더(ds-worker 소유, 유일한 쓰기 위치)
+#   /srv/ds-originals          원본 5만 개(운영체제 수준에서도 읽기 전용으로 마운트할 것)
+#
+# 비밀값(DS_WORKER_TOKEN)은 이 파일에 쓰지 않습니다. /etc/ds/worker.env에만 둡니다.
+
+[Unit]
+Description=DS local render worker (queue pull -> render_job.py -> upload)
+Documentation=file:/opt/ds/tools/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+# 재시작을 몇 번 하든 포기하지 않는다(서버가 30분 넘게 죽어 있어도 작업기 자체가 기다림, A17)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=ds-worker
+Group=ds-worker
+# 환경 파일: DS_SERVER, DS_WORKER_TOKEN, DS_LEASE_SEC 등(예시: ds-worker.env.example). 없으면 시작하지 않음
+EnvironmentFile=/etc/ds/worker.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HOME=/var/lib/ds-worker
+# 작업 임시 폴더(dsw_…): 이 서비스 전용 /var/tmp(PrivateTmp)에 둔다. 디스크에 있어 큰 PSD 레이어도 들어감
+Environment=DS_WORKER_TMP=/var/tmp
+WorkingDirectory=/opt/ds
+ExecStart=/opt/ds/venv/bin/python -I /opt/ds/tools/ds_worker.py --server ${DS_SERVER} --catalog /etc/ds/catalog.json --out /srv/ds/endprintfile
+
+# ---- 재시작 정책
+Restart=always
+RestartSec=10
+# 멈출 때 렌더 자식(Ghostscript, Chromium)까지 함께 끝낸다
+KillMode=control-group
+TimeoutStopSec=60
+
+# ---- 자원 상한 (렌더 1건 기준. DS_RENDER_MAX_MEM_MB(기본 16384)보다 넉넉하게)
+MemoryHigh=18G
+MemoryMax=20G
+MemorySwapMax=2G
+TasksMax=512
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+
+# ---- 파일 시스템 격리 (A19)
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+StateDirectory=ds-worker
+StateDirectoryMode=0700
+ReadWritePaths=/srv/ds/endprintfile
+ReadOnlyPaths=/srv/ds-originals
+# 코드·설정은 ProtectSystem=strict로 읽기 전용. 결과 폴더와 StateDirectory(HOME)만 쓸 수 있다
+
+# ---- 권한·커널 보호
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# RestrictNamespaces는 걸지 않는다: Chromium 샌드박스(DS_CHROMIUM_SANDBOX=auto → 일반 계정이면 켬)가 사용자 이름공간을 쓴다.
+# MemoryDenyWriteExecute도 걸지 않는다: Chromium의 자바스크립트 엔진(JIT)이 동작하지 않는다.
+
+# ---- 네트워크 (A19: 로컬 네트워크에 닿지 못하게)
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# 사설망·링크 로컬·자기 자신으로 나가는 연결을 막는다. 웹 대기열 서버(공인 주소)만 닿으면 된다.
+# DNS: systemd-resolved(127.0.0.53)는 허용. 공유기(예: 192.168.0.1)를 DNS로 쓰면 그 주소를 IPAddressAllow에 더하세요.
+# 대기열 서버가 같은 사설망에 있다면(개발·시험) 그 주소도 IPAddressAllow에 더해야 합니다.
+IPAddressDeny=localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
+IPAddressAllow=127.0.0.53
+
+[Install]
+WantedBy=multi-user.target

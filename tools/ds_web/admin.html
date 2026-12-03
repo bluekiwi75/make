@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>{{title}} - 디스 관리</title>
+<style>
+:root { --fg: #1d1d1f; --bg: #ffffff; --muted: #5f6368; --line: #d9dce1; --accent: #1a5fd0; --warn-bg: #fff6e0; --warn-line: #e0b54a; }
+@media (prefers-color-scheme: dark) { :root { --fg: #ececec; --bg: #17181a; --muted: #a4a8ae; --line: #3a3d42; --accent: #7aa7ff; --warn-bg: #3a3020; --warn-line: #9c7c2c; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.6 system-ui, -apple-system, "Noto Sans KR", "Malgun Gothic", sans-serif; }
+main { max-width: 72rem; margin: 0 auto; padding: 2rem 16px; }
+h1 { font-size: 1.4rem; margin: 0 0 1rem; }
+h2 { font-size: 1.05rem; margin: 1.5rem 0 .5rem; }
+dl.info { display: grid; grid-template-columns: max-content 1fr; gap: .4rem 1rem; margin: 0 0 1.5rem; }
+dl.info dt { color: var(--muted); }
+dl.info dd { margin: 0; overflow-wrap: anywhere; }
+section.checks { background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: 8px; padding: .25rem 1rem .75rem; margin: 0 0 1.5rem; }
+section.checks ul { padding-left: 1.2rem; margin: .25rem 0; }
+section.checks li { overflow-wrap: anywhere; }
+p.note, p.small { color: var(--muted); font-size: .9rem; }
+form { margin: 1rem 0; }
+button { font: inherit; padding: .7rem 1.4rem; border-radius: 8px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+a { color: var(--accent); }
+table { border-collapse: collapse; width: 100%; font-size: .9rem; margin: 0 0 1.5rem; }
+th, td { border-bottom: 1px solid var(--line); padding: .35rem .5rem; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+th { color: var(--muted); font-weight: 600; }
+.wrap { overflow-x: auto; }
+nav { margin: 0 0 1rem; display: flex; gap: 1rem; flex-wrap: wrap; align-items: center; }
+nav form { margin: 0; }
+td form { margin: 0; }
+button.small { padding: .25rem .7rem; font-size: .85rem; }
+.bad { color: #c0392b; font-weight: 600; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+input[type=password] { font: inherit; padding: .5rem; width: 100%; max-width: 24rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); }
+footer { max-width: 72rem; margin: 0 auto; padding: 0 16px 2rem; color: var(--muted); font-size: .8rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>{{title}}</h1>
+{{{body}}}
+</main>
+<footer>디스(DS) 관리 화면 — 회원 정보는 필요한 만큼만 보고, 보기 동작은 모두 기록됩니다</footer>
+</body>
+</html>

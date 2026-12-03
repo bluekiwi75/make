@@ -8,7 +8,7 @@
   STUB_LAST    받은 작업 명세를 복사해 둘 파일
   STUB_LINE    출력 문장 앞부분(기본 '작업') — 결과 파일 방식이 출력 문구에 기대지 않음을 보이는 데 씀
 """
-import hashlib, http.server, importlib.util, json, os, sys, threading
+import hashlib, http.server, importlib.util, json, os, sys, threading, time
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent.parent
@@ -28,6 +28,11 @@ if os.environ.get('STUB_COUNT'):
 job = json.load(open(a.job, encoding='utf8'))
 if os.environ.get('STUB_LAST'):
     json.dump(job, open(os.environ['STUB_LAST'], 'w', encoding='utf8'), ensure_ascii=False)
+if os.environ.get('STUB_IMGS'):     # 받은 그림 파일의 해시(작업기가 렌더 전에 놓아 둔 회원 그림 확인용)
+    with open(os.environ['STUB_IMGS'], 'a', encoding='utf8') as f:
+        for im in (job.get('edits') or {}).get('images') or []:
+            f.write(json.dumps({'name': im['name'], 'file': im['file'],
+                                'sha': hashlib.sha256(open(im['file'], 'rb').read()).hexdigest()}) + '\n')
 mode = os.environ.get('STUB_MODE', 'ok')
 if mode.startswith('sleep:'):
     parts = mode.split(':')
@@ -84,12 +89,18 @@ def count(path):
 
 class FakeQueue:
     """작업기 쪽 API만 흉내 내는 대기열. 응답을 시험마다 바꿀 수 있다.
-    hb: 'ok' | 'none'(404, 옛 서버) | 'lost'(첫 연장 뒤부터 lost) ; upload: 응답 코드 목록(마지막 값 반복) 또는 'drop'"""
+    hb: 'ok' | 'none'(404, 옛 서버) | 'lost'(첫 연장 뒤부터 lost) | 'bad'(200이지만 약속과 다른 본문)
+        | 'lost_on_upload'(업로드가 시작되면 lost) ; upload: 응답 코드 목록(마지막 값 반복) 또는 'drop'
+    assets: {asset_id: dict(data=바이트, ctype='image/png', sha=헤더 값(기본: 실제 해시), code=200, drop=False, clen=None)}
+            없는 번호는 404 (A21 그림 받기)"""
 
-    def __init__(self, jobs=(), hb='ok', upload=(200,), meta=(200,)):
+    def __init__(self, jobs=(), hb='ok', upload=(200,), meta=(200,), assets=None):
         self.jobs = list(jobs)
         self.hb, self.upload_codes, self.meta_codes = hb, list(upload), list(meta)
         self.calls, self.uploads, self.fails, self.metas, self.beats = [], [], [], [], []
+        self.assets, self.asset_gets = dict(assets or {}), []
+        self.uploading = threading.Event()
+        self.slow_put, self.partial = False, []
         fq = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -121,7 +132,10 @@ class FakeQueue:
                     fq.beats.append(d)
                     if fq.hb == 'none':
                         return self.reply(404, {'error': '없는 주소'})
-                    lost = d['jobs'] if (fq.hb == 'lost' and len(fq.beats) > 1) else []
+                    if fq.hb == 'bad':
+                        return self.reply(200, {'status': 'whatever'})
+                    lost = d['jobs'] if ((fq.hb == 'lost' and len(fq.beats) > 1)
+                                         or (fq.hb == 'lost_on_upload' and fq.uploading.is_set())) else []
                     return self.reply(200, {'ok': True, 'lost': lost})
                 if len(p) == 4 and p[3] == 'meta':
                     fq.metas.append(json.loads(self.body()))
@@ -132,9 +146,53 @@ class FakeQueue:
                     return self.reply(200, {'ok': True})
                 self.reply(404)
 
+            def do_GET(self):
+                p = self.path.strip('/').split('/')
+                fq.calls.append(('GET', self.path))
+                if self.headers.get('Authorization') != 'Bearer ' + 'w' * 40:
+                    return self.reply(401, {'error': 'auth'})
+                if len(p) != 4 or p[:3] != ['api', 'worker', 'assets'] or p[3] not in fq.assets:
+                    return self.reply(404, {'error': '없습니다'})
+                fq.asset_gets.append(p[3])
+                a = fq.assets[p[3]]
+                if a.get('code', 200) != 200:
+                    return self.reply(a['code'], {'error': 'x'})
+                data = a['data']
+                self.send_response(200)
+                self.send_header('Content-Type', a.get('ctype', 'image/png'))
+                sha = a.get('sha', hashlib.sha256(data).hexdigest())
+                if sha is not None:
+                    self.send_header('X-Content-SHA256', sha)
+                self.send_header('Content-Length', str(a.get('clen') or len(data)))
+                self.end_headers()
+                if a.get('drop'):                      # 정수면 그 횟수만큼 중간에 끊는다
+                    a['drop'] = int(a['drop']) - 1
+                    self.wfile.write(data[:len(data) // 2]); self.wfile.flush()
+                    self.close_connection = True
+                    self.connection.shutdown(2)
+                    return
+                self.wfile.write(data)
+
             def do_PUT(self):
                 p = self.path.strip('/').split('/')
                 fq.calls.append(('PUT', self.path))
+                fq.uploading.set()
+                if fq.slow_put:                         # 천천히 받기(보내는 도중 점유를 잃는 시험)
+                    n, got = int(self.headers.get('Content-Length') or 0), 0
+                    try:
+                        while got < n:
+                            b = self.rfile.read(min(65536, n - got))
+                            if not b:
+                                break
+                            got += len(b)
+                            time.sleep(0.01)
+                    except OSError:
+                        pass
+                    fq.partial.append((got, n))
+                    if got < n:
+                        self.close_connection = True
+                        return
+                    return self.reply(200, {'status': 'ready'})
                 code = fq.upload_codes.pop(0) if len(fq.upload_codes) > 1 else fq.upload_codes[0]
                 if code == 'drop':
                     self.rfile.read(5)

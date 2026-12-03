@@ -123,7 +123,8 @@ def test_template_mode_offline_sample(offline, static):
     with pg.expect_download() as d:
         pg.click('#save-json')
     doc = json.load(open(d.value.path(), encoding='utf8'))
-    assert (doc['version'], doc['mode'], doc['product_id'], doc['canvas']) == (2, 'template', '677252W', None)
+    assert (doc['version'], doc['mode'], doc['product_id']) == (2, 'template', '677252W')
+    assert doc['canvas'] == {'ds_template': {'source': 'sample', 'sample_id': 's1'}}          # 원본 레이어는 싣지 않음
     assert doc['edits'] == spec['edits']
     shot(pg, 'tpl-offline-edited')
 

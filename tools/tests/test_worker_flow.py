@@ -118,7 +118,7 @@ def test_spec_revalidated_and_render_job_built_from_catalog(env):
     (job(pid='P2', edits={'texts': [{'name': '없는레이어', 'text': 'x'}]}), '편집할 수 없는'),
     (job(print={'bleed_mm': 9}), '도련'),
     (job(source={'type': 'ai', 'path': '/etc/passwd'}), '명세'),          # 회원이 경로를 넣어 보내도
-    (job(pid='P2', edits={'images': [{'name': 'photo', 'asset_id': 'A12345678'}]}), '그림 편집'),  # A21 전
+    (job(pid='P2', edits={'images': [{'name': 'photo', 'asset_id': 'A12345678'}]}), '그림 편집'),  # 대기열에 없는 그림(404)
 ])
 def test_spec_errors_fail_without_retry_or_render(env, bad, why):
     fq = env.fq([bad])

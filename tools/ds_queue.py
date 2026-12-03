@@ -31,15 +31,24 @@ API (회원 쓰기 요청은 쿠키 + X-CSRF-Token 헤더. /d/ 화면의 폼은 
   GET|PUT|DELETE /api/designs/<id>        PUT {"rev","doc","name","force"} -> rev 다르면 409 {"rev","updated"}
   GET|POST /api/designs/<id>/versions     자동 저장 사본·이름 붙인 버전 목록 / 이름 붙여 남기기 {"name"}
   GET|DELETE /api/designs/<id>/versions/<v>,  POST /api/designs/<id>/versions/<v>/restore
+  GET  /api/notifications         회원: 사이트 안 알림(내 작업함) 최근 50건 {"items":[{id,kind,job_id,issue_id,title,created,seen}],"unseen"}
+  POST /api/notifications/seen    회원: {"upto": 알림 번호} 까지 읽음 표시
   POST /api/worker/claim          작업기: 대기 작업 1건 점유 (Authorization: Bearer 토큰). 재발급이면 "kind":"reissue"
+                                  본문(선택) {"worker": 이름, "features": ["reissue_req"]} -> 재발급이면 요청마다 다른 "reissue_req"도 넣음
+                                  한 작업이 DS_MAX_CLAIMS(10)번 점유되고도 끝나지 않으면 실패 처리
+  POST /api/worker/heartbeat      작업기: {"worker": 이름, "jobs": [작업번호…]} -> {"ok":true,"lost":[…]} 점유 연장 + 마지막 응답 시각
   POST /api/worker/<id>/meta      작업기: 결과 메타(JSON). 업로드 앞뒤 어느 쪽이든 가능
   PUT  /api/worker/<id>/result    작업기: 결과 PDF 업로드 (Content-Length 필수, X-Content-SHA256 권장, 옛 X-Meta도 받음)
   POST /api/worker/<id>/fail      작업기: 실패 보고 {"error","hold"}
   GET  /api/worker/assets/<id>    작업기: 처리 중인 작업이 쓰는 회원 그림(인쇄용 사본). X-Content-SHA256 헤더
+  /admin …                        관리자 화면(A30). DS_ADMIN_KEY(32자 이상)가 있을 때만. 관리자가 아니면 404
+    GET|POST /admin/login, GET /admin, GET /admin/jobs/<id>, POST /admin/jobs/<id>/reveal|requeue,
+    POST /admin/outbox/<n>/retry, GET /admin/audit, POST /admin/logout  (POST는 모두 csrf 필드)
+알림(A29): 발급 완료·실패·보류·재발급 실패·만료 24시간 전·운영 경보를 outbox 표에 넣는다(같은 사건은 한 번). 발송은 tools/ds_notify.py.
 상태: queued -> rendering -> ready -> (downloaded) -> expired / failed / hold
       ready·downloaded·expired -> reissue_queued -> rendering -> ready (차수 +1, 기간·횟수 새로)
 """
-import argparse, base64, calendar, hashlib, hmac, html, ipaddress, json, math, os, re, secrets, socket, sqlite3, sys, tempfile, threading, time, zlib
+import argparse, base64, calendar, hashlib, hmac, html, ipaddress, json, math, os, re, secrets, shutil, socket, sqlite3, sys, tempfile, threading, time, zlib
 import urllib.parse
 from http.cookies import SimpleCookie, CookieError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,6 +61,7 @@ try:                       # 공통 설정(A03). 없거나 깨져 있으면 이 
     import ds_config as _ds_config
 except Exception:          # pragma: no cover
     _ds_config = None
+import ds_notify           # 보낼 편지함(outbox) 표와 사건 넣기 (A29, D21). 실제 발송은 ds_notify.py가 따로 돈다
 
 CFG = {}
 DBLOCK = threading.Lock()   # DB 접근 구간에서만 잡는다 (본문 수신·파일 전송 중에는 잡지 않음)
@@ -77,6 +87,8 @@ DIGITS_RE = re.compile(r'^[0-9]{1,15}$', re.A)
 # 디자인 본문에 그림을 직접 넣는 data: 주소 (D19: 그림은 asset_id로만). "metadata:" 같은 낱말 속이나 "data: 2024" 같은 글은 걸리지 않음
 DATA_URI_RE = re.compile(r'(?<![A-Za-z0-9+.-])data\s*:\s*[A-Za-z0-9.+-]*(?:/[A-Za-z0-9.+-]+)?\s*[;,]', re.I)
 SECRET_ENVS = ('DS_WORKER_TOKEN', 'DS_WIZHOME_KEY', 'DS_SESSION_KEY', 'DS_LINK_KEY')
+WORKER_NAME_RE = re.compile(r'^[\x21-\x7e]{1,64}$', re.A)     # 작업기 이름(호스트 이름 등), 출력할 수 있는 ASCII
+CLAIM_FEATURES = {'reissue_req'}                              # 작업기가 claim 본문 features로 요청해야 응답에 넣는 항목
 PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
 JPEG_MAGIC = b'\xff\xd8\xff'
 
@@ -349,7 +361,9 @@ def q(fn):
 
 
 JOB_NEW_COLS = [('spec_hash', 'TEXT'), ('tier', 'TEXT'), ('issued', 'REAL'), ('reissue', 'INTEGER DEFAULT 0'),
-                ('reissue_pending', 'INTEGER DEFAULT 0'), ('compacted', 'INTEGER DEFAULT 0')]
+                ('reissue_pending', 'INTEGER DEFAULT 0'), ('compacted', 'INTEGER DEFAULT 0'),
+                # 작업기 쪽 변경(wave2-W): 점유 횟수(상한 넘으면 실패), 재발급 요청 일련번호, 관리자 재처리 횟수, 점유한 작업기 이름
+                ('claims', 'INTEGER DEFAULT 0'), ('reissue_req', 'INTEGER DEFAULT 0'), ('requeues', 'INTEGER DEFAULT 0'), ('worker', 'TEXT')]
 
 
 def init_db():
@@ -383,6 +397,11 @@ def init_db():
     con.execute('CREATE INDEX IF NOT EXISTS design_versions_d ON design_versions(design_id, kind, v)')
     con.execute('CREATE TABLE IF NOT EXISTS asset_refs(design_id TEXT, asset_id TEXT, PRIMARY KEY(design_id, asset_id))')
     con.execute('CREATE INDEX IF NOT EXISTS asset_refs_asset ON asset_refs(asset_id)')
+    # 작업기별 마지막 응답 시각 (heartbeat·claim), 운영 경보 상태(같은 사건을 두 번 알리지 않게), 관리자 감사 기록
+    con.execute('CREATE TABLE IF NOT EXISTS workers(name TEXT PRIMARY KEY, first_seen REAL, last_seen REAL, jobs INTEGER DEFAULT 0)')
+    con.execute('CREATE TABLE IF NOT EXISTS ops_state(key TEXT PRIMARY KEY, active INTEGER, since REAL)')
+    con.execute('CREATE TABLE IF NOT EXISTS admin_audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, who TEXT, action TEXT, target TEXT, ip TEXT)')
+    ds_notify.init_schema(con)
     con.commit(); con.close()
 
 
@@ -427,6 +446,89 @@ def compact_spec(spec_json):
     return json.dumps(out, ensure_ascii=False)
 
 
+# ---------------------------------------------------------------- 알림 사건 (A29, D21). 편지함에 넣기만 하고 보내는 것은 ds_notify.py
+
+def notify(con, key, kind, audience, sub=None, jid=None, payload=None, now=None):
+    """같은 DB 거래 안에서 편지함에 한 줄. event_key가 같으면 두 번 넣지 않는다. DS_NOTIFY=0이면 넣지 않음."""
+    if not CFG.get('notify', 1):
+        return False
+    return ds_notify.enqueue(con, key, kind, audience, sub, jid, payload, now)
+
+
+def job_issue_id(jid, reissue):
+    return jid + ('-R%d' % reissue if reissue else '')
+
+
+def job_fail(con, jid, hold, error, now, only_rendering=True):
+    """작업 실패·보류 처리(작업기 보고, 점유 횟수 초과 공통). 재발급 중 실패는 발급 자체를 실패로 바꾸지 않고
+    만료 상태로 되돌린다(한도 계산이 바뀌지 않게). 바뀌었으면 True. 회원·운영자 알림을 편지함에 넣는다."""
+    r = con.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+    if not r or (only_rendering and r['status'] != 'rendering'):
+        return False
+    reissuing = bool(r['reissue_pending'])
+    st = 'expired' if reissuing else ('hold' if hold else 'failed')
+    con.execute("UPDATE jobs SET status=?, error=?, finished=CASE WHEN ?=1 THEN finished ELSE ? END, reissue_pending=0, claimed=NULL "
+                'WHERE id=?', (st, str(error or '')[:300], 1 if reissuing else 0, now, jid))
+    pl = {'issue_id': job_issue_id(jid, r['reissue'] or 0), 'product_id': r['product_id']}
+    if reissuing:
+        n = (r['reissue'] or 0) + 1
+        notify(con, 'reissue_failed:%s:r%d:%d' % (jid, n, r['reissue_req'] or 0), 'reissue_failed', 'member', r['user'], jid,
+               dict(pl, issue_id=job_issue_id(jid, n)), now)
+    else:
+        q_ = r['requeues'] or 0
+        notify(con, '%s:%s:q%d' % (st, jid, q_), st, 'member', r['user'], jid, pl, now)
+        notify(con, 'ops_failed:%s:q%d' % (jid, q_), 'ops_failed', 'ops', None, jid, dict(pl, status=st), now)
+    return True
+
+
+def ops_episode(con, key, active, now, make, clear=None):
+    """운영 경보: 조건이 켜지는 순간 한 번만 편지함에 넣고, 꺼질 때까지 다시 넣지 않는다.
+    clear가 있으면 그 조건일 때만 끈다(경계에서 켜졌다 꺼졌다 반복하며 메일이 쏟아지지 않게)."""
+    st = con.execute('SELECT active,since FROM ops_state WHERE key=?', (key,)).fetchone()
+    on = bool(st and st['active'])
+    if active and not on:
+        con.execute('INSERT OR REPLACE INTO ops_state(key,active,since) VALUES(?,1,?)', (key, now))
+        kind, payload = make()
+        notify(con, 'ops:%s:%d' % (key, int(now * 1000)), kind, 'ops', None, None, dict(payload, since=now), now)
+    elif on and not active and (clear is None or clear):
+        con.execute('UPDATE ops_state SET active=0 WHERE key=?', (key,))
+
+
+def disk_state():
+    """(전체, 여유) 바이트. 읽지 못하면 None."""
+    try:
+        du = shutil.disk_usage(CFG['data'])
+        return du.total, du.free
+    except OSError:
+        return None
+
+
+def notify_sweep(con, now):
+    """만료 24시간 전 안내(한 번도 받지 않은 것만), 운영 경보(작업기 무응답, 대기 적체, 디스크 여유)."""
+    win = CFG['expiry_notice_sec']
+    if win > 0:
+        for r in con.execute("SELECT id,user,product_id,expires,reissue FROM jobs WHERE status='ready' AND downloads=0 "
+                             'AND expires>? AND expires<=? AND expires-finished>? LIMIT 500', (now, now + win, win)).fetchall():
+            n = r['reissue'] or 0
+            notify(con, 'expiring:%s:r%d' % (r['id'], n), 'expiring', 'member', r['user'], r['id'],
+                   {'issue_id': job_issue_id(r['id'], n), 'product_id': r['product_id'], 'expires': r['expires'],
+                    'link': '/d/' + make_link(r['id'], r['expires'], n)}, now)
+    down = CFG['worker_down_sec']
+    for w in con.execute('SELECT name,last_seen FROM workers').fetchall():
+        ops_episode(con, 'worker_down:' + w['name'], w['last_seen'] < now - down, now,
+                    lambda w=w: ('ops_worker_down', {'worker': w['name'], 'last_seen': w['last_seen'], 'down_min': int(down // 60)}))
+    lim = CFG['backlog_alert']
+    if lim > 0:
+        n = con.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','reissue_queued')").fetchone()[0]
+        ops_episode(con, 'backlog', n > lim, now, lambda: ('ops_backlog', {'count': n, 'limit': lim}), clear=n <= lim // 2)
+    ds = disk_state()
+    if ds and ds[0] > 0 and CFG['disk_free_alert'] > 0:
+        frac = ds[1] / ds[0]
+        a = CFG['disk_free_alert']
+        ops_episode(con, 'disk_low', frac < a, now,
+                    lambda: ('ops_disk_low', {'free_pct': '%.1f' % (frac * 100), 'limit_pct': '%g' % (a * 100)}), clear=frac >= a + 0.02)
+
+
 def expire_sweep(now=None):
     """배경 스레드가 DS_SWEEP_SEC마다 실행.
     만료 파일 삭제, 점유 시간 지난 작업 되돌리기, 오래된 jti 정리, DB 정리(Q5·D10), 쓰지 않는 그림 삭제(D20), 속도 제한 표 정리."""
@@ -437,7 +539,7 @@ def expire_sweep(now=None):
         for r in rows:
             con.execute("UPDATE jobs SET status='expired', file=NULL WHERE id=?", (r['id'],))
         files = [r['file'] for r in rows]
-        con.execute("UPDATE jobs SET status=CASE WHEN reissue_pending=1 THEN 'reissue_queued' ELSE 'queued' END, claimed=NULL "
+        con.execute("UPDATE jobs SET status=CASE WHEN reissue_pending=1 THEN 'reissue_queued' ELSE 'queued' END, claimed=NULL, worker=NULL "
                     "WHERE status='rendering' AND claimed<?", (now - CFG['lease'],))
         con.execute('DELETE FROM used_jti WHERE exp<?', (now - 3600,))
         # 편집 내용 축약 (기본 90일). 한 번에 500건씩
@@ -462,6 +564,10 @@ def expire_sweep(now=None):
                            'AND NOT EXISTS(SELECT 1 FROM job_assets j WHERE j.asset_id=assets.id) LIMIT 500', (now,)).fetchall()
         for a in gone:
             con.execute('DELETE FROM assets WHERE id=?', (a['id'],))
+        # 알림 사건·운영 경보 (A29), 편지함·감사 기록 정리
+        notify_sweep(con, now)
+        con.execute("DELETE FROM outbox WHERE status IN ('sent','dead') AND created<?", (now - CFG['outbox_keep_days'] * 86400,))
+        con.execute('DELETE FROM admin_audit WHERE ts<?', (now - CFG['record_keep_days'] * 86400,))
         return files, [p for a in gone for p in (a['print_path'], a['preview_path'])]
     files, asset_files = q(run)
     for fp in files:   # 파일 삭제는 잠금 밖에서
@@ -752,7 +858,7 @@ CHECK_LABELS = {'잉크 총량(TAC)': '잉크 총량', '이미지 해상도': '�
 
 
 def load_templates():
-    for n in ('layout', 'download', 'message'):
+    for n in ('layout', 'download', 'message', 'admin'):
         with open(os.path.join(WEB_DIR, n + '.html'), encoding='utf8') as f:
             TPL[n] = f.read()
 
@@ -773,8 +879,8 @@ def esc(s):
     return html.escape(str(s), quote=True)
 
 
-def checks_html(meta_json):
-    """검사 경고(잉크 총량·해상도·도련 자동 확장·글꼴 대체 등)를 한국어 목록으로. 모든 값은 이스케이프."""
+def check_items(meta_json):
+    """검사 경고(잉크 총량·해상도·도련 자동 확장·글꼴 대체 등) -> [(제목, 내용)] (이스케이프 전)."""
     try:
         meta = json.loads(meta_json) if meta_json else {}
         if not isinstance(meta, dict): meta = {}
@@ -793,6 +899,12 @@ def checks_html(meta_json):
     ws = meta.get('warnings') if isinstance(meta.get('warnings'), list) else []
     for w in ws[:20]:
         items.append(('안내', str(w)[:200]))
+    return items
+
+
+def checks_html(meta_json):
+    """검사 경고를 한국어 목록으로. 모든 값은 이스케이프."""
+    items = check_items(meta_json)
     note = '<p class="small">자동 검사는 참고용이며 인쇄소의 파일 확인을 대신하지 않습니다.</p>'
     if not items:
         return '<section class="checks"><h2>자동 검사</h2><p>경고 없음</p>%s</section>' % note
@@ -859,8 +971,8 @@ class H(BaseHTTPRequestHandler):
         if self.command != 'HEAD' and body:
             self.wfile.write(body)
 
-    def send_page(self, code, title, body_html, headers=()):
-        body = render('layout', title=title, body=body_html).encode()
+    def send_page(self, code, title, body_html, headers=(), layout='layout'):
+        body = render(layout, title=title, body=body_html).encode()
         self.send_response(code)
         for k, v in [('Content-Type', 'text/html; charset=utf-8'), ('Content-Length', str(len(body))), ('Cache-Control', 'no-store'),
                      ('X-Content-Type-Options', 'nosniff'), ('X-Frame-Options', 'DENY'), ('Referrer-Policy', 'no-referrer'),
@@ -1002,7 +1114,7 @@ class H(BaseHTTPRequestHandler):
     def do_DELETE(self): self.route()
 
     def route(self):
-        self._sent, self._html, self._member = False, False, False
+        self._sent, self._html, self._member, self._admin = False, False, False, None
         try:
             self.dispatch()
         except HTTPErr as e:
@@ -1015,6 +1127,8 @@ class H(BaseHTTPRequestHandler):
                     self.send(e.code, dict({'error': e.msg}, **e.extra), e.headers)
             self.close_connection = True
         except (ClientGone, ConnectionError, socket.timeout, BrokenPipeError):
+            # 끊긴 요청도 정리(임시 파일 삭제 등)를 마친 뒤 한 줄 남긴다. 운영 확인용이며 시험이 처리 완료를 기다리는 신호
+            self.log_request('끊김')
             self.close_connection = True
         except Exception as e:
             self.log_message('ERROR %s', type(e).__name__)
@@ -1041,6 +1155,10 @@ class H(BaseHTTPRequestHandler):
             self.rate('m:' + s['sub'], CFG['rate_member'])
         if p[:1] == ['auth']:
             return self.auth_routes(m, p, url)
+        if p[:1] == ['admin']:
+            return self.admin_routes(m, p)
+        if p[:2] == ['api', 'notifications']:
+            return self.notification_routes(m, p)
         if p[:1] == ['d']:
             return self.d_routes(m, p)
         if m == 'GET' and p == ['api', 'me']:
@@ -1207,6 +1325,31 @@ class H(BaseHTTPRequestHandler):
             out['ahead'] = q(lambda con: con.execute("SELECT COUNT(*) FROM jobs WHERE status='queued' AND created<?", (r['created'],)).fetchone()[0])
         return self.send(200, out)
 
+    # ---- 사이트 안 알림 (A29, D21 ①: 내 작업함)
+    def notification_routes(self, m, p):
+        s = self.need_member()
+        if m == 'GET' and p == ['api', 'notifications']:
+            rows = q(lambda con: con.execute("SELECT id,kind,job_id,payload,created,seen FROM outbox WHERE audience='member' AND sub=? "
+                                             'ORDER BY id DESC LIMIT 50', (s['sub'],)).fetchall())
+            items = []
+            for r in rows:
+                try:
+                    pl = json.loads(r['payload'] or '{}')
+                except ValueError:
+                    pl = {}
+                items.append({'id': r['id'], 'kind': r['kind'], 'job_id': r['job_id'], 'issue_id': pl.get('issue_id'),
+                              'title': ds_notify.SITE_TITLES.get(r['kind'], ''), 'created': r['created'], 'seen': bool(r['seen'])})
+            return self.send(200, {'items': items, 'unseen': sum(1 for i in items if not i['seen'])})
+        if m == 'POST' and p == ['api', 'notifications', 'seen']:
+            d = self.json_body()
+            upto = d.get('upto')
+            if set(d) - {'upto'} or isinstance(upto, bool) or not isinstance(upto, int) or upto < 0:
+                raise HTTPErr(400, '형식 오류 (upto: 알림 번호)')
+            n = q(lambda con: con.execute("UPDATE outbox SET seen=1 WHERE audience='member' AND sub=? AND id<=? AND seen=0",
+                                          (s['sub'], upto)).rowcount)
+            return self.send(200, {'ok': True, 'marked': n})
+        raise HTTPErr(404, '없는 주소')
+
     # ---- 재발급 (D09)
     def do_reissue(self, s, jid):
         """-> (상태코드, 응답 dict)"""
@@ -1224,7 +1367,8 @@ class H(BaseHTTPRequestHandler):
                 return (409, 'reissuing' if st == 'reissue_queued' or r['reissue_pending'] else 'not_issued')
             if self.reissue_left(r, now) <= 0:
                 return (409, 'new_issue')
-            con.execute("UPDATE jobs SET status='reissue_queued', file=NULL, reissue_pending=1, claimed=NULL, error=NULL WHERE id=?", (jid,))
+            con.execute("UPDATE jobs SET status='reissue_queued', file=NULL, reissue_pending=1, claimed=NULL, error=NULL, claims=0, "
+                        "reissue_req=COALESCE(reissue_req,0)+1 WHERE id=?", (jid,))
             return (202, r['file'], (r['reissue'] or 0) + 1)
         res = q(run)
         if res[0] == 404:
@@ -1646,25 +1790,254 @@ class H(BaseHTTPRequestHandler):
         marked = q(run)
         return self.send(200, {'ok': True, 'assets_scheduled': marked})
 
+    # ---- 관리자 화면 (A30). DS_ADMIN_KEY가 없으면 꺼짐(모든 /admin 주소 404)
+    def admin_sign_key(self):
+        return hs256(CFG['admin_key'], 'ds-admin-cookie').hex()
+
+    def admin(self):
+        """관리자 세션(ds_admin 쿠키)이면 dict, 아니면 None. DS_ADMIN_SUBS가 있으면 지금 회원 세션도 그 목록이어야 한다."""
+        if not CFG['admin_key']:
+            return None
+        v = self.cookies().get('ds_admin')
+        if not v:
+            return None
+        try:
+            body, sig = v.split('.')
+            if not hmac.compare_digest(hs256(self.admin_sign_key(), 'adm.' + body), b64u_dec(sig)):
+                return None
+            a = json.loads(b64u_dec(body))
+            if not isinstance(a, dict) or not is_num(a.get('exp')) or a['exp'] <= time.time() or not isinstance(a.get('n'), str):
+                return None
+        except Exception:
+            return None
+        if CFG['admin_subs']:
+            s = self.member()
+            if not s or s['sub'] not in CFG['admin_subs'] or s['sub'] != a.get('sub'):
+                return None
+        return a
+
+    def admin_csrf(self, a):
+        return b64u_enc(hs256(self.admin_sign_key(), 'acsrf.' + a['n'])[:24])
+
+    def admin_who(self, a):
+        return 'key' + (':' + a['sub'] if a.get('sub') else '')
+
+    def audit(self, who, action, target=''):
+        ip = self.client_ip()
+        q(lambda con: con.execute('INSERT INTO admin_audit(ts,who,action,target,ip) VALUES(?,?,?,?,?)', (time.time(), who, action, str(target)[:80], ip)))
+
+    def admin_page(self, title, body, code=200, headers=()):
+        a = getattr(self, '_admin', None)
+        nav = ('<nav><a href="/admin">현황</a><a href="/admin/audit">접근 기록</a>'
+               '<form method="post" action="/admin/logout"><input type="hidden" name="csrf" value="%s">'
+               '<button class="small" type="submit">나가기</button></form></nav>' % esc(self.admin_csrf(a))) if a else ''
+        return self.send_page(code, title, nav + body, headers, layout='admin')
+
+    def admin_form(self):
+        form = self.form_body()
+        if not hmac.compare_digest(str(form.get('csrf', '')), self.admin_csrf(self._admin)):
+            raise HTTPErr(403, '화면이 오래되었습니다. 다시 열어 주세요')
+        return form
+
+    def admin_routes(self, m, p):
+        if not CFG['admin_key']:
+            raise HTTPErr(404, '없는 주소')          # 꺼져 있으면 있는지도 알리지 않는다
+        if p == ['admin', 'login']:
+            return self.admin_login(m)
+        a = self.admin()
+        if not a:
+            raise HTTPErr(404, '없는 주소')          # 관리자가 아니면 없는 주소와 같은 응답
+        self._admin, self._html = a, True
+        who = self.admin_who(a)
+        if m == 'GET' and p == ['admin']:
+            return self.admin_dashboard()
+        if m == 'GET' and p == ['admin', 'audit']:
+            return self.admin_audit_page()
+        if m == 'POST' and p == ['admin', 'logout']:
+            self.admin_form()
+            self.audit(who, 'logout')
+            return self.message_page(200, '나갔습니다', '관리자 화면에서 나갔습니다', headers=[
+                ('Set-Cookie', 'ds_admin=; Path=/admin; Max-Age=0; HttpOnly; Secure; SameSite=Strict')])
+        if len(p) >= 3 and p[1] == 'jobs' and ID_RE.match(p[2]):
+            jid = p[2]
+            if m == 'GET' and len(p) == 3:
+                self.audit(who, 'view_job', jid)
+                return self.admin_job(jid, reveal=False)
+            if m == 'POST' and len(p) == 4 and p[3] == 'reveal':
+                self.admin_form()
+                self.audit(who, 'reveal_edits', jid)          # 회원 편집 글자·회원 번호 보기는 따로 기록
+                return self.admin_job(jid, reveal=True)
+            if m == 'POST' and len(p) == 4 and p[3] == 'requeue':
+                self.admin_form()
+                return self.admin_requeue(who, jid)
+        if m == 'POST' and len(p) == 4 and p[1] == 'outbox' and DIGITS_RE.match(p[2]) and p[3] == 'retry':
+            self.admin_form()
+            n = q(lambda con: con.execute("UPDATE outbox SET status='pending', attempts=0, next_try=?, last_error=NULL WHERE id=? AND status='dead'",
+                                          (time.time(), int(p[2]))).rowcount)
+            self.audit(who, 'outbox_retry', p[2])
+            return self.admin_page('알림 다시 보내기', '<p>%s</p><p><a href="/admin">현황으로</a></p>' %
+                                   ('다시 보낼 차례에 넣었습니다' if n else '다시 보낼 수 있는 알림이 아닙니다'))
+        raise HTTPErr(404, '없는 주소')
+
+    def admin_login(self, m):
+        s = self.member()
+        if CFG['admin_subs'] and not (s and s['sub'] in CFG['admin_subs']):
+            raise HTTPErr(404, '없는 주소')
+        self._html = True
+        form_html = ('<form method="post" action="/admin/login"><p><label>관리자 키<br>'
+                     '<input type="password" name="key" autocomplete="off" required></label></p>'
+                     '<button type="submit">들어가기</button></form>')
+        if m == 'GET':
+            return self.send_page(200, '관리자 로그인', form_html, layout='admin')
+        if m != 'POST':
+            raise HTTPErr(404, '없는 주소')
+        self.rate('adm:' + self.client_ip(), CFG['admin_login_rate'], '관리자 로그인')
+        key = self.form_body().get('key', '')
+        if not hmac.compare_digest(hs256('cmp', key), hs256('cmp', CFG['admin_key'])):
+            self.audit('-', 'login_fail')
+            return self.send_page(403, '관리자 로그인', '<p class="bad">키가 맞지 않습니다</p>' + form_html, layout='admin')
+        now = time.time()
+        a = {'n': secrets.token_urlsafe(16), 'iat': int(now), 'exp': int(now + CFG['admin_ttl'])}
+        if CFG['admin_subs']:
+            a['sub'] = s['sub']
+        body = b64u_enc(json.dumps(a, separators=(',', ':')).encode())
+        val = body + '.' + b64u_enc(hs256(self.admin_sign_key(), 'adm.' + body))
+        self.audit(self.admin_who(a), 'login')
+        return self.send(303, {'location': '/admin'}, headers=[
+            ('Location', '/admin'), ('Set-Cookie', 'ds_admin=%s; Path=/admin; Max-Age=%d; HttpOnly; Secure; SameSite=Strict' % (val, CFG['admin_ttl']))])
+
+    def admin_dashboard(self):
+        now = time.time()
+
+        def load(con):
+            return {
+                'counts': con.execute('SELECT status, COUNT(*) n FROM jobs GROUP BY status ORDER BY status').fetchall(),
+                'recent': con.execute('SELECT id,product_id,status,created,finished,meta,reissue,claims,error FROM jobs ORDER BY created DESC LIMIT 100').fetchall(),
+                'workers': con.execute('SELECT name,last_seen,first_seen,jobs FROM workers ORDER BY last_seen DESC LIMIT 50').fetchall(),
+                'outbox': con.execute('SELECT status, COUNT(*) n FROM outbox GROUP BY status ORDER BY status').fetchall(),
+                'dead': con.execute("SELECT id,kind,audience,job_id,attempts,last_error,created FROM outbox WHERE status='dead' ORDER BY id DESC LIMIT 20").fetchall(),
+                'alerts': con.execute('SELECT key,since FROM ops_state WHERE active=1 ORDER BY since').fetchall()}
+        d = q(load)
+        csrf = esc(self.admin_csrf(self._admin))
+        out = ['<h2>상태별 작업 수</h2><div class="wrap"><table><tr><th>상태</th><th>건수</th></tr>']
+        out += ['<tr><td>%s</td><td>%d</td></tr>' % (esc(r['status']), r['n']) for r in d['counts']]
+        out.append('</table></div>')
+        if d['alerts']:
+            out.append('<h2>켜져 있는 운영 경보</h2><ul>%s</ul>' % ''.join(
+                '<li class="bad">%s (%s부터)</li>' % (esc(r['key']), esc(fmt_time(r['since']))) for r in d['alerts']))
+        out.append('<h2>작업기</h2><div class="wrap"><table><tr><th>이름</th><th>마지막 응답</th><th>지난 시간</th><th>가져간 작업</th></tr>')
+        for w in d['workers']:
+            ago = now - w['last_seen']
+            out.append('<tr><td class="mono">%s</td><td>%s</td><td%s>%d초</td><td>%d</td></tr>' % (
+                esc(w['name']), esc(fmt_time(w['last_seen'])), ' class="bad"' if ago > CFG['worker_down_sec'] else '', int(ago), w['jobs'] or 0))
+        if not d['workers']:
+            out.append('<tr><td colspan="4">아직 응답한 작업기가 없습니다</td></tr>')
+        out.append('</table></div>')
+        ds = disk_state()
+        used = 0
+        try:
+            for fn in os.listdir(files_dir()):
+                try: used += os.path.getsize(os.path.join(files_dir(), fn))
+                except OSError: pass
+        except OSError:
+            pass
+        out.append('<h2>디스크</h2><p>')
+        if ds:
+            out.append('데이터 폴더 디스크: 전체 %.1fGB, 여유 %.1fGB (<span%s>%.1f%%</span>). ' % (
+                ds[0] / 1e9, ds[1] / 1e9, ' class="bad"' if ds[1] / ds[0] < CFG['disk_free_alert'] else '', 100.0 * ds[1] / ds[0]))
+        out.append('보관 중인 결과 PDF %.1fMB</p>' % (used / 1e6))
+        out.append('<h2>알림 편지함</h2><p>%s</p>' % (', '.join('%s %d건' % (esc(r['status']), r['n']) for r in d['outbox']) or '비어 있음'))
+        if d['dead']:
+            out.append('<div class="wrap"><table><tr><th>번호</th><th>종류</th><th>대상</th><th>작업</th><th>시도</th><th>오류</th><th></th></tr>')
+            for r in d['dead']:
+                out.append('<tr><td>%d</td><td>%s</td><td>%s</td><td class="mono">%s</td><td>%d</td><td>%s</td><td>'
+                           '<form method="post" action="/admin/outbox/%d/retry"><input type="hidden" name="csrf" value="%s">'
+                           '<button class="small" type="submit">다시 보내기</button></form></td></tr>' % (
+                               r['id'], esc(r['kind']), '회원' if r['audience'] == 'member' else '운영자', esc(r['job_id'] or ''),
+                               r['attempts'], esc(r['last_error'] or ''), r['id'], csrf))
+            out.append('</table></div>')
+        out.append('<h2>최근 작업 100건</h2><div class="wrap"><table><tr><th>발급번호</th><th>상품</th><th>상태</th><th>걸린 시간</th>'
+                   '<th>경고</th><th>점유</th><th></th></tr>')
+        for r in d['recent']:
+            took = '%d초' % (r['finished'] - r['created']) if r['finished'] and r['created'] else '-'
+            act = ''
+            if r['status'] in ('failed', 'hold'):
+                act = ('<form method="post" action="/admin/jobs/%s/requeue"><input type="hidden" name="csrf" value="%s">'
+                       '<button class="small" type="submit">다시 대기열에 넣기</button></form>' % (esc(r['id']), csrf))
+            out.append('<tr><td class="mono"><a href="/admin/jobs/%s">%s</a></td><td class="mono">%s</td><td%s>%s</td><td>%s</td><td>%d</td><td>%d</td><td>%s</td></tr>' % (
+                esc(r['id']), esc(job_issue_id(r['id'], r['reissue'] or 0)), esc(r['product_id']),
+                ' class="bad"' if r['status'] in ('failed', 'hold') else '', esc(r['status']), took, len(check_items(r['meta'])), r['claims'] or 0, act))
+        out.append('</table></div>')
+        return self.admin_page('디스 운영 현황', ''.join(out))
+
+    def admin_job(self, jid, reveal):
+        r = q(lambda con: con.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone())
+        if not r:
+            raise HTTPErr(404, '작업을 찾을 수 없습니다')
+        csrf = esc(self.admin_csrf(self._admin))
+        try:
+            spec = json.loads(r['spec'] or '{}')
+        except ValueError:
+            spec = {}
+        ed = spec.get('edits') if isinstance(spec.get('edits'), dict) else {}
+        texts = ed.get('texts') if isinstance(ed.get('texts'), list) else []
+        imgs = ed.get('images') if isinstance(ed.get('images'), list) else []
+        member_tag = hashlib.sha256(('ds-admin:' + (r['user'] or '')).encode()).hexdigest()[:10]
+        rows = [('발급번호', job_issue_id(jid, r['reissue'] or 0)), ('상품', r['product_id']), ('상태', r['status']),
+                ('회원', r['user'] if reveal else '회원 #' + member_tag + ' (가림)'), ('등급', r['tier'] or ''),
+                ('접수', fmt_time(r['created']) if r['created'] else '-'), ('끝남', fmt_time(r['finished']) if r['finished'] else '-'),
+                ('점유 횟수', r['claims'] or 0), ('재처리 횟수', r['requeues'] or 0), ('내려받기', '%s / %s' % (r['downloads'], r['max_dl'])),
+                ('오류·보류 사유', r['error'] or ''), ('파일 해시', r['sha256'] or ''),
+                ('인쇄 옵션', json.dumps(spec.get('print', {}), ensure_ascii=False)), ('크기', json.dumps(spec.get('size', {}), ensure_ascii=False))]
+        out = ['<dl class="info">%s</dl>' % ''.join('<dt>%s</dt><dd>%s</dd>' % (esc(k), esc(v)) for k, v in rows)]
+        out.append('<h2>검사 결과</h2>')
+        items = check_items(r['meta'])
+        out.append('<ul>%s</ul>' % ''.join('<li><b>%s</b> %s</li>' % (esc(a), esc(b)) for a, b in items) if items else '<p>기록된 경고 없음</p>')
+        out.append('<h2>회원 편집 내용</h2>')
+        if r['compacted']:
+            out.append('<p>보관 기간이 지나 편집 내용을 지웠습니다.</p>')
+        elif reveal:
+            out.append('<p class="note">이 보기는 접근 기록에 남았습니다.</p><div class="wrap"><table><tr><th>글자 칸</th><th>글자</th></tr>%s</table></div>' %
+                       ''.join('<tr><td>%s</td><td>%s</td></tr>' % (esc(t.get('name', '')), esc(t.get('text', '')))
+                               for t in texts if isinstance(t, dict)))
+            if imgs:
+                out.append('<p>그림 칸: %s</p>' % esc(', '.join('%s=%s' % (i.get('name', ''), i.get('asset_id', '')) for i in imgs if isinstance(i, dict))))
+        else:
+            out.append('<p>글자 %d칸, 그림 %d칸 (가려져 있음)</p><form method="post" action="/admin/jobs/%s/reveal">'
+                       '<input type="hidden" name="csrf" value="%s"><button class="small" type="submit">보기 (접근 기록에 남음)</button></form>'
+                       % (len(texts), len(imgs), esc(jid), csrf))
+        if r['status'] in ('failed', 'hold'):
+            out.append('<form method="post" action="/admin/jobs/%s/requeue"><input type="hidden" name="csrf" value="%s">'
+                       '<button type="submit">다시 대기열에 넣기</button></form>' % (esc(jid), csrf))
+        return self.admin_page('작업 %s' % jid, ''.join(out))
+
+    def admin_requeue(self, who, jid):
+        def run(con):
+            return con.execute("UPDATE jobs SET status='queued', error=NULL, claims=0, claimed=NULL, finished=NULL, worker=NULL, "
+                               "requeues=COALESCE(requeues,0)+1 WHERE id=? AND status IN ('failed','hold')", (jid,)).rowcount
+        n = q(run)
+        self.audit(who, 'requeue' if n else 'requeue_refused', jid)
+        if not n:
+            return self.admin_page('다시 넣을 수 없습니다', '<p>실패·보류 상태인 작업만 다시 대기열에 넣을 수 있습니다.</p><p><a href="/admin">현황으로</a></p>', 409)
+        return self.admin_page('다시 대기열에 넣었습니다', '<p>작업 %s를 대기열에 넣었습니다.</p><p><a href="/admin">현황으로</a></p>' % esc(jid))
+
+    def admin_audit_page(self):
+        rows = q(lambda con: con.execute('SELECT ts,who,action,target,ip FROM admin_audit ORDER BY id DESC LIMIT 200').fetchall())
+        out = ['<p class="note">관리자 동작 기록(최근 200건). 회원 편집 내용 보기(reveal_edits), 작업 보기(view_job), 재처리(requeue)가 남습니다.</p>',
+               '<div class="wrap"><table><tr><th>시각</th><th>관리자</th><th>동작</th><th>대상</th><th>IP</th></tr>']
+        out += ['<tr><td>%s</td><td>%s</td><td>%s</td><td class="mono">%s</td><td>%s</td></tr>' % (
+            esc(fmt_time(r['ts'])), esc(r['who']), esc(r['action']), esc(r['target'] or ''), esc(r['ip'] or '')) for r in rows]
+        out.append('</table></div>')
+        return self.admin_page('관리자 접근 기록', ''.join(out))
+
     # ---- 작업기
     def worker_routes(self, m, p):
         if not self.worker_ok():
             raise HTTPErr(401, '작업기 인증 실패')
         if m == 'POST' and p == ['api', 'worker', 'claim']:
-            def claim(con):
-                r = con.execute("SELECT * FROM jobs WHERE status IN ('queued','reissue_queued') ORDER BY created LIMIT 1").fetchone()
-                if r:
-                    con.execute("UPDATE jobs SET status='rendering', claimed=? WHERE id=?", (time.time(), r['id']))
-                return r
-            r = q(claim)
-            if not r:
-                return self.send(204)
-            out = {'id': r['id'], 'product_id': r['product_id'], **json.loads(r['spec'])}
-            if r['reissue_pending']:   # 재발급: 로컬 PDF가 있고 해시가 같으면 그대로, 없으면 다시 렌더 (A18)
-                out.update(kind='reissue', reissue=(r['reissue'] or 0) + 1, sha256=r['sha256'], issue_id='%s-R%d' % (r['id'], (r['reissue'] or 0) + 1))
-            else:
-                out['kind'] = 'new'
-            return self.send(200, out)
+            return self.worker_claim()
+        if m == 'POST' and p == ['api', 'worker', 'heartbeat']:
+            return self.worker_heartbeat()
         if len(p) == 4 and p[2] == 'assets' and m == 'GET':
             return self.worker_asset(p[3])
         if len(p) != 4 or not ID_RE.match(p[2]):
@@ -1684,13 +2057,82 @@ class H(BaseHTTPRequestHandler):
         if m == 'POST' and p[3] == 'fail':
             d = self.json_body()
             now = time.time()
-            # 재발급 중 실패는 발급 자체를 실패로 바꾸지 않고 만료 상태로 되돌린다(한도 계산이 바뀌지 않게)
-            q(lambda con: con.execute(
-                "UPDATE jobs SET status=CASE WHEN reissue_pending=1 THEN 'expired' ELSE ? END, error=?, "
-                "finished=CASE WHEN reissue_pending=1 THEN finished ELSE ? END, reissue_pending=0 WHERE id=? AND status='rendering'",
-                ('hold' if d.get('hold') is True else 'failed', str(d.get('error', ''))[:300], now, jid)))
+            q(lambda con: job_fail(con, jid, d.get('hold') is True, d.get('error', ''), now))
             return self.send(200, {'ok': True})
         raise HTTPErr(404, '없는 주소')
+
+    def claim_options(self):
+        """claim 본문(선택): {"worker": 이름, "features": ["reissue_req"]}. 옛 작업기는 빈 본문."""
+        if not self.content_length():
+            return None, set()
+        d = self.json_body()
+        name = d.get('worker')
+        if name is not None and not (isinstance(name, str) and WORKER_NAME_RE.match(name)):
+            raise HTTPErr(400, '작업기 이름 형식 오류 (출력할 수 있는 ASCII 64자 이하)')
+        f = d.get('features', [])
+        if not isinstance(f, list) or len(f) > 20:
+            raise HTTPErr(400, 'features 형식 오류')
+        return name, {x for x in f if isinstance(x, str)} & CLAIM_FEATURES
+
+    def worker_claim(self):
+        name, feats = self.claim_options()
+        now = time.time()
+
+        def claim(con):
+            if name:
+                con.execute('INSERT INTO workers(name,first_seen,last_seen) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET last_seen=excluded.last_seen',
+                            (name, now, now))
+            for _ in range(50):
+                r = con.execute("SELECT * FROM jobs WHERE status IN ('queued','reissue_queued') ORDER BY created LIMIT 1").fetchone()
+                if not r:
+                    return None
+                if (r['claims'] or 0) >= CFG['max_claims']:
+                    # 점유만 되고 끝나지 않는 일이 반복됨(작업기가 죽거나 기록이 지워진 경우까지): 무한 반복 대신 실패
+                    job_fail(con, r['id'], False, '처리가 %d번 시작됐지만 끝나지 않아 중단했습니다' % (r['claims'] or 0), now, only_rendering=False)
+                    continue
+                con.execute("UPDATE jobs SET status='rendering', claimed=?, claims=COALESCE(claims,0)+1, worker=? WHERE id=?", (now, name, r['id']))
+                if name:
+                    con.execute('UPDATE workers SET jobs=jobs+1 WHERE name=?', (name,))
+                return r
+            return None
+        r = q(claim)
+        if not r:
+            return self.send(204)
+        out = {'id': r['id'], 'product_id': r['product_id'], **json.loads(r['spec'])}
+        if r['reissue_pending']:   # 재발급: 로컬 PDF가 있고 해시가 같으면 그대로, 없으면 다시 렌더 (A18)
+            out.update(kind='reissue', reissue=(r['reissue'] or 0) + 1, sha256=r['sha256'], issue_id='%s-R%d' % (r['id'], (r['reissue'] or 0) + 1))
+            if 'reissue_req' in feats:   # 회원의 재발급 요청마다 달라지는 일련번호 (같은 차수가 다시 와도 새 요청인지 알 수 있게)
+                out['reissue_req'] = r['reissue_req'] or 0
+        else:
+            out['kind'] = 'new'
+        return self.send(200, out)
+
+    def worker_heartbeat(self):
+        """POST {"worker": 이름, "jobs": [작업번호…]} -> {"ok":true,"lost":[…]}.
+        작업기별 마지막 응답 시각을 남기고(A29·A30), jobs 중 아직 이 작업기가 처리 중인 것은 점유를 연장한다.
+        처리 중이 아니거나(점유 만료로 되돌려짐·끝남) 다른 작업기가 가져간 것은 lost."""
+        d = self.json_body()
+        name, jobs = d.get('worker'), d.get('jobs', [])
+        if not isinstance(name, str) or not WORKER_NAME_RE.match(name):
+            raise HTTPErr(400, '작업기 이름 형식 오류 (출력할 수 있는 ASCII 64자 이하)')
+        if not isinstance(jobs, list) or len(jobs) > 100:
+            raise HTTPErr(400, 'jobs 형식 오류 (100개 이하)')
+        now = time.time()
+
+        def run(con):
+            con.execute('INSERT INTO workers(name,first_seen,last_seen) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET last_seen=excluded.last_seen',
+                        (name, now, now))
+            lost = []
+            for j in jobs:
+                if not isinstance(j, str) or not ID_RE.match(j):
+                    lost.append(str(j)[:80])
+                    continue
+                n = con.execute("UPDATE jobs SET claimed=?, worker=? WHERE id=? AND status='rendering' AND (worker IS NULL OR worker=?)",
+                                (now, name, j, name)).rowcount
+                if not n:
+                    lost.append(j)
+            return lost
+        return self.send(200, {'ok': True, 'lost': q(run), 'lease': CFG['lease']})
 
     def worker_asset(self, aid):
         """작업기용 그림(인쇄용 사본). 지금 처리 중인(rendering) 작업이 쓰는 그림만 준다."""
@@ -1748,11 +2190,21 @@ class H(BaseHTTPRequestHandler):
             tmp = None
             meta_json = json.dumps(meta, ensure_ascii=False) if meta is not None else r['meta']
             now = time.time()
-            # 재발급이면 차수 +1, 기간·횟수 새로 (D09). 처음 발급 시각(issued)은 그대로
-            ok = q(lambda con: con.execute(
-                "UPDATE jobs SET status='ready', finished=?, expires=?, file=?, sha256=?, meta=?, downloads=0, "
-                "reissue=COALESCE(reissue,0)+COALESCE(reissue_pending,0), reissue_pending=0, issued=COALESCE(issued, ?) "
-                "WHERE id=? AND status='rendering'", (now, now + CFG['ttl'], final, sha, meta_json, now, jid)).rowcount)
+
+            def done(con):
+                # 재발급이면 차수 +1, 기간·횟수 새로 (D09). 처음 발급 시각(issued)은 그대로
+                ok = con.execute(
+                    "UPDATE jobs SET status='ready', finished=?, expires=?, file=?, sha256=?, meta=?, downloads=0, claimed=NULL, "
+                    "reissue=COALESCE(reissue,0)+COALESCE(reissue_pending,0), reissue_pending=0, issued=COALESCE(issued, ?) "
+                    "WHERE id=? AND status='rendering'", (now, now + CFG['ttl'], final, sha, meta_json, now, jid)).rowcount
+                if ok:     # 발급 완료 알림 (A29): 링크는 확인 화면(/d/…), 파일 주소가 아님
+                    x = con.execute('SELECT user,product_id,reissue,expires FROM jobs WHERE id=?', (jid,)).fetchone()
+                    n = x['reissue'] or 0
+                    notify(con, 'ready:%s:r%d' % (jid, n), 'ready', 'member', x['user'], jid,
+                           {'issue_id': job_issue_id(jid, n), 'product_id': x['product_id'], 'expires': x['expires'],
+                            'link': '/d/' + make_link(jid, x['expires'], n)}, now)
+                return ok
+            ok = q(done)
             if not ok:
                 raise HTTPErr(409, '처리 중인 작업이 아닙니다')
             final = None
@@ -1849,6 +2301,19 @@ SETTINGS = [
     ('DS_DESIGN_AUTO_KEEP', 'design_auto_keep', 20, int, 1, '자동 저장 사본 수(D19)'),
     ('DS_DESIGN_AUTO_BUCKET', 'design_auto_bucket', 600.0, float, 0.001, '자동 저장 사본 솎는 구간 초(D19)'),
     ('DS_DESIGN_NAMED_MAX', 'design_named_max', 10, int, 0, '이름 붙인 버전 수(D19)'),
+    # 작업기 점유 (wave2-W 요청)
+    ('DS_MAX_CLAIMS', 'max_claims', 10, int, 1, '한 작업을 점유할 수 있는 최대 횟수(넘으면 실패 처리, 무한 반복 방지)'),
+    # A29 알림 사건 (D21). 발송 어댑터 설정은 ds_notify.py
+    ('DS_NOTIFY', 'notify', 1, int, 0, '1이면 알림 사건을 보낼 편지함(outbox)에 넣음(0=끔)'),
+    ('DS_EXPIRY_NOTICE_SEC', 'expiry_notice_sec', 86400.0, float, 0, '만료 몇 초 전에 안내(한 번도 받지 않은 경우만, 0=끔)'),
+    ('DS_WORKER_DOWN_SEC', 'worker_down_sec', 300.0, float, 1, '작업기 무응답 경보 기준 초'),
+    ('DS_BACKLOG_ALERT', 'backlog_alert', 20, int, 0, '대기 건수가 이보다 많으면 경보(0=끔). 절반 이하로 줄면 해제'),
+    ('DS_DISK_FREE_ALERT', 'disk_free_alert', 0.10, float, 0, '데이터 폴더 디스크 여유 비율이 이보다 작으면 경보(0=끔)'),
+    ('DS_OUTBOX_KEEP_DAYS', 'outbox_keep_days', 90.0, float, 1, '보낸·포기한 알림 기록 보관 일'),
+    # A30 관리자 화면. DS_ADMIN_KEY(비밀값, 32자 이상)가 없으면 꺼짐
+    ('DS_ADMIN_SUBS', 'admin_subs', '', str, None, '(선택) 관리자 회원 번호(쉼표). 있으면 관리자 키 + 이 회원으로 로그인한 세션 둘 다 필요'),
+    ('DS_ADMIN_TTL', 'admin_ttl', 7200, int, 60, '관리자 세션 수명 초'),
+    ('DS_ADMIN_LOGIN_PER_MIN', 'admin_login_rate', 5, int, 1, 'IP별 분당 관리자 로그인 시도 수'),
 ]
 
 
@@ -1889,6 +2354,11 @@ def load_config(data):
             if len(old) < 32:
                 sys.exit('%s_OLD 는 32자 이상이어야 합니다' % n)
             vals[n + '_OLD'] = old
+    admin_key = os.environ.get('DS_ADMIN_KEY', '')
+    if admin_key:          # 선택. 없으면 관리자 화면 꺼짐
+        if len(admin_key) < 32:
+            sys.exit('DS_ADMIN_KEY 는 32자 이상이어야 합니다')
+        vals['DS_ADMIN_KEY'] = admin_key
     if len(set(vals.values())) != len(vals):
         dup = sorted(n for n in vals if list(vals.values()).count(vals[n]) > 1)
         sys.exit('비밀값이 서로 같습니다: %s — 용도마다 다른 값을 쓰세요' % ', '.join(dup))
@@ -1908,6 +2378,12 @@ def load_config(data):
         if st[k] and (not st[k].startswith('https://') or any(ord(c) < 0x21 or ord(c) > 0x7e for c in st[k])):
             sys.exit('DS_%s 는 https:// 로 시작하는 주소여야 합니다' % k.upper())
     st['issue_tiers'] = tiers
+    subs = tuple(x.strip() for x in st['admin_subs'].split(',') if x.strip())
+    if any(not SUB_RE.match(x) for x in subs):
+        sys.exit('DS_ADMIN_SUBS 형식 오류(회원 번호를 쉼표로)')
+    st['admin_subs'] = subs
+    if st['disk_free_alert'] >= 1:
+        sys.exit('DS_DISK_FREE_ALERT 는 0~1 사이 비율(예: 0.1)')
     st['limits'] = {t: (st.get('lim_%s_month' % t, 0), st.get('lim_%s_day' % t, 0)) for t in tiers}
     img_bytes, img_px = 20_000_000, 50_000_000
     if _ds_config is not None:
@@ -1926,7 +2402,7 @@ def load_config(data):
                session_keys=keys('DS_SESSION_KEY'), link_keys=keys('DS_LINK_KEY'),
                iss=os.environ.get('DS_TOKEN_ISS', 'wizhome'), dev_auth=os.environ.get('DS_DEV_AUTH') == '1',
                trust_proxy=bool(st['trust_proxy']), image_edits=bool(st['image_edits']),
-               img_max_bytes=img_bytes, img_max_pixels=img_px, catalog=cat)
+               img_max_bytes=img_bytes, img_max_pixels=img_px, catalog=cat, admin_key=admin_key)
 
 
 DECODE_SEM = threading.BoundedSemaphore(2)
@@ -1976,6 +2452,8 @@ def main():
     srv = Server((a.host, a.port), H, CFG['max_conn'])
     if CFG['dev_auth']:
         print('경고: 개발용 인증 켜짐 (DS_DEV_AUTH=1) — X-User 헤더를 그대로 믿습니다. 실서비스에서 쓰지 마세요', flush=True)
+    if CFG['admin_key']:
+        print('관리자 화면 켜짐: /admin (DS_ADMIN_KEY%s)' % (', 관리자 회원 %d명' % len(CFG['admin_subs']) if CFG['admin_subs'] else ''), flush=True)
     if CFG['image_edits']:
         print('주의: 그림 바꾸기 발급 접수 켜짐 (DS_IMAGE_EDITS=1) — 렌더 격리(A19)가 끝난 뒤에만 켜세요', flush=True)
     print('디스 대기열 서버 %s:%d (기간 %ds, 횟수 %d)' % (a.host, srv.server_address[1], CFG['ttl'], CFG['max_dl']), flush=True)

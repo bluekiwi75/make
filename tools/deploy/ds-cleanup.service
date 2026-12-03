@@ -1,0 +1,47 @@
+# 디스(DS) 로컬 보관 정리 — systemd 서비스 예시 (PLAN A18 / DECISIONS D09, D10)
+# ds-cleanup.timer가 하루 한 번 실행한다. 직접 시험 실행: sudo -u ds-worker /opt/ds/venv/bin/python -I /opt/ds/tools/ds_cleanup.py --out /srv/ds/endprintfile
+# --out 폴더에 표식 파일(.ds_endprintfile)이 없으면 ds_cleanup.py가 실행을 거부한다(원본 폴더를 잘못 주는 사고 방지).
+
+[Unit]
+Description=DS endprintfile cleanup (30-day PDF to .trash, delete after 24h, redact job.json after 90 days)
+Documentation=file:/opt/ds/tools/deploy/README.md
+
+[Service]
+Type=oneshot
+User=ds-worker
+Group=ds-worker
+# 기간 설정(DS_KEEP_PDF_DAYS, DS_TRASH_HOURS, DS_KEEP_EDITS_DAYS)을 바꿀 때만. 없어도 된다(앞의 '-')
+EnvironmentFile=-/etc/ds/cleanup.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/ds/venv/bin/python -I /opt/ds/tools/ds_cleanup.py --out /srv/ds/endprintfile --apply
+
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=1G
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/srv/ds/endprintfile
+# 원본 폴더는 이 서비스에서 아예 보이지 않게 한다(정리 도구는 원본을 읽을 일이 없음)
+InaccessiblePaths=-/srv/ds-originals
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# 네트워크가 필요 없다
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any

@@ -1,0 +1,17 @@
+# 디스(DS) 로컬 보관 정리 — 하루 한 번 (PLAN A18)
+# 켜기(설치 문서의 순서를 따른 뒤): sudo systemctl enable --now ds-cleanup.timer
+# 다음 실행 시각 확인: systemctl list-timers ds-cleanup.timer
+
+[Unit]
+Description=Run DS endprintfile cleanup daily
+
+[Timer]
+# 새벽(한국 시간 기준 장비 시계). 렌더가 적은 시간대 [추측]
+OnCalendar=*-*-* 04:17:00
+RandomizedDelaySec=20min
+# 장비가 꺼져 있어 놓친 실행은 켜진 뒤 한 번 실행
+Persistent=true
+Unit=ds-cleanup.service
+
+[Install]
+WantedBy=timers.target

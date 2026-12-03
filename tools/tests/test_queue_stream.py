@@ -181,10 +181,14 @@ def test_interrupted_upload_cleans_temp(srv, tmp_path):
     sha, size = make_big(f, 8)
     st, _ = stream_put(srv, '/api/worker/%s/result' % jid, f, size, srv.worker(), stop_after=3 << 20)
     assert st is None
-    for _ in range(50):
-        if not srv.part_files():
-            break
-        time.sleep(0.1)
+    # 서버가 끊긴 업로드의 처리(임시 파일 삭제 포함)를 끝냈다는 로그 줄을 기다린 뒤 확인한다.
+    # 예전에는 ".part가 없으면 끝" + 5초 제한으로 봤는데, ① 서버가 .part를 만들기 전에 확인하면 곧바로 통과해 버리고
+    # ② 디스크가 바쁠 때(직전 300MB 시험의 쓰기) 서버의 쓰기가 5초보다 늦어지면 실패했다(가끔 실패의 원인).
+    line = '"PUT /api/worker/%s/result" 끊김' % jid
+    deadline = time.time() + 60
+    while line not in srv.log() and time.time() < deadline:
+        time.sleep(0.05)
+    assert line in srv.log()
     assert srv.part_files() == []
     assert m.status(jid).json()['status'] == 'rendering'
     assert not list((srv.data / 'files').glob('*.pdf'))

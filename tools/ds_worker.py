@@ -23,7 +23,17 @@ catalog.json: 상품 번호 -> 원본 파일. 웹에서 온 요청은 파일 경
   DS_WORKER_RETRY_DELAYS     재시도 간격(초, 쉼표, 기본 "60,300,900" = 3회 재시도)
   DS_WORKER_MAX_BACKOFF      서버 무응답 시 최대 대기(초, 기본 60)
   DS_WORKER_NAME             생존 신호에 보낼 작업기 이름(기본: 호스트 이름)
-  DS_WORKER_ASSET_DIR        (개발용) 회원 그림이 미리 놓인 로컬 폴더. 없으면 그림 편집은 실패 처리(A21 전)
+  DS_WORKER_ASSET_DIR        (개발용) 회원 그림이 미리 놓인 로컬 폴더. 주면 대기열에서 받지 않고 이 폴더에서 가져온다
+  DS_IMAGE_MAX_SIDE          회원 그림 긴 변 최대(px, 기본 10000). 파일 크기·화소 수는 ds_config(DS_IMAGE_MAX_BYTES/PIXELS)
+
+회원 그림(A21): edits.images[{name, asset_id}]의 그림은 GET /api/worker/assets/<asset_id>(작업기 토큰)로 작업 임시 폴더
+  안에 받는다 → 크기 한도·X-Content-SHA256·머리 바이트(PNG/JPEG)와 Content-Type 일치 확인 → ds_spec.resolve_asset으로
+  작업폴더/assets/에 두고 렌더 명세에 연결 → Pillow로 화소 한도를 건 채 끝까지 디코딩해 확인(pypdf로는 열지 않음).
+  렌더가 끝나면 임시 폴더째 지운다. 회원이 보낸 값은 번호 형식(ds_spec.ASSET_ID_RE)을 통과한 것만 파일 이름이 된다.
+
+점유 연장: POST /api/worker/heartbeat {"worker","jobs"} → 200 {"ok":true,"lost":[…]}. 404·405면 서버가 모르는 것으로 보고
+  렌더 제한을 점유 제한보다 짧게 줄인다(작업마다 다시 확인하므로 서버를 올리면 저절로 풀림). lost에 이 작업이 있으면
+  렌더·그림 받기·업로드를 그 자리에서 멈추고 올리지 않는다.
   DS_WORKER_TMP              작업 임시 폴더(dsw_…)를 만들 위치(기본: 시스템 임시 폴더)
 """
 import argparse, datetime, hashlib, http.client, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
@@ -32,14 +42,17 @@ import urllib.error, urllib.parse, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import ds_config      # noqa: E402  (회원 그림 한도: image_max_bytes, image_max_pixels — 읽기만)
 import ds_spec        # noqa: E402  (편집 명세 검증, 렌더 명세 변환)
 import make_catalog   # noqa: E402  (source_of: 옛·새 카탈로그 형식)
 
 MARKER = '.ds_endprintfile'          # ds_cleanup.py가 확인하는 표식 파일
-CLAIM_KEYS = {'id', 'kind', 'reissue', 'sha256', 'issue_id'}   # 대기열 claim 응답에서 명세 밖에 허용하는 항목
+CLAIM_KEYS = {'id', 'kind', 'reissue', 'sha256', 'issue_id', 'reissue_req'}   # 대기열 claim 응답에서 명세 밖에 허용하는 항목
+CLAIM_FEATURES = ['reissue_req']     # claim 때 알리는 기능: 재발급 요청마다 다른 일련번호를 받는다
 SHA_RE = re.compile(r'[0-9a-f]{64}')
 NET_ERRORS = (OSError, http.client.HTTPException)   # urllib.error.URLError, 시간 초과, 연결 끊김 포함
 CHUNK = 1 << 20
+IMAGE_TYPES = {'image/png': 'PNG', 'image/jpeg': 'JPEG'}   # 대기열이 주는 인쇄용 사본의 형식(D20)
 
 
 class Permanent(Exception):
@@ -193,12 +206,23 @@ class Heartbeat(threading.Thread):
         self.lost = threading.Event()
 
     def run(self):
-        while not self.stop_ev.wait(self.w.hb_sec):
+        while not self.stop_ev.wait(self.w.hb_interval()):
             if self.w.heartbeat([self.jid]) == 'lost':
                 self.lost.set()
 
     def stop(self):
         self.stop_ev.set()
+
+
+class LeaseGuard:
+    """업로드 본문 읽기 도우미: 보내는 도중 점유를 잃었다는 알림이 오면 그 자리에서 멈춘다(남의 점유에 올리지 않게)"""
+    def __init__(self, f, hb):
+        self.f, self.hb = f, hb
+
+    def read(self, n=-1):
+        if self.hb is not None and self.hb.lost.is_set():
+            raise LeaseLost()
+        return self.f.read(n)
 
 
 # ------------------------------------------------------------ 작업기
@@ -219,9 +243,11 @@ class Worker:
         self.render_timeout = float(timeout) if timeout else _env_num('DS_WORKER_RENDER_TIMEOUT', 1800.0, float, 1)
         self.delays = _env_delays('DS_WORKER_RETRY_DELAYS', (60, 300, 900))
         self.max_backoff = _env_num('DS_WORKER_MAX_BACKOFF', 60.0, float, 0.01)
-        self.name = (os.environ.get('DS_WORKER_NAME') or socket.gethostname())[:64]
+        # 대기열은 이름을 출력할 수 있는 ASCII 64자로만 받는다(그 밖의 글자는 _로)
+        self.name = re.sub(r'[^\x21-\x7e]', '_', os.environ.get('DS_WORKER_NAME') or socket.gethostname() or 'ds-worker')[:64]
         self.asset_dir = asset_dir if asset_dir is not None else (os.environ.get('DS_WORKER_ASSET_DIR') or None)
         self.tmp_dir = tmp_dir if tmp_dir is not None else (os.environ.get('DS_WORKER_TMP') or None)
+        self.image_max_side = _env_num('DS_IMAGE_MAX_SIDE', 10000, int, 1)
         self.interval = float(interval)
         self.sleep = sleep
         self.log = log or (lambda *a: print(*a, flush=True))
@@ -231,6 +257,8 @@ class Worker:
         self._caps = None
         self.prepare_out()
         self.ledger = Ledger(state or os.path.join(self.out, '.ds_worker'))
+        if self.asset_dir:
+            self.log('경고: DS_WORKER_ASSET_DIR(개발용)이 설정되어 회원 그림을 대기열이 아니라 로컬 폴더에서 가져옵니다')
 
     # ---- 준비
     def prepare_out(self):
@@ -302,12 +330,18 @@ class Worker:
             return 'lost'
         if st != 200:
             return 'error'
-        self.hb_supported = True
         try:
             d = json.loads(body or b'{}')
-            lost = d.get('lost') if isinstance(d, dict) else None
         except ValueError:
-            lost = None
+            d = None
+        if not isinstance(d, dict) or d.get('ok') is not True:
+            return 'error'          # 약속과 다른 응답: 연장됐다고 믿지 않고 지원 여부도 바꾸지 않는다
+        self.hb_supported = True
+        lease = d.get('lease')
+        if isinstance(lease, (int, float)) and not isinstance(lease, bool) and 1 <= lease <= 86400 and lease != self.lease:
+            self.log('알림: 대기열의 점유 제한 %gs를 따릅니다(DS_LEASE_SEC=%gs와 다름)' % (lease, self.lease))
+            self.lease = float(lease)
+        lost = d.get('lost')
         if isinstance(lost, list) and any(j in lost for j in jobs):
             return 'lost'
         return 'ok'
@@ -332,6 +366,10 @@ class Worker:
         self.report_fail(jid, msg, hold=hold)
         return 'hold' if hold else 'failed'
 
+    def hb_interval(self):
+        """연장 간격: 설정값, 단 점유 제한의 1/3을 넘지 않게(연장 한 번이 늦거나 실패해도 점유가 풀리지 않도록)"""
+        return max(0.05, min(self.hb_sec, self.lease / 3.0))
+
     def effective_timeout(self):
         if self.hb_supported is not True:
             margin = min(120.0, self.lease * 0.25)
@@ -348,6 +386,9 @@ class Worker:
         max_fail = 1 + len(self.delays)
         # 시도 기록 열쇠: 재발급은 차수마다 따로 센다(앞선 재발급의 실패 기록이 다음 재발급을 막지 않게)
         key = jid if job.get('kind') != 'reissue' else '%s-R%s' % (jid, str(job.get('reissue'))[:8])
+        rq = job.get('reissue_req')
+        if key != jid and isinstance(rq, int) and not isinstance(rq, bool) and rq > 0:
+            key += '-q%d' % rq            # 서버가 요청 일련번호를 주면 그것으로 구분(시간 추정 불필요)
         hb = Heartbeat(self, jid)
         first = self.heartbeat([jid])          # 지원 여부 확인 겸 첫 연장
         if first == 'lost':
@@ -357,7 +398,7 @@ class Worker:
         try:
             while True:
                 rec = self.ledger.get(key)
-                if rec.get('final') and key != jid and time.time() - rec.get('updated', 0) > 3 * self.lease:
+                if rec.get('final') and key != jid and rq is None and time.time() - rec.get('updated', 0) > 3 * self.lease:
                     # 재발급 실패 뒤 회원이 나중에 다시 요청한 것(대기열은 같은 차수를 다시 줌): 처음부터
                     self.ledger.done(key)
                     rec = self.ledger.get(key)
@@ -428,7 +469,7 @@ class Worker:
             self.record_reissue(folder, reissue, mode)
 
     # ---- 명세 → 렌더
-    def build_render_job(self, job, jid, work):
+    def build_render_job(self, job, jid, work, hb=None):
         cat = self.catalog()
         extra = set(job) - ds_spec.TOP_KEYS - CLAIM_KEYS
         if extra:      # 서버가 보낸 모르는 항목(예: source 경로)은 무시하지 않고 거부
@@ -449,30 +490,171 @@ class Worker:
             # 원본 디스크가 잠시 빠진 경우일 수 있어 일시적 실패로 본다(상한 있음)
             raise Transient('원본 파일을 열 수 없습니다(카탈로그·원본 디스크 확인 필요)')
         try:
-            rj = ds_spec.to_render_job(norm, cat, jid, assets=lambda a: self.asset_path(a, work))
+            rj = ds_spec.to_render_job(norm, cat, jid, assets=lambda a: self.asset_path(a, work, hb))
         except ds_spec.SpecError as e:
             raise Permanent('명세 오류: %s' % e)
         rj['source'] = {'type': typ, 'path': path}
         return rj
 
-    def asset_path(self, asset_id, work):
-        if self.asset_dir:
-            return ds_spec.resolve_asset(asset_id, self.asset_dir, work)
-        return self.fetch_asset(asset_id, work)
+    # ---- 회원 그림 (A21)
+    def asset_path(self, asset_id, work, hb=None):
+        """asset_id -> 작업폴더/assets/ 안의 검증된 그림 경로. 같은 작업에서 같은 그림은 한 번만 받는다"""
+        if not isinstance(asset_id, str) or not ds_spec.ASSET_ID_RE.fullmatch(asset_id):
+            raise Permanent('그림 편집 실패: 그림 번호 형식 오류')
+        for ext in ('.png', '.jpg'):
+            p = os.path.join(work, 'assets', asset_id + ext)
+            if os.path.isfile(p) and not os.path.islink(p):
+                return p
+        if self.asset_dir:          # 개발용: 로컬 폴더(그래도 디코딩 확인은 한다)
+            try:
+                p = ds_spec.resolve_asset(asset_id, self.asset_dir, work)
+            except ds_spec.SpecError as e:
+                raise Permanent('그림 편집 실패: %s' % e)
+            self.verify_image(p)
+            return p
+        return self.fetch_asset(asset_id, work, hb)
 
-    def fetch_asset(self, asset_id, work):
-        """A21 자리 (그림 업로드 API A20이 생기면 구현).
-        TODO(A21): GET {server}/api/worker/assets/<asset_id> (Bearer) 를 work/assets/<asset_id>.part 로 흘려 받고,
-          응답 해시 헤더와 SHA-256이 같은지 확인 → 형식(PNG/JPEG) 확장자로 이름 바꾸기 → ds_spec.check_image_file(…, inside=work)
-          → 경로 반환. 해시가 틀리거나 404면 SpecError(재시도 없음), 연결 끊김은 Transient.
-        지금은 그림 편집을 처리할 수 없으므로 재시도 없는 실패로 돌린다."""
-        raise ds_spec.SpecError('그림 편집은 아직 지원하지 않습니다')
+    def fetch_asset(self, asset_id, work, hb=None):
+        """대기열에서 회원 그림(서버가 다시 인코딩한 인쇄용 사본)을 받아 작업 폴더 안에 두고 그 경로를 돌려준다.
+        재시도 없는 실패(Permanent): 없음(404), 해시 불일치, 형식 위조, 한도 초과, 깨진 파일.
+        일시적 실패(Transient): 연결 끊김, 5xx·429, 토큰 거절(설정 문제일 수 있음). 점유를 잃으면 LeaseLost."""
+        if not isinstance(asset_id, str) or not ds_spec.ASSET_ID_RE.fullmatch(asset_id):
+            raise Permanent('그림 편집 실패: 그림 번호 형식 오류')
+        cfg = ds_config.load()
+        max_bytes = int(cfg['image_max_bytes'])
+        wd = os.path.realpath(work)
+        inbox = os.path.join(wd, 'inbox')
+        os.makedirs(inbox, mode=0o700, exist_ok=True)
+        if os.path.islink(inbox) or not inside(inbox, wd):
+            raise Permanent('그림 편집 실패: 작업 폴더 오류')
+        part = os.path.join(inbox, asset_id + '.part')
+        if not inside(part, wd):
+            raise Permanent('그림 편집 실패: 작업 폴더 오류')
+        req = urllib.request.Request(self.url('api', 'worker', 'assets', asset_id), headers=self.auth, method='GET')
+        try:
+            r = urllib.request.urlopen(req, timeout=60)
+        except urllib.error.HTTPError as e:
+            st = e.code
+            e.close()
+            if st in (404, 410):
+                raise Permanent('그림 편집 실패: 그림을 찾을 수 없습니다(삭제되었거나 이 작업의 그림이 아님)')
+            if st in (405, 501):
+                raise Permanent('그림 편집 실패: 대기열이 그림 받기를 지원하지 않습니다')
+            if st == 413:
+                raise Permanent('그림 편집 실패: 그림 파일이 너무 큽니다')
+            raise Transient('그림 받기 응답 %d' % st)
+        except NET_ERRORS as e:
+            raise Transient('그림 받기 연결 오류: %s' % type(e).__name__)
+        h, n = hashlib.sha256(), 0
+        try:
+            with r:
+                ctype = (r.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+                if ctype not in IMAGE_TYPES:
+                    raise Permanent('그림 편집 실패: 대기열이 PNG·JPEG가 아닌 형식을 보냄')
+                expect = (r.headers.get('X-Content-SHA256') or '').strip().lower()
+                if not SHA_RE.fullmatch(expect):
+                    raise Permanent('그림 편집 실패: 그림 해시 정보가 없습니다')
+                clen = r.headers.get('Content-Length')
+                try:
+                    clen = int(clen) if clen is not None else None
+                except ValueError:
+                    clen = None
+                if clen is not None and clen > max_bytes:
+                    raise Permanent('그림 편집 실패: 그림 파일이 너무 큽니다')
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+                fd = os.open(part, flags, 0o600)
+                with os.fdopen(fd, 'wb') as f:
+                    while True:
+                        if hb is not None and hb.lost.is_set():
+                            raise LeaseLost()
+                        b = r.read(CHUNK)
+                        if not b:
+                            break
+                        n += len(b)
+                        if n > max_bytes:
+                            raise Permanent('그림 편집 실패: 그림 파일이 너무 큽니다')
+                        h.update(b)
+                        f.write(b)
+                if clen is not None and n != clen:
+                    raise Transient('그림 받기 끊김(%d/%d바이트)' % (n, clen))
+        except NET_ERRORS as e:
+            self._rm(part)
+            raise Transient('그림 받기 끊김: %s' % type(e).__name__)
+        except BaseException:
+            self._rm(part)
+            raise
+        try:
+            if h.hexdigest() != expect:
+                raise Permanent('그림 편집 실패: 받은 그림의 해시가 맞지 않습니다')
+            with open(part, 'rb') as f:
+                head = f.read(8)
+            fmt = 'PNG' if head.startswith(ds_spec.PNG_MAGIC) else 'JPEG' if head.startswith(ds_spec.JPEG_MAGIC) else None
+            if fmt is None:
+                raise Permanent('그림 편집 실패: 그림은 PNG, JPEG만 받습니다')
+            if fmt != IMAGE_TYPES[ctype]:
+                raise Permanent('그림 편집 실패: 그림 형식이 알린 형식과 다릅니다')
+            final = os.path.join(inbox, asset_id + ('.png' if fmt == 'PNG' else '.jpg'))
+            os.replace(part, final)
+            try:
+                path = ds_spec.resolve_asset(asset_id, inbox, wd)      # 작업폴더/assets/로 복사 + 머리 정보 검사
+            except ds_spec.SpecError as e:
+                raise Permanent('그림 편집 실패: %s' % e)
+            finally:
+                self._rm(final)
+            if not inside(path, wd):
+                raise Permanent('그림 편집 실패: 그림 경로가 작업 폴더 밖입니다')
+            self.verify_image(path, fmt)
+            self.log('  그림 받음 %s (%d바이트, %s)' % (asset_id, n, fmt))
+            return path
+        finally:
+            self._rm(part)
+
+    @staticmethod
+    def _rm(p):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+    def verify_image(self, path, fmt=None):
+        """Pillow로만 연다(pypdf 금지, PLAN 1절 9). 머리 정보로 화소·긴 변 한도를 먼저 보고, 통과하면 끝까지 디코딩한다"""
+        cfg = ds_config.load()
+        max_px = int(cfg['image_max_pixels'])
+        try:
+            from PIL import Image
+        except ImportError:
+            raise Transient('작업기에 Pillow가 없어 그림 편집을 처리할 수 없습니다')
+        import warnings
+        old = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = max_px
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', Image.DecompressionBombWarning)
+                with Image.open(path, formats=[fmt] if fmt else ['PNG', 'JPEG']) as im:
+                    w, h = im.size
+                    if w * h > max_px or max(w, h) > self.image_max_side:
+                        raise Permanent('그림 편집 실패: 그림 화소 수가 너무 많습니다(%dx%d)' % (w, h))
+                    if getattr(im, 'n_frames', 1) != 1:
+                        raise Permanent('그림 편집 실패: 여러 장짜리 그림은 받지 않습니다')
+                    im.load()
+        except Permanent:
+            raise
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+            raise Permanent('그림 편집 실패: 그림 화소 수가 너무 많습니다')
+        except MemoryError:
+            raise Transient('그림 디코딩 중 메모리 부족')
+        except Exception:
+            raise Permanent('그림 편집 실패: 그림 파일이 깨졌거나 열 수 없습니다')
+        finally:
+            Image.MAX_IMAGE_PIXELS = old
 
     def render(self, job, jid, hb):
         caps = self.render_caps()
         work = tempfile.mkdtemp(prefix='dsw_', dir=self.tmp_dir)
         try:
-            rj = self.build_render_job(job, jid, work)
+            rj = self.build_render_job(job, jid, work, hb)
+            if hb.lost.is_set():
+                raise LeaseLost()
             jp = os.path.join(work, 'job.json')
             with open(jp, 'w', encoding='utf8') as f:
                 json.dump(rj, f, ensure_ascii=False)
@@ -613,7 +795,7 @@ class Worker:
                                      'X-Content-SHA256': sha})
         try:
             with open(pdf, 'rb') as f:
-                st, body = call(self.url('api', 'worker', jid, 'result'), 'PUT', f, headers,
+                st, body = call(self.url('api', 'worker', jid, 'result'), 'PUT', LeaseGuard(f, hb), headers,
                                 timeout=max(60.0, self.lease))
         except NET_ERRORS as e:
             raise Transient('업로드 끊김: %s' % type(e).__name__)
@@ -688,7 +870,9 @@ class Worker:
             loops += 1
             st, body, err = None, b'', None
             try:
-                st, body = call(self.server + '/api/worker/claim', 'POST', b'', self.auth, 30)
+                st, body = call(self.server + '/api/worker/claim', 'POST',
+                                json.dumps({'worker': self.name, 'features': CLAIM_FEATURES}).encode('utf8'),
+                                dict(self.auth, **{'Content-Type': 'application/json'}), 30)
             except NET_ERRORS as e:
                 err = e
             if st == 200:
@@ -730,7 +914,7 @@ class Worker:
         if self.hb_supported is False:
             return
         now = time.monotonic()
-        if now - self._last_idle_hb >= self.hb_sec:
+        if now - self._last_idle_hb >= self.hb_interval():
             self._last_idle_hb = now
             self.heartbeat([])
 

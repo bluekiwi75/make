@@ -32,7 +32,8 @@ def test_autosave_5s_debounce(member, stub):
     assert 4.6 <= s[0][0] - t0 <= 6.5, s[0][0] - t0
     body = s[0][3]
     assert body['doc']['app'] == 'ds-editor' and body['doc']['version'] == 2 and body['doc']['mode'] == 'template'
-    assert body['doc']['product_id'] == '677252W' and body['doc']['canvas'] is None
+    assert body['doc']['product_id'] == '677252W' and body['doc']['canvas'] == {'ds_template': {'source': 'server'}}
+    assert set(body['doc']) == {'app', 'version', 'mode', 'product_id', 'width', 'height', 'canvas', 'edits'}
     assert body['doc']['edits'] == {'texts': [{'name': '텍스트 2', 'text': '첫 변경'}], 'images': []}
     did = pg.evaluate('window.__ds.server().designId')
     assert did in stub.designs and ('design=' + did) in pg.url and 'product=' not in pg.url
@@ -119,6 +120,8 @@ def test_closed_tab_unsaved_change_recovered(member, stub):
     fill_field(pg, '텍스트 2', 'B안')
     pg.wait_for_timeout(300)
     pg.close()
+    time.sleep(1.5)                                       # 닫힐 때 보낸 요청이 도착할 시간
+    assert [x for x in stub.saves() if x[1] == 'PUT']        # 닫힐 때 저장을 시도했음 (실패시킴)
     stub.fail_saves = 0
     assert doc_texts(stub.designs[did]) == {'텍스트 2': 'A안'}
     pg2 = member.page('?design=' + did)

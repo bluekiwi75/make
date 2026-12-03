@@ -60,8 +60,9 @@ def build_templates():
 
 
 class Stub:
-    def __init__(self, api=True):
+    def __init__(self, api=True, upstream=None):
         self.api = api
+        self.upstream = upstream      # 실제 ds_queue.py 포트: /api/me, /api/designs… 는 그쪽으로 넘긴다
         self.log = []                  # (시각, 메서드, 경로, 본문 dict 또는 None)
         self.templates, self.assets = build_templates()
         self.previews = {pid: png_bytes(80, 14, (90, 60, 40)) for pid in self.templates}
@@ -104,6 +105,8 @@ class Stub:
                 if path.startswith('/api/'):
                     if not stub.api:
                         return self.send(404, b'<html>404</html>', 'text/html')
+                    if stub.upstream and not path.startswith('/api/templates/'):
+                        return stub.proxy(self, raw)
                     return stub.route(self, self.command, path, body, raw)
                 # 정적 파일
                 rel = urllib.parse.unquote(path).lstrip('/') or 'index.html'
@@ -132,9 +135,28 @@ class Stub:
     def saves(self):
         return [x for x in self.calls() if x[1] in ('PUT', 'POST') and re.match(r'^/api/designs(/[^/]+)?$', x[2].split('?')[0])]
 
+    def proxy(self, h, raw):
+        import http.client
+        c = http.client.HTTPConnection('127.0.0.1', self.upstream, timeout=30)
+        hd = {k: h.headers[k] for k in ('Cookie', 'X-CSRF-Token', 'Content-Type', 'Accept') if h.headers.get(k)}
+        c.request(h.command, h.path, body=raw if raw else None, headers=hd)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        h.send(r.status, data, r.getheader('Content-Type') or 'application/json')
+
     # ---- 가짜 API (docs/notes/wave2-E.md 계약)
     def now(self):
-        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        return time.time()
+
+    DOC_KEYS = {'app', 'version', 'mode', 'product_id', 'width', 'height', 'canvas', 'edits'}
+
+    def bad_doc(self, doc):
+        """ds_queue.valid_doc(A22)와 같은 큰 규칙: 정해진 키만, canvas는 객체/배열, 템플릿은 product_id 필수"""
+        if not isinstance(doc, dict) or set(doc) - self.DOC_KEYS: return True
+        if doc.get('app') != 'ds-editor' or doc.get('version') != 2 or doc.get('mode') not in ('template', 'free'): return True
+        if doc['mode'] == 'template' and not doc.get('product_id'): return True
+        return not isinstance(doc.get('canvas'), (dict, list))
 
     def route(self, h, m, path, body, raw):
         p = [urllib.parse.unquote(x) for x in path.split('/') if x]
@@ -142,7 +164,7 @@ class Stub:
         if m == 'GET' and len(p) == 4 and p[:2] == ['api', 'templates'] and p[3] == 'preview':
             if p[2] in self.previews: return h.send(200, self.previews[p[2]], 'image/png')
             return h.send(404, {'error': '없음'})
-        if not h.member():
+        if not (h.member() or (self.upstream and 'ds_session=' in h.headers.get('Cookie', ''))):
             return h.send(401, {'error': '로그인이 필요합니다', 'code': 'login_required'})
         if m in ('POST', 'PUT', 'DELETE') and h.headers.get('X-CSRF-Token') != CSRF:
             return h.send(403, {'error': '위조 방지 토큰', 'code': 'csrf'})
@@ -172,53 +194,53 @@ class Stub:
             return h.send(400, {'error': '본문에 data: 주소가 있습니다'})
         with self.lock:
             if m == 'GET' and not p:
-                lst = [{k: d[k] for k in ('id', 'name', 'rev', 'updated_at')} | {'mode': d['doc'].get('mode'), 'product_id': d['doc'].get('product_id')}
-                       for d in sorted(self.designs.values(), key=lambda d: d['updated_at'], reverse=True)]
+                lst = [{k: d[k] for k in ('id', 'name', 'rev', 'updated')} | {'mode': d['doc'].get('mode'), 'product_id': d['doc'].get('product_id')}
+                       for d in sorted(self.designs.values(), key=lambda d: d['updated'], reverse=True)]
                 return h.send(200, {'designs': lst})
             if m == 'POST' and not p:
-                if not isinstance(body, dict) or not isinstance(body.get('doc'), dict):
-                    return h.send(400, {'error': '형식 오류'})
+                if not isinstance(body, dict) or self.bad_doc(body.get('doc')):
+                    return h.send(400, {'error': '디자인 형식 오류', 'code': 'doc'})
                 self.seq += 1
                 did = 'D%016d' % self.seq
-                d = {'id': did, 'name': str(body.get('name') or '새 디자인')[:100], 'rev': 1, 'updated_at': self.now(), 'doc': body['doc'], 'versions': []}
+                d = {'id': did, 'name': str(body.get('name') or '새 디자인')[:100], 'rev': 1, 'updated': self.now(), 'doc': body['doc'], 'versions': []}
                 self.designs[did] = d
-                return h.send(201, {'id': did, 'rev': 1, 'updated_at': d['updated_at']})
+                return h.send(201, {'id': did, 'rev': 1, 'updated': d['updated'], 'name': d['name']})
             d = self.designs.get(p[0]) if p else None
             if not d:
                 return h.send(404, {'error': '없는 디자인'})
             if len(p) == 1 and m == 'GET':
-                return h.send(200, {k: d[k] for k in ('id', 'name', 'rev', 'updated_at', 'doc')})
+                return h.send(200, {k: d[k] for k in ('id', 'name', 'rev', 'updated', 'doc')})
             if len(p) == 1 and m == 'PUT':
-                if not isinstance(body, dict) or ('doc' not in body and 'name' not in body):
-                    return h.send(400, {'error': '형식 오류'})
+                if not isinstance(body, dict) or ('doc' not in body and 'name' not in body) or ('doc' in body and self.bad_doc(body['doc'])):
+                    return h.send(400, {'error': '형식 오류', 'code': 'doc'})
                 if body.get('rev') != d['rev'] and body.get('force') is not True:
-                    return h.send(409, {'error': '다른 곳에서 수정됨', 'code': 'rev_conflict', 'rev': d['rev'], 'updated_at': d['updated_at']})
+                    return h.send(409, {'error': '다른 곳에서 수정됨', 'code': 'conflict', 'rev': d['rev'], 'updated': d['updated']})
                 if 'doc' in body:
-                    d['versions'].append({'v': 'a%d' % (len(d['versions']) + 1), 'kind': 'auto', 'name': None, 'created_at': d['updated_at'], 'doc': d['doc']})
+                    d['versions'].append({'v': len(d['versions']) + 1, 'kind': 'auto', 'name': None, 'created': d['updated'], 'doc': d['doc']})
                     d['doc'] = body['doc']
                 if 'name' in body:
                     d['name'] = str(body['name'])[:100]
                 d['rev'] += 1
-                d['updated_at'] = self.now()
-                return h.send(200, {'id': d['id'], 'rev': d['rev'], 'updated_at': d['updated_at']})
+                d['updated'] = self.now()
+                return h.send(200, {'id': d['id'], 'rev': d['rev'], 'updated': d['updated']})
             if len(p) == 1 and m == 'DELETE':
                 del self.designs[d['id']]
                 return h.send(200, {'ok': True})
             if len(p) == 2 and p[1] == 'versions' and m == 'GET':
-                return h.send(200, {'versions': [{k: v[k] for k in ('v', 'kind', 'name', 'created_at')} for v in reversed(d['versions'])]})
+                return h.send(200, {'versions': [{k: v[k] for k in ('v', 'kind', 'name', 'created')} for v in reversed(d['versions'])]})
             if len(p) == 2 and p[1] == 'versions' and m == 'POST':
                 if sum(1 for v in d['versions'] if v['kind'] == 'named') >= 10:
                     return h.send(400, {'error': '이름 붙인 버전은 10개까지입니다'})
-                v = {'v': 'n%d' % (len(d['versions']) + 1), 'kind': 'named', 'name': str((body or {}).get('name') or '')[:60],
-                     'created_at': self.now(), 'doc': d['doc']}
+                v = {'v': len(d['versions']) + 1, 'kind': 'named', 'name': str((body or {}).get('name') or '')[:60],
+                     'created': self.now(), 'doc': d['doc']}
                 d['versions'].append(v)
                 return h.send(201, {'v': v['v']})
             if len(p) == 4 and p[1] == 'versions' and p[3] == 'restore' and m == 'POST':
-                v = next((x for x in d['versions'] if x['v'] == p[2]), None)
+                v = next((x for x in d['versions'] if str(x['v']) == p[2]), None)
                 if not v: return h.send(404, {'error': '없는 버전'})
-                d['versions'].append({'v': 'a%d' % (len(d['versions']) + 1), 'kind': 'auto', 'name': None, 'created_at': d['updated_at'], 'doc': d['doc']})
-                d['doc'] = v['doc']; d['rev'] += 1; d['updated_at'] = self.now()
-                return h.send(200, {'id': d['id'], 'rev': d['rev'], 'updated_at': d['updated_at']})
+                d['versions'].append({'v': len(d['versions']) + 1, 'kind': 'auto', 'name': None, 'created': d['updated'], 'doc': d['doc']})
+                d['doc'] = v['doc']; d['rev'] += 1; d['updated'] = self.now()
+                return h.send(200, {'id': d['id'], 'rev': d['rev'], 'updated': d['updated']})
         return h.send(404, {'error': '없는 주소'})
 
 

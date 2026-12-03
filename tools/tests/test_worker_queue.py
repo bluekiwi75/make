@@ -70,41 +70,73 @@ def test_worker_process_uploads_and_member_downloads(tmp_path):
         srv.stop()
 
 
-def test_long_render_does_not_loop_forever(tmp_path, monkeypatch):
-    """W1: 렌더(4초) > 점유 제한(2초). 지금 대기열은 점유 연장을 모르므로 작업기가 렌더 제한을 줄이고,
-    재점유될 때마다 시도 횟수를 이어 세어 4번째 시도 뒤 'failed'로 끝낸다(무한 반복 없음)."""
+def _env_for(monkeypatch, srv, tmp_path, **kw):
+    for k in list(os.environ):
+        if k.startswith(('DS_', 'STUB_')) and k not in ('DS_ICC', 'DS_CHROMIUM', 'DS_ALLOW_NO_ICC'):
+            monkeypatch.delenv(k)
+    monkeypatch.setenv('DS_WORKER_TOKEN', srv.keys['DS_WORKER_TOKEN'])
+    monkeypatch.setenv('STUB_RESULT', '1')
+    monkeypatch.setenv('STUB_COUNT', str(tmp_path / 'n'))
+    for k, v in kw.items():
+        monkeypatch.setenv(k, str(v))
+
+
+def test_long_render_kept_alive_by_heartbeat_and_not_duplicated(tmp_path, monkeypatch):
+    """A17: 렌더(4초) > 점유 제한(2초). 대기열의 점유 연장(/api/worker/heartbeat)으로 점유를 지켜
+    다른 작업기에 넘어가지 않고 한 번 렌더로 끝난다. (DS_WORKER_HEARTBEAT_SEC 기본 60초여도 작업기가 점유 제한의 1/3로 줄임)"""
     src = tmp_path / 'a.ai'; src.write_bytes(b'%PDF fake')
     cat = catalog(tmp_path, src)
     stub = write_stub(tmp_path)
     srv = QServer(tmp_path, DS_LEASE_SEC=2)
-    for k in list(os.environ):
-        if k.startswith(('DS_', 'STUB_')):
-            monkeypatch.delenv(k)
-    monkeypatch.setenv('DS_WORKER_TOKEN', srv.keys['DS_WORKER_TOKEN'])
-    monkeypatch.setenv('DS_LEASE_SEC', '2')
-    monkeypatch.setenv('DS_WORKER_RETRY_DELAYS', '0.1,0.1,0.1')
-    monkeypatch.setenv('STUB_MODE', 'sleep:4')
-    monkeypatch.setenv('STUB_RESULT', '1')
-    monkeypatch.setenv('STUB_COUNT', str(tmp_path / 'n'))
+    _env_for(monkeypatch, srv, tmp_path, DS_LEASE_SEC=2, STUB_MODE='sleep:4')
     try:
         m = srv.login()
         jid = m.submit(SPEC).json()['id']
         logs = []
         w = DW.Worker('http://127.0.0.1:%d' % srv.port, str(cat), str(tmp_path / 'out'), render=stub,
                       interval=0.2, log=lambda *a: logs.append(' '.join(map(str, a))))
-        deadline = time.time() + 90
-        while time.time() < deadline:
-            w.run(max_loops=1)
-            st = m.status(jid).json()
-            if st['status'] in ('failed', 'ready', 'hold'):
-                break
-        assert st['status'] == 'failed', (st, logs[-5:])
-        assert '시간 초과' in st.get('error', '') and '4회' in st.get('error', '')
-        assert w.hb_supported is False
-        assert count(tmp_path / 'n') == 4                                   # 렌더는 정확히 4번
-        for _ in range(10):                                                 # 그 뒤로는 아무 일도 없음
-            w.run(max_loops=1)
-        assert count(tmp_path / 'n') == 4 and m.status(jid).json()['status'] == 'failed'
+        import threading
+        t = threading.Thread(target=w.run, kwargs={'once': True})
+        t.start()
+        time.sleep(3)                                                      # 점유 제한(2초)이 지난 렌더 중
+        assert srv.req('POST', '/api/worker/claim', b'', srv.worker()).status == 204   # 다른 작업기가 가져갈 수 없음
+        t.join(60)
+        st = m.status(jid).json()
+        assert st['status'] == 'ready', (st, logs[-5:])
+        assert w.hb_supported is True and count(tmp_path / 'n') == 1          # 렌더는 한 번
+    finally:
+        srv.stop()
+
+
+def test_lost_lease_on_real_queue_stops_without_upload(tmp_path, monkeypatch):
+    """대기열이 lost를 돌려주면(관리자가 작업을 되돌림 등) 렌더를 멈추고 올리지 않는다"""
+    src = tmp_path / 'a.ai'; src.write_bytes(b'%PDF fake')
+    cat = catalog(tmp_path, src)
+    stub = write_stub(tmp_path)
+    srv = QServer(tmp_path)
+    _env_for(monkeypatch, srv, tmp_path, STUB_MODE='sleep:30', DS_WORKER_HEARTBEAT_SEC='0.2')
+    try:
+        m = srv.login()
+        jid = m.submit(SPEC).json()['id']
+        w = DW.Worker('http://127.0.0.1:%d' % srv.port, str(cat), str(tmp_path / 'out'), render=stub,
+                      interval=0.2, log=lambda *a: None)
+        job = json.loads(DW.call('http://127.0.0.1:%d/api/worker/claim' % srv.port, 'POST', b'', srv.worker())[1])
+        assert job['id'] == jid
+        import threading
+        res = []
+        t = threading.Thread(target=lambda: res.append(w.process(job)))
+        t.start()
+        time.sleep(1.5)
+        # 다른 이름의 작업기가 같은 작업을 연장하려 하면 lost (점유는 처음 연장한 작업기 것)
+        r = srv.req('POST', '/api/worker/heartbeat', json.dumps({'worker': 'other', 'jobs': [jid]}).encode(),
+                    srv.worker(**{'Content-Type': 'application/json'}))
+        assert r.status == 200 and r.json()['lost'] == [jid]
+        srv.req('POST', '/api/worker/%s/fail' % jid, b'{"error":"admin"}', srv.worker(**{'Content-Type': 'application/json'}))
+        t0 = time.time()
+        t.join(20)
+        assert res == ['lost'] and time.time() - t0 < 10                    # 30초 렌더를 기다리지 않고 멈춤
+        assert count(tmp_path / 'n') == 1 and not list((tmp_path / 'out').glob('*/*/%s/print.pdf' % jid))
+        assert m.status(jid).json()['status'] == 'failed'
     finally:
         srv.stop()
 

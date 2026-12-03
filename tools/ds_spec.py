@@ -328,6 +328,8 @@ def check_image_file(path, cfg=None, inside=None):
             w, h = im.size
     except SpecError:
         raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise SpecError('그림 화소 수가 너무 많습니다')       # 머리만 읽고 거부(화소를 풀기 전)
     except Exception:
         raise SpecError('그림 파일을 열 수 없습니다')
     if w * h > cfg['image_max_pixels']:
