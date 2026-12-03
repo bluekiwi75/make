@@ -1,0 +1,6 @@
+{
+  "job_id": "J20261203-000001",
+  "source": {"type": "ai", "path": "/원본폴더/677252W.ai"},
+  "edits": {"texts": [{"name": "텍스트 2", "text": "차 한잔의 여유"}, {"name": "텍스트 3", "text": "TEA HOUSE"}]},
+  "print": {"bleed_mm": 0, "max_tac": 300, "min_ppi": 250, "icc": null}
+}

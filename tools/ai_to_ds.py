@@ -124,21 +124,23 @@ def convert(src, S=4.0):
     # 텍스트
     segs = text_segments(PdfReader(src).pages[0])
     chars = pg.chars; pos = 0; runs = []
-    for s in segs:
+    for si, s in enumerate(segs):
         cs = chars[pos:pos + s['n']]; pos += s['n']
         if not cs: continue
         run = {'text': ''.join(c['text'] for c in cs), 'x': cs[0]['x0'], 'x1': cs[-1]['x1'], 'top': cs[0]['top'],
-               'size': s['size'], 'fill': s['fill'], 'jump': s['jump']}
+               'size': s['size'], 'fill': s['fill'], 'jump': s['jump'], 'segs': [si],
+               'font': cs[0]['fontname'].split('+')[-1], 'ox': cs[0]['matrix'][4], 'oy': cs[0]['matrix'][5]}
         if runs and run['fill'] == runs[-1]['fill'] and abs(run['size'] - runs[-1]['size']) < .01 \
                 and abs(run['top'] - runs[-1]['top']) < .5 and run['jump'] < 2:
-            runs[-1]['text'] += run['text']; runs[-1]['x1'] = run['x1']
+            runs[-1]['text'] += run['text']; runs[-1]['x1'] = run['x1']; runs[-1]['segs'] += run['segs']
         else: runs.append(run)
     for i, r in enumerate(runs):
         x, y = P(r['x'], r['top'])
         layers.append({'kind': 'text', 'name': '텍스트 %d' % (i + 1), 'text': r['text'].strip(),
                        'x': x, 'y': y, 'w': round((r['x1'] - r['x']) * S, 2), 'size': round(r['size'] * S, 2),
-                       'fill': cmyk_hex(r['fill'])})
-    info = {'paths': sum(len(l['paths']) for l in layers if l['kind'] == 'group'),
+                       'fill': cmyk_hex(r['fill']), 'cmyk': list(r['fill']), 'segs': r['segs'], 'font': r['font'],
+                       'ox': round(r['ox'], 3), 'oy': round(r['oy'], 3), 'size_pt': round(r['size'], 3), 'w_pt': round(r['x1'] - r['x'], 3)})
+    info = {'segs': len(segs), 'paths': sum(len(l['paths']) for l in layers if l['kind'] == 'group'),
             'texts': sum(1 for l in layers if l['kind'] == 'text'),
             'rasters': len(pg.images), 'page_pt': [float(pg.width), float(pg.height)],
             'area_pt': [round(X0, 2), round(T0, 2), round(X1, 2), round(B1, 2)],
