@@ -6,7 +6,7 @@ import pytest
 
 import ds_config
 import render_job
-from conftest import ai_job, needs_render, pdf_fonts_of, pdf_page, raster_cmyk, run_render
+from conftest import ai_job, needs_poppler, needs_render, pdf_fonts_of, pdf_page, raster_cmyk, run_render
 
 DPI = 360            # 여백 14.2pt(0.1pt 격자에 맞춘 5mm) = 71화소로 딱 떨어진다
 S = 71
@@ -53,6 +53,7 @@ def test_marks_page_boxes_and_untouched_trim_bleed(fx, tmp_path):
     assert k[-S:, 140:1100].sum() > 200
 
 
+@needs_poppler
 def test_marks_overlay_spec(tmp_path):
     """재단선 굵기 0.25pt, 색 K100, 글자 6pt, 재단선은 도련 바깥(도련+간격)에서 시작"""
     cfg = ds_config.load({})
