@@ -1,10 +1,10 @@
 """편집기 <-> 실제 대기열 서버(tools/ds_queue.py, A22 디자인 API) 통합 시험.
 편집기 정적 파일과 템플릿(가짜, A24 서버 API는 아직 없음)은 test_editor_stub이 주고, /api/me·/api/designs는 실제 ds_queue.py로 넘긴다."""
-import json, os, re, sys
+import hashlib, json, os, re, sys, time
 
 import pytest
 
-from test_editor_stub import Ctx, Stub, browser, fill_field, status, wait_state, png_bytes, shot, CSRF  # noqa: F401
+from test_editor_stub import Ctx, Stub, browser, fill_field, status, wait_state, png_bytes, shot, CSRF, preview_ready  # noqa: F401
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -40,6 +40,28 @@ def start_queue(tmp_path, **env):
         print('작업 사본 ds_queue.py가 시작되지 않아 HEAD 판으로 시험:', str(e).splitlines()[-1][:120])
         ql.QUEUE = src / 'ds_queue.py'
         return ql.QServer(tmp_path, **env)
+
+
+def fulfill_preview(q, overlaps=(), blocking=(), png=None):
+    """작업기 대신 미리보기 1건 처리(wave5-R 계약: claim features preview -> preview_meta -> PUT preview)"""
+    hd = q.worker(**{'Content-Type': 'application/json'})
+    job = None
+    for _ in range(50):
+        r = q.req('POST', '/api/worker/claim', json.dumps({'worker': 'editor-test', 'features': ['preview']}).encode(), hd)
+        if r.status == 200:
+            job = r.json(); break
+        assert r.status == 204, (r.status, r.body)
+        time.sleep(0.1)
+    assert job and job['kind'] == 'preview', job
+    png = png or png_bytes(600, 100, (235, 235, 230))
+    sha = hashlib.sha256(png).hexdigest()
+    meta = {'sha256': sha, 'spec_sha256': job['spec_sha256'], 'png_w': 600, 'png_h': 100, 'overlaps': list(overlaps),
+            'blocking': list(blocking), 'warnings': []}
+    r = q.req('POST', '/api/worker/%s/preview_meta' % job['id'], json.dumps(meta, ensure_ascii=False).encode(), hd)
+    assert r.status == 200, (r.status, r.body)
+    r = q.req('PUT', '/api/worker/%s/preview' % job['id'], png, q.worker(**{'Content-Type': 'image/png', 'X-Content-SHA256': sha}))
+    assert r.status == 200, (r.status, r.body)
+    return job
 
 
 @pytest.fixture
@@ -180,7 +202,7 @@ def test_real_upload_issue_download(browser, tmp_path):
         doc = m.jreq('GET', '/api/designs/' + did).json()['doc']                   # 발급 전에 저장됨, data: 없음
         assert doc['edits']['images'] == [{'name': 'Layer 4', 'asset_id': aid}] and 'data:' not in json.dumps(doc)
         assert '이번 달 남은 발급' in pg.inner_text('#iss-quota')                    # 실제 /api/me의 quota
-        pg.check('#iss-agree'); pg.click('#iss-submit')
+        pg.check('#iss-agree'); preview_ready(pg, serve=lambda: fulfill_preview(q)); pg.click('#iss-submit')
         pg.wait_for_function("document.getElementById('job-state').textContent.startsWith('대기 중')", timeout=8000)
         assert '앞에 0건' in pg.inner_text('#job-state')
         jid = pg.inner_text('#job-id')
@@ -249,20 +271,20 @@ def test_real_issue_rejections(browser, tmp_path):
         fill_field(pg, 'dream', 'ONE')
         open_issue(pg)
         assert '남은 발급 2건' in pg.inner_text('#iss-quota')
-        pg.check('#iss-agree'); pg.click('#iss-submit')
+        pg.check('#iss-agree'); preview_ready(pg, serve=lambda: fulfill_preview(q)); pg.click('#iss-submit')
         pg.wait_for_function("document.getElementById('job-state').textContent.startsWith('대기 중')", timeout=8000)
         first = pg.inner_text('#job-id')
         pg.click('#iss-close')
         # 같은 내용 다시 -> 실제 서버가 200 duplicate -> 기존 작업
         open_issue(pg)
         assert '남은 발급 1건' in pg.inner_text('#iss-quota')
-        pg.check('#iss-agree'); pg.click('#iss-submit')
+        pg.check('#iss-agree'); preview_ready(pg, serve=lambda: fulfill_preview(q)); pg.click('#iss-submit')
         pg.wait_for_function("document.getElementById('job-note').textContent.includes('이미 요청한 작업')", timeout=8000)
         assert pg.inner_text('#job-id') == first
         pg.click('#iss-close')
         # 창을 연 뒤(남은 1건) 다른 곳에서 한 건을 더 접수 -> 편집기 요청은 실제 429 month_limit + Retry-After
         fill_field(pg, 'dream', 'TWO')
-        open_issue(pg); pg.check('#iss-agree')
+        open_issue(pg); pg.check('#iss-agree'); preview_ready(pg, serve=lambda: fulfill_preview(q))
         assert '남은 발급 1건' in pg.inner_text('#iss-quota') and pg.is_enabled('#iss-submit')
         other = {'spec_version': 1, 'product_id': PID, 'edits': {'texts': [{'name': 'dream', 'text': 'OTHER'}]}}
         assert m.jreq('POST', '/api/jobs', other).status == 201

@@ -95,6 +95,15 @@ class Stub:
         self.legacy_me = False        # True면 /api/me에 rights·limits·image_edits가 없는 옛 서버
         self.poll_after = 0.25        # 진행 중 작업의 poll_after_sec (None이면 키를 넣지 않음)
         self.asset_fail = None        # (code, body): 다음 그림 업로드를 이 응답으로
+        # wave6 A40 인쇄 결과 미리보기 흉내(계약: POST /api/previews, GET /api/previews/<id>[/png], POST /api/jobs의 preview_id·ack_overlaps)
+        self.preview_api = True       # False면 /api/previews가 404(미리보기 없는 옛 서버)
+        self.pvs = {}                 # id -> {'spec', 'script', 'i', 'result'}
+        self.preview_script = None    # 새 미리보기의 상태 순서(없으면 PV_SCRIPT)
+        self.preview_result = None    # ready일 때 덧붙일 {'overlaps','blocking','warnings'} (없으면 겹침 없음)
+        self.preview_replies = []     # POST /api/previews 응답을 차례로 덮어씀: (code, body, headers)
+        self.preview_png = png_bytes(600, 100, (240, 240, 235))
+        self.preview_png_fail = False # True면 PNG 요청을 404로
+        self.require_preview = False  # True면 preview_id 없는 발급을 400 preview_required
         stub = self
 
         class H(BaseHTTPRequestHandler):
@@ -210,6 +219,8 @@ class Stub:
             return self.assets_api(h, m, p[2:], raw)
         if p[:2] == ['api', 'jobs']:
             return self.jobs_api(h, m, p[2:], body)
+        if p[:2] == ['api', 'previews'] and self.preview_api:
+            return self.previews_api(h, m, p[2:], body)
         if p == ['api', 'notifications'] and m == 'GET':
             return h.send(200, {'items': [], 'unseen': 0})
         if p[:2] == ['api', 'templates'] and m == 'GET':
@@ -422,8 +433,70 @@ class Stub:
             self.jobs[jid] = {'spec': spec, 'script': list(script or self.DEFAULT_SCRIPT), 'i': i, 'reissue': 0,
                               'created': created if created is not None else self.now()}
 
+    # ---- A40 미리보기 (작업 지시의 계약. 실제 ds_queue.py 구현 전)
+    PV_SCRIPT = [('queued', {}), ('rendering', {}), ('ready', {})]
+
+    @staticmethod
+    def pv_key(spec):
+        spec = spec if isinstance(spec, dict) else {}
+        return json.dumps([spec.get(k) for k in ('product_id', 'size', 'edits', 'print')], sort_keys=True, ensure_ascii=False)
+
+    def previews_api(self, h, m, p, body):
+        if m == 'POST' and not p:
+            if self.preview_replies:
+                code, b, hdrs = self.preview_replies.pop(0)
+                if code in (200, 201, 202) and isinstance(b, dict) and b.get('id') and b['id'] not in self.pvs:
+                    self.pvs[b['id']] = {'spec': body, 'script': list(self.preview_script or self.PV_SCRIPT), 'i': 0, 'result': self.preview_result}
+                return h.send(code, b, headers=hdrs)
+            if not isinstance(body, dict) or not body.get('product_id') or set(body) - {'spec_version', 'product_id', 'design_id', 'size', 'edits', 'print', 'terms_version'}:
+                return h.send(400, {'error': '형식 오류', 'code': 'spec_invalid'})
+            with self.lock:
+                self.seq += 1
+                pid = 'PV-20261203-%012X' % (0xB0000 + self.seq)
+                self.pvs[pid] = {'spec': body, 'script': list(self.preview_script or self.PV_SCRIPT), 'i': 0, 'result': self.preview_result}
+            return h.send(202, {'id': pid, 'status': 'queued'})
+        v = self.pvs.get(p[0]) if p else None
+        if not v:
+            return h.send(404, {'error': '미리보기를 찾을 수 없습니다', 'code': 'not_found'})
+        if m == 'GET' and len(p) == 1:
+            st, extra = v['script'][min(v['i'], len(v['script']) - 1)]
+            v['i'] += 1
+            out = {'id': p[0], 'status': st, 'overlaps': [], 'blocking': False, 'warnings': [], 'png_url': None,
+                   'poll_after_sec': 0.2, 'expires': None}
+            if st == 'ready':
+                out.update(v['result'] or {})
+                out.update(png_url='/api/previews/%s/png' % p[0], poll_after_sec=None, expires='2099-12-31 23:59:59')
+            if st == 'failed':
+                out['poll_after_sec'] = None
+            out.update(extra)
+            return h.send(200, out)
+        if m == 'GET' and len(p) == 2 and p[1] == 'png':
+            st = v['script'][min(max(v['i'] - 1, 0), len(v['script']) - 1)][0]
+            if st != 'ready' or self.preview_png_fail:
+                return h.send(404, {'error': '그림이 없습니다'})
+            return h.send(200, self.preview_png, 'image/png')
+        return h.send(404, {'error': '없는 주소'})
+
+    def check_preview(self, body):
+        """발급 접수의 미리보기 확인(계약): preview_id가 있으면 같은 내용이어야 하고, blocking 겹침은 ack_overlaps:true 필요"""
+        pid = body.get('preview_id')
+        if pid is None:
+            return (400, {'error': '미리보기를 먼저 확인해 주세요', 'code': 'preview_required'}) if self.require_preview else None
+        v = self.pvs.get(pid)
+        if not v:
+            return (404, {'error': '미리보기를 찾을 수 없습니다', 'code': 'preview_not_found'})
+        if self.pv_key(v['spec']) != self.pv_key(body):
+            return (400, {'error': '미리보기와 편집 내용이 다릅니다', 'code': 'preview_mismatch'})
+        if (v['result'] or {}).get('blocking') and body.get('ack_overlaps') is not True:
+            return (400, {'error': '겹침 확인이 필요합니다', 'code': 'overlap_unconfirmed'})
+        return None
+
     def jobs_api(self, h, m, p, body):
         if m == 'POST' and not p:
+            if isinstance(body, dict) and not self.job_replies:
+                bad = self.check_preview(body)
+                if bad:
+                    return h.send(*bad)
             if self.job_replies:
                 code, b, hdrs = self.job_replies.pop(0)
                 if code in (200, 201) and isinstance(b, dict) and b.get('id') and b['id'] not in self.jobs:
@@ -555,6 +628,25 @@ def field_msg(pg, name):
 
 def status(pg):
     return pg.get_attribute('#save-status', 'data-state')
+
+
+def preview_ready(pg, ack_overlap=None, timeout=10000, serve=None):
+    """발급 창에서 "인쇄 결과 미리보기" -> 완료(또는 서버 미지원)까지 기다린 뒤 확인란 체크(②, 겹침이 있으면 ①).
+    serve: 실서버 시험에서 미리보기를 대신 처리할 함수(요청이 대기 중이 되면 한 번 부름)"""
+    if pg.get_attribute('#iss-pv', 'data-state') not in ('unsupported', 'notallowed'):
+        pg.click('#pv-start')
+    if serve:
+        pg.wait_for_function("document.getElementById('iss-pv').dataset.state !== 'requesting'", timeout=timeout)
+        if pg.get_attribute('#iss-pv', 'data-state') == 'waiting':
+            serve()
+    pg.wait_for_function("['ready', 'unsupported', 'notallowed', 'failed', 'timeout', 'limited'].includes(document.getElementById('iss-pv').dataset.state)",
+                         timeout=timeout)
+    st = pg.get_attribute('#iss-pv', 'data-state')
+    assert st in ('ready', 'unsupported', 'notallowed'), (st, pg.inner_text('#pv-status'))
+    if pg.is_visible('#pv-ack-overlap-row') and ack_overlap is not False:
+        pg.check('#pv-ack-overlap')
+    pg.check('#pv-ack-color')
+    return st
 
 
 def wait_state(pg, st, timeout=15000):

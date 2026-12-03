@@ -35,6 +35,11 @@ API (회원 쓰기 요청은 쿠키 + X-CSRF-Token 헤더. /d/ 화면의 폼은 
   GET|PUT|DELETE /api/designs/<id>        PUT {"rev","doc","name","force"} -> rev 다르면 409 {"rev","updated"}
   GET|POST /api/designs/<id>/versions     자동 저장 사본·이름 붙인 버전 목록 / 이름 붙여 남기기 {"name"}
   GET|DELETE /api/designs/<id>/versions/<v>,  POST /api/designs/<id>/versions/<v>/restore
+  POST /api/previews              회원(DS_PREVIEW_TIERS): 편집 명세 -> 202 {"id","status":"queued"} / 같은 명세 진행 중·준비됨 200 {"reused":true}
+                                  발급 한도와 따로: 회원·IP 분당, 동시 DS_PREVIEW_MAX_ACTIVE, 하루 DS_PREVIEW_DAY_MAX (A40, D30)
+  GET  /api/previews/<id>         회원(본인): 상태, 준비되면 png_url·overlaps·blocking·warnings·fields·trim_px·expires
+  GET  /api/previews/<id>/png     회원(본인): 미리보기 PNG (DS_PREVIEW_TTL_SEC 동안만)
+                                  POST /api/jobs에 preview_id·ack_preview·ack_overlaps(선택). 겹침·넘침이 있는 미리보기면 ack_overlaps:true 없이는 400
   GET  /api/notifications         회원: 사이트 안 알림(내 작업함) 최근 50건 {"items":[{id,kind,job_id,issue_id,title,created,seen}],"unseen"}
   POST /api/notifications/seen    회원: {"upto": 알림 번호} 까지 읽음 표시
   POST /api/worker/claim          작업기: 대기 작업 1건 점유 (Authorization: Bearer 토큰). 재발급이면 "kind":"reissue"
@@ -44,6 +49,8 @@ API (회원 쓰기 요청은 쿠키 + X-CSRF-Token 헤더. /d/ 화면의 폼은 
   POST /api/worker/<id>/meta      작업기: 결과 메타(JSON). 업로드 앞뒤 어느 쪽이든 가능
   PUT  /api/worker/<id>/result    작업기: 결과 PDF 업로드 (Content-Length 필수, X-Content-SHA256 권장, 옛 X-Meta도 받음)
   POST /api/worker/<id>/fail      작업기: 실패 보고 {"error","hold"}
+  POST /api/worker/<PV-…>/preview_meta, PUT /api/worker/<PV-…>/preview   작업기: 미리보기 정보·PNG (features에 "preview"를 알린 작업기에게
+                                  claim이 "kind":"preview"를 발급보다 먼저 줌. 계약 docs/notes/wave5-R.md)
   GET  /api/worker/assets/<id>    작업기: 처리 중인 작업이 쓰는 회원 그림(인쇄용 사본). X-Content-SHA256 헤더
   GET  /api/templates/<상품>       회원: 편집기 템플릿 JSON (A24, wave2-E 계약). 하루 서로 다른 템플릿 DS_TEMPLATE_DAY_MAX개
   GET  /api/templates/<상품>/assets/<파일>   회원(그 템플릿을 연 회원): 레이어 그림
@@ -103,7 +110,9 @@ TPL_PID_RE = PRODUCT_RE                                       # 템플릿 상품
 LAYERS_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}\Z', re.A)
 TPL_FILE_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}\.(?:png|jpe?g)\Z', re.A)
 TERMS_RE = re.compile(r'^[0-9A-Za-z._-]{1,20}\Z', re.A)        # 약관·권리 확인 문구 판 (ds_spec.TERMS_RE와 같음)
-CLAIM_FEATURES = {'reissue_req'}                             # 작업기가 claim 본문 features로 요청해야 응답에 넣는 항목
+CLAIM_FEATURES = {'reissue_req', 'preview'}                  # 작업기가 claim 본문 features로 알리는 항목(재발급 요청 번호, 미리보기 작업)
+PV_ID_RE = re.compile(r'^PV-\d{8}-[0-9A-F]{12}\Z', re.A)          # 미리보기 번호(A40). 작업 번호(ID_RE)와 겹치지 않는다
+OVERLAP_REASONS = ('overflow', 'overlap', 'safe_margin', 'missing_glyph', 'unsupported')   # render_job --preview의 칸 문제 사유
 PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
 JPEG_MAGIC = b'\xff\xd8\xff'
 
@@ -357,7 +366,18 @@ def public_config():
     """GET /api/config (로그인 없이). 비밀값·회원 정보 없음."""
     return {'image_edits': bool(CFG['image_edits']), 'limits': public_limits(), 'poll': poll_info(),
             'rights': {'required': bool(CFG['require_rights_ack']), 'terms_version': CFG['rights_terms_version'] or None},
-            'terms_required': bool(CFG['terms_required'])}
+            'terms_required': bool(CFG['terms_required']), 'preview': preview_info()}
+
+
+def preview_info():
+    """미리보기(A40) 공개 설정: 쓸 수 있는 등급, 하루 한도, PNG 보관 초, 발급에 미리보기가 꼭 필요한지"""
+    return {'enabled': _ds_spec is not None and CFG.get('render_cfg') is not None, 'tiers': list(CFG['preview_tiers']),
+            'day_max': CFG['preview_day_max'], 'ttl_sec': CFG['preview_ttl'], 'max_active': CFG['preview_max_active'],
+            'required': bool(CFG['preview_required'])}
+
+
+def preview_day_used(con, sub, now):
+    return con.execute('SELECT COUNT(*) FROM previews WHERE user=? AND created>=?', (sub, period_starts(now)[0])).fetchone()[0]
 
 
 def poll_after(status, ahead=0):
@@ -436,7 +456,9 @@ def q(fn):
 JOB_NEW_COLS = [('spec_hash', 'TEXT'), ('tier', 'TEXT'), ('issued', 'REAL'), ('reissue', 'INTEGER DEFAULT 0'),
                 ('reissue_pending', 'INTEGER DEFAULT 0'), ('compacted', 'INTEGER DEFAULT 0'),
                 # 작업기 쪽 변경(wave2-W): 점유 횟수(상한 넘으면 실패), 재발급 요청 일련번호, 관리자 재처리 횟수, 점유한 작업기 이름
-                ('claims', 'INTEGER DEFAULT 0'), ('reissue_req', 'INTEGER DEFAULT 0'), ('requeues', 'INTEGER DEFAULT 0'), ('worker', 'TEXT')]
+                ('claims', 'INTEGER DEFAULT 0'), ('reissue_req', 'INTEGER DEFAULT 0'), ('requeues', 'INTEGER DEFAULT 0'), ('worker', 'TEXT'),
+                # A40(D30): ds_spec.spec_hash(결과에 영향을 주는 항목만), 발급 전에 본 미리보기 번호, 회원 체크 두 개(인쇄될 모습·겹침 확인)
+                ('spec_sha256', 'TEXT'), ('preview_id', 'TEXT'), ('ack_preview', 'INTEGER'), ('ack_overlaps', 'INTEGER')]
 
 
 def init_db():
@@ -477,6 +499,12 @@ def init_db():
     con.execute('CREATE TABLE IF NOT EXISTS admin_audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, who TEXT, action TEXT, target TEXT, ip TEXT)')
     # 그림 권리 확인(D20): 회원 번호, 확인한 문구 판, 처음 확인한 시각만. 그림 내용·파일 이름은 남기지 않는다
     con.execute('CREATE TABLE IF NOT EXISTS rights_ack(sub TEXT, terms_version TEXT, ts REAL, PRIMARY KEY(sub, terms_version))')
+    # 인쇄 결과 미리보기(A40, D30): 발급 한도와 따로. PNG는 짧게(DS_PREVIEW_TTL_SEC), 기록은 DS_PREVIEW_KEEP_SEC 뒤 삭제
+    con.execute("""CREATE TABLE IF NOT EXISTS previews(
+        id TEXT PRIMARY KEY, user TEXT, product_id TEXT, spec TEXT, spec_sha256 TEXT, status TEXT, created REAL, claimed REAL,
+        claims INTEGER DEFAULT 0, worker TEXT, finished REAL, expires REAL, file TEXT, png_sha256 TEXT, meta TEXT, error TEXT)""")
+    con.execute('CREATE INDEX IF NOT EXISTS previews_status ON previews(status, created)')
+    con.execute('CREATE INDEX IF NOT EXISTS previews_user ON previews(user, created)')
     ds_notify.init_schema(con)
     con.commit(); con.close()
 
@@ -487,6 +515,10 @@ def files_dir():
 
 def assets_root():
     return os.path.join(CFG['data'], 'assets')
+
+
+def previews_dir():
+    return os.path.join(CFG['data'], 'previews')
 
 
 def member_dir(sub):
@@ -646,13 +678,38 @@ def expire_sweep(now=None):
         con.execute('DELETE FROM admin_audit WHERE ts<?', (now - CFG['record_keep_days'] * 86400,))
         con.execute('DELETE FROM rights_ack WHERE ts<?', (now - CFG['record_keep_days'] * 86400,))
         con.execute('DELETE FROM template_views WHERE day<?', (now - 3 * 86400,))
-        return files, [p for a in gone for p in (a['print_path'], a['preview_path'])]
-    files, asset_files = q(run)
+        return files, [p for a in gone for p in (a['print_path'], a['preview_path'])], preview_sweep(con, now)
+    files, asset_files, pv_files = q(run)
     for fp in files:   # 파일 삭제는 잠금 밖에서
         remove_file(fp)
     for fp in asset_files:
         remove_under(assets_root(), fp)
+    for fp in pv_files:
+        remove_under(previews_dir(), fp)
     RATE.prune()
+
+
+def preview_sweep(con, now):
+    """미리보기(A40): 보관 시간이 지난 PNG 삭제(상태 expired, 기록은 남김), 점유가 풀린 것은 다시 대기,
+    오래 기다린 것은 실패(회원이 화면에서 기다리므로 DS_PREVIEW_QUEUE_SEC까지만), 기록 보관 시간이 지난 행 삭제.
+    하루 건수(DS_PREVIEW_DAY_MAX)를 세야 하므로 오늘 만든 행은 지우지 않는다. -> 지울 파일 목록"""
+    files = []
+    for r in con.execute("SELECT id,file FROM previews WHERE status='ready' AND expires<?", (now,)).fetchall():
+        con.execute("UPDATE previews SET status='expired', file=NULL WHERE id=?", (r['id'],))
+        files.append(r['file'])
+    old = now - CFG['preview_queue_sec']
+    con.execute("UPDATE previews SET status='queued', claimed=NULL, worker=NULL WHERE status='rendering' AND claimed<? AND created>=?",
+                (now - CFG['lease'], old))
+    con.execute("UPDATE previews SET status='failed', claimed=NULL, finished=?, error=? WHERE (status='queued' AND created<?) "
+                "OR (status='rendering' AND claimed<?)", (now, PREVIEW_TIMEOUT_MSG, old, now - CFG['lease']))
+    day0 = period_starts(now)[0]
+    for r in con.execute('SELECT id,file FROM previews WHERE created<? AND created<? LIMIT 1000', (now - CFG['preview_keep_sec'], day0)).fetchall():
+        con.execute('DELETE FROM previews WHERE id=?', (r['id'],))
+        files.append(r['file'])
+    return [f for f in files if f]
+
+
+PREVIEW_TIMEOUT_MSG = '미리보기를 만드는 데 시간이 너무 걸려 멈췄습니다. 잠시 뒤 다시 요청해 주세요'
 
 
 def sweeper():
@@ -726,6 +783,8 @@ def valid_spec(d):
         item = cat.get(pid)
         if not isinstance(item, dict):
             return '없는 상품입니다'
+        if item.get('template') == 'pending' and (texts or imgs):
+            return '편집을 준비 중인 상품입니다(편집 칸 없음)'     # D31: 승인 전 템플릿은 편집 칸이 닫혀 있다
         editable = item.get('editable') or {}
         allowed = editable.get('texts')
         if isinstance(allowed, list) and any(t['name'] not in allowed for t in texts):
@@ -737,13 +796,19 @@ def valid_spec(d):
 
 
 def render_range_error(d):
+    """valid_spec을 통과한 명세를 렌더·작업기가 쓰는 규칙(ds_spec.validate + check_page_limit)으로 다시 본다. -> 오류 문장 또는 None"""
+    return range_check(d)[1]
+
+
+def range_check(d):
     """valid_spec을 통과한 명세를 렌더·작업기가 쓰는 규칙(ds_spec.validate + check_page_limit)으로 다시 본다.
     대기열에서 받고 작업기·렌더에서 실패하는 일이 없도록 도련(0~bleed_max_mm), 크기(원본의 10%~2000%, 긴 변),
     PDF 한 페이지 한도(page_max_mm, 도련·재단선 여백 포함), 디자인 번호·약관 판 형식을 같은 값으로 확인한다.
-    공개 카탈로그가 없으면 이름 목록은 이 명세의 이름으로 두고(검사 생략) 나머지 규칙만 본다. -> 오류 문장 또는 None"""
+    공개 카탈로그가 없으면 이름 목록은 이 명세의 이름으로 두고(검사 생략) 나머지 규칙만 본다.
+    -> (정규화된 명세 또는 None, 오류 문장 또는 None). ds_spec·ds_config가 없는 서버면 (None, None)"""
     dc = CFG.get('render_cfg')
     if _ds_spec is None or dc is None:
-        return None
+        return None, None
     pid = d['product_id']
     cat = CFG.get('catalog')
     if cat is None:
@@ -760,10 +825,103 @@ def render_range_error(d):
             if norm['size']['w_mm'] + extra > dc['page_max_mm'] + 1e-6:
                 raise _ds_spec.SpecError('PDF 한 페이지로 만들 수 있는 크기(%.0fmm)를 넘습니다' % dc['page_max_mm'])
     except _ds_spec.SpecError as e:
-        return str(e)[:200]
+        return None, str(e)[:200]
     except Exception:
-        return '명세 형식 오류'
+        return None, '명세 형식 오류'
+    return norm, None
+
+
+def spec_sha256(norm):
+    """작업기와 같은 함수(ds_spec.spec_hash: 결과에 영향을 주는 항목만, 키 정렬 JSON의 SHA-256). 미리보기와 발급이 같은 편집인지 비교(D30)"""
+    if norm is None or _ds_spec is None:
+        return None
+    return _ds_spec.spec_hash(norm)
+
+
+# ---------------------------------------------------------------- 미리보기 정보 (A40, docs/notes/wave5-R.md 계약)
+
+def _clean_str(v, n):
+    """작업기가 보낸 문장을 회원 화면에 보낼 수 있게: 문자열만, 제어 문자 없앰, 길이 제한"""
+    if v is None:
+        return None
+    return ''.join(ch for ch in str(v) if ord(ch) >= 32 and not 0x7f <= ord(ch) <= 0x9f)[:n]
+
+
+def _clean_box(v):
+    if isinstance(v, list) and len(v) == 4 and all(is_num(x) and abs(x) < 1e7 for x in v):
+        return [round(float(x), 2) for x in v]
     return None
+
+
+def _clean_pair(v):
+    if isinstance(v, list) and len(v) == 2 and all(is_num(x) and 0 <= x < 1e6 for x in v):
+        return [round(float(x), 3) for x in v]
+    return None
+
+
+def clean_preview_meta(d, want_spec):
+    """작업기의 미리보기 정보 -> 저장할 dict(알려진 항목만, 형식 정리). 해시가 틀리면 HTTPErr 400.
+    회원에게 그대로 보내므로 로컬 경로가 들어갈 수 있는 자유 항목은 받지 않는다(작업기도 public_error로 지움)."""
+    sha = d.get('sha256')
+    if not isinstance(sha, str) or not SHA_RE.match(sha):
+        raise HTTPErr(400, 'sha256 형식 오류')
+    if d.get('spec_sha256') != want_spec:
+        raise HTTPErr(400, '명세 해시가 대기열과 다릅니다', code='spec_mismatch')
+    out = {'sha256': sha, 'spec_sha256': want_spec}
+    for k in ('png_w', 'png_h'):
+        v = d.get(k)
+        out[k] = int(v) if is_num(v) and 0 < v <= 100000 else None
+    for k in ('dpi', 'seconds'):
+        v = d.get(k)
+        out[k] = round(float(v), 3) if is_num(v) and 0 <= v < 1e6 else None
+    out['page_mm'], out['out_trim_mm'] = _clean_pair(d.get('page_mm')), _clean_pair(d.get('out_trim_mm'))
+    out['trim_px'] = _clean_box(d.get('trim_px'))
+    fields = {}
+    if isinstance(d.get('fields'), dict):
+        for name, f in list(d['fields'].items())[:200]:
+            if isinstance(name, str) and isinstance(f, dict):
+                fields[_clean_str(name, MAX_NAME)] = {'box_px': _clean_box(f.get('box_px')), 'box_mm': _clean_box(f.get('box_mm'))}
+    out['fields'] = fields
+    ovs = []
+    for o in (d.get('overlaps') if isinstance(d.get('overlaps'), list) else [])[:50]:
+        if not isinstance(o, dict):
+            continue
+        reason = o.get('reason') if o.get('reason') in OVERLAP_REASONS else 'other'
+        x = {'name': _clean_str(o.get('name'), MAX_NAME), 'reason': reason, 'detail': _clean_str(o.get('detail') or '', 300),
+             'box_px': _clean_box(o.get('box_px')), 'box_mm': _clean_box(o.get('box_mm'))}
+        if o.get('other') is not None:
+            x.update(other=_clean_str(o['other'], MAX_NAME), other_box_px=_clean_box(o.get('other_box_px')),
+                     other_box_mm=_clean_box(o.get('other_box_mm')))
+        if is_num(o.get('pct')):
+            x['pct'] = round(float(o['pct']), 1)
+        ovs.append(x)
+    out['overlaps'] = ovs
+    for k in ('blocking', 'warnings'):
+        v = d.get(k)
+        out[k] = [_clean_str(x, 300) for x in v[:20] if isinstance(x, str)] if isinstance(v, list) else []
+    rv = d.get('render_version')
+    out['render_version'] = _clean_str(rv, 40) if isinstance(rv, str) else None
+    return out
+
+
+def public_text_fields(item, names):
+    """공개 카탈로그 text_fields({칸: {align, max_chars}})를 편집 가능한 칸만, 알려진 값만 전달(D31)"""
+    tf = item.get('text_fields') if isinstance(item.get('text_fields'), dict) else {}
+    out = {}
+    for n in names:
+        f = tf.get(n)
+        if not isinstance(f, dict):
+            continue
+        al = f.get('align') if f.get('align') in ('left', 'center', 'right') else None
+        mc = f.get('max_chars')
+        mc = mc if isinstance(mc, int) and not isinstance(mc, bool) and 0 < mc <= MAX_TEXT else None
+        out[n] = {'align': al, 'max_chars': mc}
+    return out
+
+
+def needs_overlap_ack(meta):
+    """D30 2번: 미리보기에 칸 문제(겹침·넘침·안전 여백·글자 없음·지원 안 함)나 보류 사유가 있으면 회원이 따로 확인해야 발급"""
+    return bool(isinstance(meta, dict) and (meta.get('overlaps') or meta.get('blocking')))
 
 
 # ---------------------------------------------------------------- 회원 그림 (A20, D20)
@@ -1206,10 +1364,12 @@ class H(BaseHTTPRequestHandler):
     def recheck_extra(self):
         return {'recheck_url': CFG['recheck_url']} if CFG['recheck_url'] else {}
 
-    def check_issue_tier(self, s, now):
-        """D17: 발급은 프리미엄·골드만. D16: 발급 직전 등급 정보가 1시간보다 오래됐거나 등급 기간이 지났으면 다시 확인."""
-        if s['tier'] not in CFG['issue_tiers']:
-            raise HTTPErr(403, '인쇄용 PDF 발급은 %s 회원 전용입니다' % '·'.join(TIER_KO.get(t, t) for t in CFG['issue_tiers']),
+    def check_issue_tier(self, s, now, tiers=None, what='인쇄용 PDF 발급은'):
+        """D17: 발급은 프리미엄·골드만. D16: 발급 직전 등급 정보가 1시간보다 오래됐거나 등급 기간이 지났으면 다시 확인.
+        미리보기(A40)도 같은 검사를 DS_PREVIEW_TIERS 등급으로 한다."""
+        tiers = CFG['issue_tiers'] if tiers is None else tiers
+        if s['tier'] not in tiers:
+            raise HTTPErr(403, '%s %s 회원 전용입니다' % (what, '·'.join(TIER_KO.get(t, t) for t in tiers)),
                           code='tier_forbidden', **self.recheck_extra())
         te = s.get('tier_exp')
         if (is_num(te) and te <= now) or not is_num(s.get('tchk')) or now - s['tchk'] > CFG['tier_fresh']:
@@ -1295,6 +1455,11 @@ class H(BaseHTTPRequestHandler):
             self.rate('stip:' + self.client_ip(), CFG['rate_status_ip'], '상태 조회')
             self.rate('st:' + self.member()['sub'], CFG['rate_status'], '상태 조회')
             return self.job_status(p[2])
+        if m == 'GET' and p[:2] == ['api', 'previews'] and len(p) in (3, 4) and self.member():
+            # 미리보기 상태 조회(1~2초 간격)·PNG도 작업 상태 조회와 같은 한도로 센다
+            self.rate('stip:' + self.client_ip(), CFG['rate_status_ip'], '상태 조회')
+            self.rate('st:' + self.member()['sub'], CFG['rate_status'], '상태 조회')
+            return self.preview_get(p)
         # 요청 속도 제한 (A15): IP별, 로그인 회원별
         self.rate('ip:' + self.client_ip(), CFG['rate_ip'])
         s = self.member()
@@ -1324,6 +1489,12 @@ class H(BaseHTTPRequestHandler):
             return self.job_status(p[2])
         if len(p) == 4 and p[:2] == ['api', 'jobs'] and p[3] == 'reissue' and m == 'POST':
             return self.api_reissue(p[2])
+        if p == ['api', 'previews'] and m == 'POST':
+            return self.create_preview()
+        if p[:2] == ['api', 'previews']:
+            if m == 'GET' and len(p) in (3, 4):
+                return self.preview_get(p)          # 비로그인 -> 401
+            raise HTTPErr(404, '없는 주소')
         if p[:2] == ['api', 'assets']:
             return self.asset_routes(m, p)
         if p[:2] == ['api', 'designs']:
@@ -1385,6 +1556,9 @@ class H(BaseHTTPRequestHandler):
         cfg = public_config()
         out.update(image_edits=cfg['image_edits'], limits=cfg['limits'], poll=cfg['poll'], terms_required=cfg['terms_required'],
                    rights=dict(cfg['rights'], acked=acked, acked_version=ver, acked_at=ts))
+        used = q(lambda con: preview_day_used(con, s['sub'], now))
+        out['preview'] = dict(cfg['preview'], allowed=s['tier'] in CFG['preview_tiers'], day_used=used,
+                              day_left=max(0, CFG['preview_day_max'] - used) if CFG['preview_day_max'] else None)
         return self.send(200, out)
 
     def rights_routes(self, m):
@@ -1472,22 +1646,16 @@ class H(BaseHTTPRequestHandler):
         nxt = items[-1]['id'] if len(rows) > limit else None
         return self.send(200, {'items': items, 'next': nxt, 'limit': limit})
 
-    def create_job(self):
-        s = self.need_member()
-        self.rate('i:' + s['sub'], CFG['rate_issue'], '발급 요청')
-        now = time.time()
-        self.check_issue_tier(s, now)
-        d = self.json_body()
+    def member_spec(self, s, d):
+        """발급·미리보기 공통 명세 검사: 약관 판 빈 값, 형식(valid_spec), 렌더 범위(ds_spec), 본인 그림. -> 정규화된 명세(없으면 None)"""
         if isinstance(d.get('terms_version'), str) and not d['terms_version'].strip() or ('terms_version' in d and d['terms_version'] is None):
             del d['terms_version']        # 빈 약관 판(편집기 설정이 비었을 때) = 키 없음 (wave4-Q 3번)
         if 'terms_version' in d and not (isinstance(d['terms_version'], str) and TERMS_RE.match(d['terms_version'])):
             raise HTTPErr(400, '약관 판 형식 오류 (영숫자 . _ - 20자 이하)', code='terms_version')
-        if CFG['terms_required'] and 'terms_version' not in d:
-            raise HTTPErr(400, '약관 동의(약관 판)가 필요합니다', code='terms_required')
         err = valid_spec(d)
         if err:
             raise HTTPErr(400, err, code='spec_invalid')
-        err = render_range_error(d)
+        norm, err = range_check(d)
         if err:
             raise HTTPErr(400, err, code='spec_range')
         imgs = (d.get('edits') or {}).get('images') or []
@@ -1499,6 +1667,42 @@ class H(BaseHTTPRequestHandler):
                 raise HTTPErr(404, '그림을 찾을 수 없습니다', code='asset_not_found')
             if not CFG['image_edits']:
                 raise HTTPErr(400, '그림 바꾸기 발급은 아직 열리지 않았습니다', code='image_edits_closed')
+        return norm, aids
+
+    def create_job(self):
+        s = self.need_member()
+        self.rate('i:' + s['sub'], CFG['rate_issue'], '발급 요청')
+        now = time.time()
+        self.check_issue_tier(s, now)
+        d = self.json_body()
+        # A40(D30): 발급 전에 본 미리보기와 회원 체크 두 개. 명세 밖 항목이라 검사 전에 뺀다
+        pv_id, ack_p, ack_o = d.pop('preview_id', None), d.pop('ack_preview', None), d.pop('ack_overlaps', None)
+        if pv_id is not None and not (isinstance(pv_id, str) and PV_ID_RE.match(pv_id)):
+            raise HTTPErr(400, '미리보기 번호 형식 오류', code='preview_invalid')
+        if any(v is not None and not isinstance(v, bool) for v in (ack_p, ack_o)):
+            raise HTTPErr(400, 'ack_preview, ack_overlaps는 참/거짓', code='preview_invalid')
+        if CFG['preview_required'] and (pv_id is None or ack_p is not True):
+            raise HTTPErr(400, '발급 전에 미리보기를 만들고 "인쇄될 모습을 확인했습니다"에 체크해 주세요', code='preview_required')
+        tv = d.get('terms_version')
+        if CFG['terms_required'] and (tv is None or (isinstance(tv, str) and not tv.strip())):
+            raise HTTPErr(400, '약관 동의(약관 판)가 필요합니다', code='terms_required')
+        norm, aids = self.member_spec(s, d)
+        sha = spec_sha256(norm)
+        if pv_id is not None:
+            pv = q(lambda con: con.execute('SELECT status,spec_sha256,meta FROM previews WHERE id=? AND user=?', (pv_id, s['sub'])).fetchone())
+            if not pv:
+                raise HTTPErr(404, '미리보기를 찾을 수 없습니다. 미리보기를 다시 만들어 주세요', code='preview_not_found')
+            if pv['status'] not in ('ready', 'expired'):
+                raise HTTPErr(409, '미리보기가 아직 준비되지 않았습니다', code='preview_not_ready', preview_status=pv['status'])
+            if not sha or pv['spec_sha256'] != sha:
+                raise HTTPErr(409, '미리보기 뒤에 편집 내용이 바뀌었습니다. 미리보기를 다시 만들어 확인해 주세요', code='preview_mismatch')
+            try:
+                pmeta = json.loads(pv['meta'] or '{}')
+            except ValueError:
+                pmeta = {}
+            if needs_overlap_ack(pmeta) and ack_o is not True:
+                raise HTTPErr(400, '미리보기에 표시된 글자 겹침·넘침을 확인했다는 체크가 필요합니다', code='overlap_unconfirmed',
+                              overlaps=len(pmeta.get('overlaps') or []), blocking=len(pmeta.get('blocking') or []))
         spec_d = {k: d[k] for k in ('spec_version', 'design_id', 'size', 'edits', 'print', 'terms_version') if k in d}
         spec = json.dumps(spec_d, ensure_ascii=False)
         spec_hash = hashlib.sha256((d['product_id'] + '\n' + json.dumps(spec_d, ensure_ascii=False, sort_keys=True, separators=(',', ':'))).encode()).hexdigest()
@@ -1522,8 +1726,10 @@ class H(BaseHTTPRequestHandler):
             for _ in range(5):
                 jid = 'DS-%s-%s' % (time.strftime('%Y%m%d', time.gmtime(now + CFG['tz_hours'] * 3600)), secrets.token_hex(6).upper())
                 try:
-                    con.execute('INSERT INTO jobs(id,user,product_id,spec,status,created,max_dl,spec_hash,tier) VALUES(?,?,?,?,?,?,?,?,?)',
-                                (jid, s['sub'], d['product_id'], spec, 'queued', now, CFG['max_dl'], spec_hash, s['tier']))
+                    con.execute('INSERT INTO jobs(id,user,product_id,spec,status,created,max_dl,spec_hash,tier,spec_sha256,preview_id,'
+                                'ack_preview,ack_overlaps) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                                (jid, s['sub'], d['product_id'], spec, 'queued', now, CFG['max_dl'], spec_hash, s['tier'], sha, pv_id,
+                                 None if ack_p is None else int(ack_p), None if ack_o is None else int(ack_o)))
                     break
                 except sqlite3.IntegrityError:
                     continue
@@ -1546,6 +1752,121 @@ class H(BaseHTTPRequestHandler):
             raise HTTPErr(429, '오늘 발급 한도(%d건)를 모두 썼습니다' % lim[1], headers=[('Retry-After', str(int(nday - now) + 1))],
                           code='day_limit', limit=lim[1], used=r[1])
         return self.send(201, {'id': r[1], 'status': 'queued', 'month_left': max(0, lim[0] - r[2]), 'day_left': max(0, lim[1] - r[3])})
+
+    # ---- 인쇄 결과 미리보기 (A40, D30). 발급 한도(D23)에 세지 않고 따로: 회원·IP 분당, 동시 진행, 하루 건수
+    def create_preview(self):
+        """POST /api/previews 명세 v1(발급과 같은 항목) -> 202 {"id","status":"queued"} / 같은 명세가 진행 중이거나 준비돼 있으면 200 {"reused":true}.
+        로그인·등급·명세·그림 검사는 발급과 같다(등급은 DS_PREVIEW_TIERS). 같은 상품의 앞선 대기·처리 중 미리보기는 버린다(편집을 고쳐 다시 요청)."""
+        s = self.need_member()
+        self.rate('pvip:' + self.client_ip(), CFG['rate_preview_ip'], '미리보기 요청')
+        self.rate('pv:' + s['sub'], CFG['rate_preview'], '미리보기 요청')
+        now = time.time()
+        self.check_issue_tier(s, now, CFG['preview_tiers'], '인쇄 결과 미리보기는')
+        if _ds_spec is None or CFG.get('render_cfg') is None:
+            raise HTTPErr(503, '미리보기를 쓸 수 없는 서버 설정입니다', code='preview_unavailable')
+        d = self.json_body()
+        for k in ('preview_id', 'ack_preview', 'ack_overlaps'):
+            d.pop(k, None)                 # 편집기가 발급과 같은 본문을 보내도 되게
+        norm, _ = self.member_spec(s, d)
+        sha = spec_sha256(norm)
+        spec_d = {k: d[k] for k in ('spec_version', 'design_id', 'size', 'edits', 'print') if k in d}
+        spec = json.dumps(spec_d, ensure_ascii=False)
+        pid, sub = d['product_id'], s['sub']
+
+        def ins(con):
+            r = con.execute("SELECT id,status FROM previews WHERE user=? AND spec_sha256=? AND (status IN ('queued','rendering') "
+                            "OR (status='ready' AND expires>?)) ORDER BY created DESC LIMIT 1", (sub, sha, now)).fetchone()
+            if r:
+                return ('reuse', r['id'], r['status'])
+            if CFG['preview_day_max']:
+                n = preview_day_used(con, sub, now)
+                if n >= CFG['preview_day_max']:
+                    return ('day', n)
+            # 같은 상품의 대기·처리 중 미리보기는 새 요청으로 바뀌므로 동시 진행 수에서 뺀다(아래에서 버림)
+            n = con.execute("SELECT COUNT(*) FROM previews WHERE user=? AND status IN ('queued','rendering') AND product_id<>?",
+                            (sub, pid)).fetchone()[0]
+            if n >= CFG['preview_max_active']:
+                return ('active', n)
+            con.execute("UPDATE previews SET status='superseded', claimed=NULL, finished=? WHERE user=? AND product_id=? "
+                        "AND status IN ('queued','rendering')", (now, sub, pid))
+            day = time.strftime('%Y%m%d', time.gmtime(now + CFG['tz_hours'] * 3600))
+            for _ in range(5):
+                vid = 'PV-%s-%s' % (day, secrets.token_hex(6).upper())
+                try:
+                    con.execute("INSERT INTO previews(id,user,product_id,spec,spec_sha256,status,created) VALUES(?,?,?,?,?,'queued',?)",
+                                (vid, sub, pid, spec, sha, now))
+                    break
+                except sqlite3.IntegrityError:
+                    continue
+            else:
+                raise RuntimeError('preview id collision')
+            return ('ok', vid, preview_day_used(con, sub, now))
+        r = q(ins)
+        if r[0] == 'reuse':
+            return self.send(200, {'id': r[1], 'status': r[2], 'reused': True, 'spec_sha256': sha,
+                                   'poll_after_sec': CFG['preview_poll'] if r[2] != 'ready' else None})
+        if r[0] == 'day':
+            nday = period_starts(now)[2]
+            raise HTTPErr(429, '오늘 만들 수 있는 미리보기 수(%d건)를 모두 썼습니다' % CFG['preview_day_max'],
+                          headers=[('Retry-After', str(int(nday - now) + 1))], code='preview_day_limit', limit=CFG['preview_day_max'])
+        if r[0] == 'active':
+            raise HTTPErr(429, '만들고 있는 미리보기가 너무 많습니다 (%d건). 끝난 뒤 다시 요청해 주세요' % CFG['preview_max_active'],
+                          headers=[('Retry-After', str(CFG['preview_poll']))], code='preview_active_limit')
+        out = {'id': r[1], 'status': 'queued', 'reused': False, 'spec_sha256': sha, 'poll_after_sec': CFG['preview_poll']}
+        if CFG['preview_day_max']:
+            out['day_left'] = max(0, CFG['preview_day_max'] - r[2])
+        return self.send(202, out, headers=[('Retry-After', str(CFG['preview_poll']))])
+
+    def own_preview(self, vid, s):
+        if not isinstance(vid, str) or not PV_ID_RE.match(vid):
+            return None
+        return q(lambda con: con.execute('SELECT * FROM previews WHERE id=? AND user=?', (vid, s['sub'])).fetchone())
+
+    def preview_get(self, p):
+        """GET /api/previews/<id> (상태·정보), GET /api/previews/<id>/png (그림). 본인 것만, 남의 번호·없는 번호는 같은 404"""
+        s = self.need_member()
+        if len(p) == 4 and p[3] != 'png':
+            raise HTTPErr(404, '없는 주소')
+        r = self.own_preview(p[2], s)
+        if not r:
+            raise HTTPErr(404, '미리보기를 찾을 수 없습니다', code='not_found')
+        now = time.time()
+        st = r['status']
+        if st == 'ready' and (not r['expires'] or r['expires'] <= now):
+            st = 'expired'
+        if len(p) == 4:
+            if st != 'ready' or not r['file']:
+                raise HTTPErr(410 if st == 'expired' else 404, '미리보기 그림이 없습니다' + (' (보관 시간이 지났습니다)' if st == 'expired' else ''),
+                              code='expired' if st == 'expired' else 'not_ready')
+            left = max(1, int(r['expires'] - now))
+            return self.send_file(r['file'], previews_dir(), [
+                ('Content-Type', 'image/png'), ('Cache-Control', 'private, max-age=%d' % min(left, 600)),
+                ('Content-Disposition', 'inline; filename="preview.png"'), ('Content-Security-Policy', "default-src 'none'; sandbox"),
+                ('X-Content-SHA256', r['png_sha256'] or ''), ('Referrer-Policy', 'no-referrer')])
+        out = {'id': r['id'], 'product_id': r['product_id'], 'status': st, 'created': r['created'], 'spec_sha256': r['spec_sha256']}
+        wait = None
+        if st in ('queued', 'rendering'):
+            wait = CFG['preview_poll']
+            if st == 'queued':
+                out['ahead'] = q(lambda con: con.execute("SELECT COUNT(*) FROM previews WHERE status='queued' AND created<?",
+                                                         (r['created'],)).fetchone()[0])
+        if st == 'failed':
+            out['error'] = r['error'] or '미리보기를 만들지 못했습니다'
+        if st == 'superseded':
+            out['error'] = '새 미리보기 요청으로 바뀌었습니다'
+        if st in ('ready', 'expired'):
+            try:
+                meta = json.loads(r['meta'] or '{}')
+            except ValueError:
+                meta = {}
+            for k in ('png_w', 'png_h', 'dpi', 'page_mm', 'out_trim_mm', 'trim_px', 'fields', 'overlaps', 'blocking', 'warnings', 'render_version'):
+                out[k] = meta.get(k)
+            out['needs_ack_overlaps'] = needs_overlap_ack(meta)
+            out['expires'] = r['expires']
+            out['expires_at'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['expires'])) if r['expires'] else None
+            out['png_url'] = '/api/previews/%s/png' % r['id'] if st == 'ready' else None
+        out['poll_after_sec'] = wait
+        return self.send(200, out, headers=[('Retry-After', str(wait))] if wait else ())
 
     def own_job(self, jid, s):
         if not ID_RE.match(jid):
@@ -1625,6 +1946,12 @@ class H(BaseHTTPRequestHandler):
         s = self.need_member()
         item, lid = self.template_entry(pid)
         self.rate('tpl:' + s['sub'], CFG['rate_template'], '템플릿 요청')
+        if item.get('template') == 'pending':
+            # D31: 운영자가 승인하지 않은 템플릿은 템플릿 모드로 열리지 않는다("준비 중"). 편집 칸(글자·그림)·레이어 없이 알리고,
+            # 레이어를 주지 않으므로 하루 템플릿 수에도 세지 않는다(그 템플릿의 그림도 계속 404)
+            return self.send(200, {'product_id': pid, 'template': 'pending', 'status': 'pending', 'message': '편집 준비 중인 상품입니다',
+                                   'trim_mm': item.get('trim_mm'), 'category': item.get('category'),
+                                   'editable': {'texts': [], 'images': []}, 'text_fields': {}, 'layers': []})
         now = time.time()
         day0 = period_starts(now)[0]
 
@@ -1666,10 +1993,14 @@ class H(BaseHTTPRequestHandler):
                     del l['src']
             layers.append(l)
         ed = item.get('editable') if isinstance(item.get('editable'), dict) else {}
+        texts = [t for t in (ed.get('texts') or []) if isinstance(t, str)]
         out = {'product_id': pid, 'w': data.get('w'), 'h': data.get('h'), 'trim_mm': item.get('trim_mm'), 'category': item.get('category'),
                'sizes_mm': item.get('sizes_mm'), 'bleed_default_mm': item.get('bleed_default_mm'),
-               'editable': {'texts': ed.get('texts') or [], 'images': ed.get('images') or []}, 'layers': layers,
-               'font_substituted': (data.get('font_substituted') is True) or (item.get('font_substituted') is True)}
+               'editable': {'texts': texts, 'images': ed.get('images') or []}, 'layers': layers,
+               'font_substituted': (data.get('font_substituted') is True) or (item.get('font_substituted') is True),
+               # make_catalog --editable(승인제)일 때: "approved", 칸별 정렬·글자 수 한도. 승인제가 아니면 None·빈 값
+               'template': 'approved' if item.get('template') == 'approved' else None,
+               'status': 'ready', 'text_fields': public_text_fields(item, texts)}
         return self.send(200, out)
 
     def template_asset(self, pid, rest):
@@ -2412,6 +2743,8 @@ class H(BaseHTTPRequestHandler):
             return self.worker_heartbeat()
         if len(p) == 4 and p[2] == 'assets' and m == 'GET':
             return self.worker_asset(p[3])
+        if len(p) == 4 and PV_ID_RE.match(p[2]):
+            return self.worker_preview_routes(m, p[2], p[3])
         if len(p) != 4 or not ID_RE.match(p[2]):
             raise HTTPErr(404, '없는 주소')
         jid = p[2]
@@ -2433,6 +2766,84 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {'ok': True})
         raise HTTPErr(404, '없는 주소')
 
+    def worker_preview_routes(self, m, vid, what):
+        """작업기 미리보기 계약(docs/notes/wave5-R.md): POST preview_meta, PUT preview, POST fail.
+        409 = 점유를 잃었거나 버려진 미리보기(작업기는 멈춤), 400·411·413 = 거절(영구 실패), 그 밖 주소는 404"""
+        if m == 'POST' and what == 'preview_meta':
+            d = self.json_body(CFG['preview_meta_max'])
+            r = q(lambda con: con.execute('SELECT status,spec_sha256 FROM previews WHERE id=?', (vid,)).fetchone())
+            if not r or r['status'] != 'rendering':
+                raise HTTPErr(409, '처리 중인 미리보기가 아닙니다')
+            meta = json.dumps(clean_preview_meta(d, r['spec_sha256']), ensure_ascii=False)
+            if not q(lambda con: con.execute("UPDATE previews SET meta=? WHERE id=? AND status='rendering'", (meta, vid)).rowcount):
+                raise HTTPErr(409, '처리 중인 미리보기가 아닙니다')
+            return self.send(200, {'ok': True})
+        if m == 'PUT' and what == 'preview':
+            return self.upload_preview(vid)
+        if m == 'POST' and what == 'fail':
+            d = self.json_body()
+            err = _clean_str(d.get('error') or '미리보기를 만들지 못했습니다', 300)
+            now = time.time()
+            q(lambda con: con.execute("UPDATE previews SET status='failed', finished=?, error=?, claimed=NULL WHERE id=? AND status='rendering'",
+                                      (now, err, vid)))
+            return self.send(200, {'ok': True})
+        raise HTTPErr(404, '없는 주소')
+
+    def upload_preview(self, vid):
+        """PUT /api/worker/<id>/preview: PNG를 흘려 받으며 머리·크기·해시(X-Content-SHA256 = preview_meta의 sha256)를 확인 -> ready"""
+        n = self.content_length(required=True)
+        if n > CFG['preview_max_bytes']:
+            raise HTTPErr(413, '미리보기 그림이 너무 큽니다 (%d바이트 이하)' % CFG['preview_max_bytes'])
+        if n < 8:
+            raise HTTPErr(400, 'PNG가 아닙니다')
+        if (self.headers.get('Content-Type') or '').split(';')[0].strip().lower() != 'image/png':
+            raise HTTPErr(400, 'Content-Type은 image/png')
+        expected = (self.headers.get('X-Content-SHA256') or '').strip().lower()
+        if not SHA_RE.match(expected):
+            raise HTTPErr(400, 'X-Content-SHA256 형식 오류')
+        r = q(lambda con: con.execute('SELECT status,meta FROM previews WHERE id=?', (vid,)).fetchone())
+        if not r or r['status'] != 'rendering':
+            raise HTTPErr(409, '처리 중인 미리보기가 아닙니다')
+        try:
+            meta = json.loads(r['meta'] or '{}')
+        except ValueError:
+            meta = {}
+        if not meta.get('sha256'):
+            raise HTTPErr(400, '미리보기 정보(preview_meta)를 먼저 보내세요')
+        if meta['sha256'] != expected:
+            raise HTTPErr(400, '파일 해시가 미리보기 정보와 다릅니다')
+        os.makedirs(previews_dir(), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=previews_dir(), prefix=vid + '.', suffix='.part')
+        final = None
+        try:
+            h, head = hashlib.sha256(), b''
+            with os.fdopen(fd, 'wb') as f:
+                for b in self.read_chunks(n):
+                    if len(head) < 8:
+                        head += b[:8 - len(head)]
+                        if len(head) >= 8 and head != PNG_MAGIC:
+                            raise HTTPErr(400, 'PNG가 아닙니다')
+                    h.update(b)
+                    f.write(b)
+            if h.hexdigest() != expected:
+                raise HTTPErr(400, '파일 해시 불일치')
+            final = os.path.join(previews_dir(), '%s.%s.png' % (vid, secrets.token_hex(4)))
+            os.replace(tmp, final)
+            tmp = None
+            now = time.time()
+            ok = q(lambda con: con.execute("UPDATE previews SET status='ready', finished=?, expires=?, file=?, png_sha256=?, claimed=NULL "
+                                           "WHERE id=? AND status='rendering'", (now, now + CFG['preview_ttl'], final, expected, vid)).rowcount)
+            if not ok:
+                raise HTTPErr(409, '처리 중인 미리보기가 아닙니다')
+            final = None
+            return self.send(200, {'status': 'ready', 'sha256': expected})
+        finally:
+            if tmp:
+                try: os.remove(tmp)
+                except OSError: pass
+            if final:
+                remove_under(previews_dir(), final)
+
     def claim_options(self):
         """claim 본문(선택): {"worker": 이름, "features": ["reissue_req"]}. 옛 작업기는 빈 본문."""
         if not self.content_length():
@@ -2450,10 +2861,28 @@ class H(BaseHTTPRequestHandler):
         name, feats = self.claim_options()
         now = time.time()
 
+        def claim_preview(con):
+            """미리보기는 회원이 화면에서 기다리므로 발급 작업보다 먼저 준다(미리보기를 알린, 이름 있는 작업기에게만)"""
+            for _ in range(20):
+                r = con.execute("SELECT * FROM previews WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+                if not r:
+                    return None
+                if r['created'] < now - CFG['preview_queue_sec'] or (r['claims'] or 0) >= CFG['preview_max_claims']:
+                    con.execute("UPDATE previews SET status='failed', finished=?, error=? WHERE id=?", (now, PREVIEW_TIMEOUT_MSG, r['id']))
+                    continue
+                con.execute("UPDATE previews SET status='rendering', claimed=?, claims=COALESCE(claims,0)+1, worker=? WHERE id=?",
+                            (now, name, r['id']))
+                return r
+            return None
+
         def claim(con):
             if name:
                 con.execute('INSERT INTO workers(name,first_seen,last_seen) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET last_seen=excluded.last_seen',
                             (name, now, now))
+            if name and 'preview' in feats:
+                r = claim_preview(con)
+                if r:
+                    return ('preview', r)
             for _ in range(50):
                 r = con.execute("SELECT * FROM jobs WHERE status IN ('queued','reissue_queued') ORDER BY created LIMIT 1").fetchone()
                 if not r:
@@ -2465,11 +2894,15 @@ class H(BaseHTTPRequestHandler):
                 con.execute("UPDATE jobs SET status='rendering', claimed=?, claims=COALESCE(claims,0)+1, worker=? WHERE id=?", (now, name, r['id']))
                 if name:
                     con.execute('UPDATE workers SET jobs=jobs+1 WHERE name=?', (name,))
-                return r
+                return ('job', r)
             return None
-        r = q(claim)
-        if not r:
+        got = q(claim)
+        if not got:
             return self.send(204)
+        kind, r = got
+        if kind == 'preview':      # 계약(wave5-R): 발급과 같은 명세 항목 + id, kind "preview", spec_sha256(작업기가 같은 함수로 비교)
+            return self.send(200, dict(json.loads(r['spec']), id=r['id'], product_id=r['product_id'], kind='preview',
+                                       spec_sha256=r['spec_sha256']))
         out = {'id': r['id'], 'product_id': r['product_id'], **json.loads(r['spec'])}
         if r['reissue_pending']:   # 재발급: 로컬 PDF가 있고 해시가 같으면 그대로, 없으면 다시 렌더 (A18)
             out.update(kind='reissue', reissue=(r['reissue'] or 0) + 1, sha256=r['sha256'], issue_id='%s-R%d' % (r['id'], (r['reissue'] or 0) + 1))
@@ -2496,6 +2929,11 @@ class H(BaseHTTPRequestHandler):
                         (name, now, now))
             lost = []
             for j in jobs:
+                if isinstance(j, str) and PV_ID_RE.match(j):
+                    # 미리보기: 버려졌거나(회원이 새로 요청 → superseded) 점유가 풀렸으면 lost
+                    if not con.execute("UPDATE previews SET claimed=? WHERE id=? AND status='rendering' AND worker=?", (now, j, name)).rowcount:
+                        lost.append(j)
+                    continue
                 if not isinstance(j, str) or not ID_RE.match(j):
                     lost.append(str(j)[:80])
                     continue
@@ -2709,6 +3147,20 @@ SETTINGS = [
     ('DS_POLL_MAX_SEC', 'poll_max', 60, int, 1, '조회 간격 상한 초'),
     ('DS_DRAIN_MAX_BYTES', 'drain_max_bytes', 8_000_000, int, 0, '본문을 읽기 전에 거절한 요청의 남은 본문을 이만큼까지는 읽고 닫음(0=끔)'),
     ('DS_DRAIN_IDLE_SEC', 'drain_idle_sec', 1.0, float, 0.05, '남은 본문을 읽을 때 이 시간 동안 아무것도 오지 않으면 닫음'),
+    # wave6: 인쇄 결과 미리보기 (A40, D30). 발급 한도(D23)와 따로 센다
+    ('DS_PREVIEW_TIERS', 'preview_tiers', '', str, None, '미리보기를 쓸 수 있는 등급(쉼표). 비우면 발급 등급(DS_ISSUE_TIERS)과 같음, all이면 로그인 회원 전체(D17)'),
+    ('DS_PREVIEW_DAY_MAX', 'preview_day_max', 50, int, 0, '회원이 하루에 만들 수 있는 미리보기 수(D30, 같은 명세 재사용은 세지 않음, 0=끔)'),
+    ('DS_RATE_PREVIEW_PER_MIN', 'rate_preview', 10, int, 0, '회원별 분당 미리보기 요청 수(일반 한도와 함께, 0=끔)'),
+    ('DS_RATE_PREVIEW_IP_PER_MIN', 'rate_preview_ip', 30, int, 0, 'IP별 분당 미리보기 요청 수(0=끔)'),
+    ('DS_PREVIEW_MAX_ACTIVE', 'preview_max_active', 2, int, 1, '회원당 동시에 대기·처리 중인 미리보기 수(같은 상품의 앞선 요청은 새 요청이 대신함)'),
+    ('DS_PREVIEW_TTL_SEC', 'preview_ttl', 600.0, float, 1, '미리보기 PNG 보관 초(지나면 지움)'),
+    ('DS_PREVIEW_KEEP_SEC', 'preview_keep_sec', 86400.0, float, 60, '미리보기 기록(정보·해시) 보관 초. 이 안에서 발급에 미리보기 번호를 쓸 수 있음(오늘 것은 하루 건수 때문에 자정까지 남김)'),
+    ('DS_PREVIEW_QUEUE_SEC', 'preview_queue_sec', 300.0, float, 1, '미리보기가 만들어지기를 기다리는 최대 초(넘으면 실패)'),
+    ('DS_PREVIEW_MAX_CLAIMS', 'preview_max_claims', 3, int, 1, '미리보기 한 건을 작업기가 가져갈 수 있는 최대 횟수'),
+    ('DS_PREVIEW_MAX_BYTES', 'preview_max_bytes', 20_000_000, int, 8, '작업기가 올리는 미리보기 PNG 최대 바이트'),
+    ('DS_PREVIEW_META_MAX', 'preview_meta_max', 262144, int, 1024, '작업기가 보내는 미리보기 정보 JSON 최대 바이트'),
+    ('DS_PREVIEW_POLL_SEC', 'preview_poll', 2, int, 1, '미리보기 상태 조회 권장 간격 초(poll_after_sec)'),
+    ('DS_PREVIEW_REQUIRED', 'preview_required', 0, int, 0, '1이면 발급 요청에 preview_id와 ack_preview:true가 꼭 있어야 함(D30, 편집기 반영 뒤 켤 것)'),
 ]
 
 
@@ -2773,6 +3225,16 @@ def load_config(data):
         if st[k] and (not st[k].startswith('https://') or any(ord(c) < 0x21 or ord(c) > 0x7e for c in st[k])):
             sys.exit('DS_%s 는 https:// 로 시작하는 주소여야 합니다' % k.upper())
     st['issue_tiers'] = tiers
+    pt = st['preview_tiers'].strip()
+    if not pt:
+        st['preview_tiers'] = tiers
+    elif pt == 'all':
+        st['preview_tiers'] = TIERS
+    else:
+        pts = tuple(t.strip() for t in pt.split(',') if t.strip())
+        if not pts or any(t not in TIERS for t in pts):
+            sys.exit('DS_PREVIEW_TIERS 값은 비우거나 all 또는 %s 중에서 쉼표로' % ', '.join(TIERS))
+        st['preview_tiers'] = pts
     if st['template_dir'] and not os.path.isdir(st['template_dir']):
         sys.exit('DS_TEMPLATE_DIR 폴더가 없습니다')
     subs = tuple(x.strip() for x in st['admin_subs'].split(',') if x.strip())
@@ -2845,6 +3307,10 @@ def main():
     for fn in os.listdir(files_dir()):   # 지난번에 끊긴 업로드 임시 파일 정리
         if fn.endswith('.part'):
             remove_file(os.path.join(files_dir(), fn))
+    if os.path.isdir(previews_dir()):     # 끊긴 미리보기 업로드 임시 파일
+        for fn in os.listdir(previews_dir()):
+            if fn.endswith('.part'):
+                remove_under(previews_dir(), os.path.join(previews_dir(), fn))
     tmpd = os.path.join(assets_root(), 'tmp')
     if os.path.isdir(tmpd):
         for fn in os.listdir(tmpd):

@@ -115,7 +115,12 @@ def test_long_side_limit():
     cat = {'X1': {'type': 'ai', 'path': '/a.ai', 'trim_mm': [100.0, 1000.0]}}    # 세로가 긴 상품
     with pytest.raises(SpecError):
         ds_spec.validate({'product_id': 'X1', 'size': {'w_mm': 1001}}, cat, CFG)   # 세로 10010mm
-    ds_spec.validate({'product_id': 'X1', 'size': {'w_mm': 1000}}, cat, CFG)
+    # D27: 긴 변 한도는 한 페이지 5,000mm(도련·재단선 여백 포함)
+    with pytest.raises(SpecError, match='PDF 한 페이지'):
+        ds_spec.validate({'product_id': 'X1', 'size': {'w_mm': 501}}, cat, CFG)    # 세로 5010mm
+    ds_spec.validate({'product_id': 'X1', 'size': {'w_mm': 500}}, cat, CFG)
+    with pytest.raises(SpecError, match='PDF 한 페이지'):                           # 5000 + 도련 2x1mm
+        ds_spec.validate({'product_id': 'X1', 'size': {'w_mm': 500}, 'print': {'bleed_mm': 1}}, cat, CFG)
 
 
 @pytest.mark.parametrize('raw', [b'{"product_id": "P1", "print": {"bleed_mm": NaN}}', b'{"print": {"bleed_mm": Infinity}}',

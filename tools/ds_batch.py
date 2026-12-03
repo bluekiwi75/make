@@ -187,6 +187,7 @@ def preview_png(pdf, info, dst, width=800):
 def work_pdf(pdf_path, out, oid, S):
     import ai_to_ds
     data, info = ai_to_ds.convert(pdf_path, S)
+    mark_font_substituted(data)
     with open(os.path.join(out, 'layers', oid + '.json'), 'w', encoding='utf8') as f:
         json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
     try: preview_png(pdf_path, info, os.path.join(out, 'preview', oid + '.png'))
@@ -204,6 +205,21 @@ def work_pdf(pdf_path, out, oid, S):
 AI_META = ('area_mm', 'area_src', 'page_pt', 'outside_mm', 'chars', 'texts', 'paths', 'rasters', 'raster_ppi_min',
            'spots', 'transparency', 'rgb', 'pages', 'creator', 'pdf_version', 'alpha_probe',
            'text_align_known', 'text_align_unknown', 'text_blocked', 'text_rotated')
+
+
+def mark_font_substituted(data):
+    """A23: 템플릿 JSON에 font_substituted(글자 레이어의 원본 글꼴 중 대응표(인쇄 경로)에 없어 대체 글꼴로 표시·인쇄되는 것이 있음)를 싣는다.
+    편집기는 이 값으로 "대체 글꼴" 안내를 보이고, 대기열 템플릿 API가 그대로 넘긴다. 대응표를 읽지 못하면 키를 넣지 않는다."""
+    import ds_config
+    try:
+        t = ds_config.load_font_table()
+    except ds_config.ConfigError:
+        return data
+    subs = sorted({l.get('font') or '' for l in data.get('layers') or [] if l.get('kind') == 'text'
+                   and ds_config.map_font(t, l.get('font') or '', True)['substituted']})
+    data['font_substituted'] = bool(subs)
+    if subs: data['fonts_substituted'] = [x for x in subs if x][:20]
+    return data
 
 
 def _psd_text_extra(l):
@@ -313,6 +329,7 @@ def work_psd(path, out, oid, S, max_px=2000):
             fn = os.path.join('assets', oid, 'flat.png'); im.save(os.path.join(out, fn)); n_img += 1
             layers.append({'kind': 'image', 'name': '합성 이미지', 'x': 0, 'y': 0, 'w': round(W * s), 'h': round(H * s), 'src': fn.replace(os.sep, '/')})
     data = {'w': round(W * s), 'h': round(H * s), 'scale': s, 'orig': [W, H], 'layers': layers}
+    mark_font_substituted(data)
     with open(os.path.join(out, 'layers', oid + '.json'), 'w', encoding='utf8') as f:
         json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
     pv_note = ''; tac = None

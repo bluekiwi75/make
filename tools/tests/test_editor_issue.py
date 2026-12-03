@@ -4,7 +4,7 @@ import io, json, os, re, sys
 
 import pytest
 
-from test_editor_stub import Ctx, browser, stub, shot, png_bytes, fill_field, wait_state  # noqa: F401
+from test_editor_stub import Ctx, browser, stub, shot, png_bytes, fill_field, wait_state, preview_ready  # noqa: F401
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 import ds_spec  # noqa: E402
@@ -219,6 +219,8 @@ def test_issue_flow(member, stub):
     assert pg.is_disabled('#iss-submit')          # 약관 동의 전
     shot(pg, 'iss-form')
     pg.check('#iss-agree')
+    assert pg.is_disabled('#iss-submit')          # 미리보기 확인 전 (A40)
+    preview_ready(pg)
     assert pg.is_enabled('#iss-submit')
     # 큰 규격을 고르면 그림 해상도를 다시 계산(더 낮아짐)
     p1 = pg.evaluate("window.__ds.slotPpi('Layer 4')")
@@ -233,14 +235,19 @@ def test_issue_flow(member, stub):
     pg.fill('#iss-w', '5000')                    # 도련 2mm 양쪽까지 넣으면 5004mm > PDF 한 장 한도
     assert '한 장의 PDF' in pg.inner_text('#iss-size-msg') and pg.is_disabled('#iss-submit')
     pg.fill('#iss-w', '4990')
+    assert pg.is_disabled('#iss-submit')          # 크기가 바뀌어 미리보기가 지금 내용과 다름
+    assert pg.get_attribute('#iss-pv', 'data-state') == 'stale' and '다시 만들어' in pg.inner_text('#pv-status')
+    preview_ready(pg)
     assert pg.is_enabled('#iss-submit')
     pg.check('#iss-marks')                       # 재단선 여백까지 넣으면 PDF 한 장 한도(5000mm) 넘음
     assert '한 장의 PDF' in pg.inner_text('#iss-size-msg') and pg.is_disabled('#iss-submit')
     pg.uncheck('#iss-marks')
     pg.select_option('#iss-bleed', '0')
     pg.fill('#iss-w', '508')
-    assert pg.inner_text('#iss-hout') == '84.8' and pg.is_enabled('#iss-submit')
+    assert pg.inner_text('#iss-hout') == '84.8' and pg.is_disabled('#iss-submit')
     pg.select_option('#iss-bleed', '3'); pg.check('#iss-marks')
+    preview_ready(pg)
+    assert pg.is_enabled('#iss-submit')
     shot(pg, 'iss-form-custom')
     pg.click('#iss-submit')
     # 진행: 대기(앞에 2건) -> 대기(앞에 1건) -> 만드는 중 -> 완료
@@ -254,7 +261,9 @@ def test_issue_flow(member, stub):
     assert {'대기 중 (앞에 2건)', '대기 중 (앞에 1건)', '만드는 중', '완료'} <= seen, seen
     posts = [c for c in stub.calls('POST') if c[2] == '/api/jobs']
     assert len(posts) == 1 and posts[0][0] > t_save
-    spec = posts[0][3]
+    spec = dict(posts[0][3])
+    pv_id = spec.pop('preview_id')
+    assert pv_id in stub.pvs and stub.pv_key(stub.pvs[pv_id]['spec']) == stub.pv_key(spec)    # 마지막 미리보기와 같은 내용
     assert spec == {'spec_version': 1, 'product_id': PID, 'design_id': did, 'size': {'w_mm': 508},
                     'edits': {'texts': [{'name': 'summer', 'text': '<i>'}], 'images': [{'name': SLOT, 'asset_id': aid}]},
                     'print': {'bleed_mm': 3, 'marks': True}, 'terms_version': 'draft-0'}
@@ -291,7 +300,7 @@ def test_issue_progress_resumes_after_close(member, stub):
     pg = member.page('?product=' + PID)
     fill_field(pg, 'dream', 'NIGHT')
     open_issue(pg)
-    pg.check('#iss-agree'); pg.click('#iss-submit')
+    pg.check('#iss-agree'); preview_ready(pg); pg.click('#iss-submit')
     pg.wait_for_function("document.getElementById('job-state').textContent.startsWith('대기 중 (앞에 3건)')")
     pg.click('#iss-close')
     n = len(stub.calls('GET', '/api/jobs/'))
@@ -310,7 +319,7 @@ def test_issue_states_failed_hold_expired(member, stub):
     def run(script, wait_text):
         stub.job_script = script
         open_issue(pg)
-        pg.check('#iss-agree'); pg.click('#iss-submit')
+        pg.check('#iss-agree'); preview_ready(pg); pg.click('#iss-submit')
         pg.wait_for_function('(t) => document.getElementById("job-state").textContent === t', arg=wait_text, timeout=8000)
 
     run([('rendering', {}), ('failed', {'error': '원본 파일을 열지 못했습니다 <script>x</script>'})], '만들지 못했습니다')
@@ -367,7 +376,7 @@ def test_issue_error_screens(member, stub):
     for reply, title, text in cases:
         stub.job_replies = [reply]
         open_issue(pg)
-        pg.check('#iss-agree'); pg.click('#iss-submit')
+        pg.check('#iss-agree'); preview_ready(pg); pg.click('#iss-submit')
         pg.wait_for_selector('#iss-stop:not([hidden])', timeout=5000)
         assert pg.inner_text('#stop-title') == title, (reply, pg.inner_text('#stop-title'))
         assert text in pg.inner_text('#stop-text'), (reply, pg.inner_text('#stop-text'))
@@ -397,14 +406,14 @@ def test_issue_error_screens(member, stub):
         pg.click('#iss-close')
     # 위험한 recheck_url(자바스크립트·다른 형식)은 링크로 만들지 않음
     stub.job_replies = [(401, {'error': '재확인', 'code': 'tier_recheck', 'recheck_url': 'javascript:alert(1)'}, [])]
-    open_issue(pg); pg.check('#iss-agree'); pg.click('#iss-submit')
+    open_issue(pg); pg.check('#iss-agree'); preview_ready(pg); pg.click('#iss-submit')
     pg.wait_for_selector('#iss-stop:not([hidden])')
     assert pg.locator('#stop-actions a').count() == 0
     pg.click('#iss-close')
     # 중복 접수(200 duplicate) -> 기존 작업을 보여 줌
     stub.jobs['DS-20261203-00000000BEEF'] = {'spec': {}, 'script': [('rendering', {})], 'i': 0, 'reissue': 0}
     stub.job_replies = [(200, {'id': 'DS-20261203-00000000BEEF', 'status': 'rendering', 'duplicate': True}, [])]
-    open_issue(pg); pg.check('#iss-agree'); pg.click('#iss-submit')
+    open_issue(pg); pg.check('#iss-agree'); preview_ready(pg); pg.click('#iss-submit')
     pg.wait_for_function("document.getElementById('job-state').textContent === '만드는 중'")
     assert '이미 요청한 작업' in pg.inner_text('#job-note') and pg.inner_text('#job-id') == 'DS-20261203-00000000BEEF'
     shot(pg, 'iss-duplicate')

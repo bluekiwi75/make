@@ -21,7 +21,8 @@
     textMaxLen: 200, historyMax: 60, historyMaxChars: 30000000,
     termsVersion: 'draft-0', termsText: null, termsUrl: null, contactUrl: null, pollMs: 5000, uploadTimeoutMs: 180000,
     minUploadPpi: 150, bleedChoices: [0, 1, 2, 3], bleedMaxMm: 3, sizeMinPct: 10, sizeMaxPct: 2000, sizeMaxLongMm: 10000,
-    pageMaxMm: 5000, marksSlugMm: 5, rightsVersion: 'draft-0', designMaxBytes: 2000000, designMaxAssets: 20, freeUpload: true
+    pageMaxMm: 5000, marksSlugMm: 5, rightsVersion: 'draft-0', designMaxBytes: 2000000, designMaxAssets: 20, freeUpload: true,
+    previewPollMs: 1000, previewSlowSec: 20, previewTimeoutSec: 180, ackOverlapText: null, ackColorText: null
   }, window.DS_CONFIG || {});
   var API = String(CFG.apiBase || '').replace(/\/+$/, '');
   var API_ORIGIN = location.origin;
@@ -59,6 +60,8 @@
   var TPL_SRC_RE = /^assets\/(?:[A-Za-z0-9_-]{1,64}\/)?[A-Za-z0-9_-]{1,64}\.(?:png|jpe?g)$/;
   var BIDI_RE = /[\u202A-\u202E\u2066-\u2069\u200E\u200F]/g;
   var FIT_MIN = 0.6, FIT_TOL = 1.02;                    // render_job.py: 최대 60%까지 줄이고 2% 넘으면 넘침
+  var ALIGN_KO = { left: '왼쪽', center: '가운데', right: '오른쪽' };
+  var CLOSED_MSG = '이 상품은 편집 칸을 준비 중입니다. 운영자 확인이 끝나면 글자를 바꾸고 인쇄 파일을 만들 수 있습니다. 지금은 원본 모양만 볼 수 있습니다.';
 
   var $ = function (id) { return document.getElementById(id); };
   var W = 1080, H = 1080, zoom = 1;
@@ -1085,9 +1088,27 @@
     if (!d || typeof d !== 'object' || !Array.isArray(d.layers)) throw new Error('format');
     var ed = d.editable && typeof d.editable === 'object' ? d.editable : {};
     var strs = function (a) { return (Array.isArray(a) ? a : []).filter(function (x) { return typeof x === 'string' && x.length <= 100; }); };
+    var pending = d.template === 'pending';
     return { source: 'server', product_id: pid, w: size(d.w, 1000), h: size(d.h, 1000), layers: d.layers.slice(0, 2000),
-      editable: { texts: strs(ed.texts), images: strs(ed.images) }, font_substituted: d.font_substituted === true,
-      trim_mm: d.trim_mm, sizes_mm: d.sizes_mm, bleed_default_mm: d.bleed_default_mm };
+      editable: pending ? { texts: [], images: [] } : { texts: strs(ed.texts), images: strs(ed.images) }, font_substituted: d.font_substituted === true,
+      trim_mm: d.trim_mm, sizes_mm: d.sizes_mm, bleed_default_mm: d.bleed_default_mm,
+      template: pending ? 'pending' : (d.template === 'approved' ? 'approved' : null), text_fields: normFields(d.text_fields) };
+  }
+  /* 칸별 선택 사항(D31, make_catalog 공개본 text_fields): {칸: {align, max_chars}} (목록 [{name, align, max_chars}]도 받음) */
+  var ALIGNS = { left: 1, center: 1, right: 1 };
+  function normFields(tf) {
+    var out = Object.create(null);
+    var put = function (n, o) {
+      if (typeof n !== 'string' || !n || n.length > 100 || !o || typeof o !== 'object' || Array.isArray(o)) return;
+      var f = {};
+      if (typeof o.align === 'string' && ALIGNS[o.align] === 1) f.align = o.align;
+      var mc = o.max_chars;
+      if (typeof mc === 'number' && isFinite(mc) && mc % 1 === 0 && mc > 0) f.max_chars = mc;
+      out[n] = f;
+    };
+    if (Array.isArray(tf)) tf.slice(0, 500).forEach(function (o) { if (o && typeof o === 'object') put(o.name, o); });
+    else if (tf && typeof tf === 'object') Object.keys(tf).slice(0, 500).forEach(function (n) { put(n, tf[n]); });
+    return out;
   }
   function tplSrc(t) {
     if (t.source === 'sample') return function (s) { return safeImgSrc(s) ? s : null; };
@@ -1117,6 +1138,14 @@
     ml.hidden = false;
     ml.textContent = mode === 'template' ? '템플릿 모드 · ' + tpl.product_id : '자유 모드';
     ml.title = mode === 'template' ? '표시된 칸만 바꿀 수 있고 인쇄 발급용 명세를 만들 수 있습니다' : '자유 편집 (PNG 저장만, 인쇄 발급 불가)';
+    var closed = mode === 'template' && tpl && tpl.closed;
+    document.body.classList.toggle('tpl-closed', !!closed);
+    ['issue', 'preview-print', 'save-spec'].forEach(function (id) {
+      var b = $(id); if (!b) return;
+      b.disabled = !!closed;
+      if (closed) b.setAttribute('aria-describedby', 'tpl-fields'); else b.removeAttribute('aria-describedby');
+    });
+    if (mode !== 'template') notice('tpl-closed', null);
     applySize(W, H, true);
   }
   function setFreeMode() {
@@ -1149,14 +1178,15 @@
       });
       list.forEach(function (o) { var k = (isText(o) ? 't:' : o.type + ':') + o.dsName; seen[k] = (seen[k] || 0) + 1; });
       tpl = { source: t.source, sample_id: t.sample_id || null, product_id: t.product_id, data: t,
-        texts: [], images: [], objs: {}, orig: {}, origImg: {}, base: {}, notes: {}, over: {}, uploading: {}, lowPpi: {} };
+        texts: [], images: [], objs: {}, orig: {}, origImg: {}, base: {}, notes: {}, over: {}, edge: {}, uploading: {}, lowPpi: {},
+        fields: t.text_fields || Object.create(null), closed: false };
       list.forEach(function (o) {
         canvas.add(o);
         var n = o.dsName;
         if (isText(o) && t.editable.texts.indexOf(n) >= 0 && seen['t:' + n] === 1) {
           editableObj(o);
           tpl.texts.push(n); tpl.objs[n] = o; tpl.orig[n] = nfc(o.text);
-          tpl.base[n] = { fontSize: o.fontSize, psd: o.originX === 'center' };
+          tpl.base[n] = { fontSize: o.fontSize, psd: o.originX === 'center', left: o.left, top: o.top, angle: o.angle || 0 };
         } else if (o.type === 'image' && t.editable.images.indexOf(n) >= 0 && seen['image:' + n] === 1) {
           editableObj(o);
           tpl.images.push(n); tpl.objs[n] = o; tpl.origImg[n] = o;
@@ -1168,8 +1198,11 @@
         return Math.abs(A.top - B.top) > 8 ? A.top - B.top : A.left - B.left;
       };
       tpl.texts.sort(order); tpl.images.sort(order);
+      /* D31: 승인 전(pending) 상품이거나 편집 칸이 하나도 없으면 "준비 중" — 편집·미리보기·발급을 막는다 */
+      tpl.closed = t.template === 'pending' || (!tpl.texts.length && !tpl.images.length);
       mode = 'template';
       lock = false;
+      pvReset();
       setModeUi();
       buildFields();
       syncSlotLocks();
@@ -1178,6 +1211,7 @@
       canvas.requestRenderAll();
       notice('tpl', bad || failed ? '템플릿 그림 ' + (bad + failed) + '개를 불러오지 못했습니다' + (bad ? ' (허용하지 않는 주소 ' + bad + '개 차단)' : '') + '.' : null);
       notice('subst', t.font_substituted ? '이 상품의 원본 글꼴 일부가 대체 글꼴로 표시·인쇄됩니다.' : null);
+      notice('tpl-closed', tpl.closed ? CLOSED_MSG : null);
       resetHistory();
       snapNow(true);
       updateUndo();
@@ -1191,6 +1225,19 @@
     o.initDimensions();
     return o.calcTextWidth();
   }
+  /* 정렬(D31: 운영자가 칸마다 지정, text_fields.align): 렌더처럼 원래 글자 상자의 왼쪽 끝/가운데/오른쪽 끝을 고정점으로 새 글자를 놓는다.
+     지정이 없으면 지금까지처럼 AI는 왼쪽, PSD는 가운데. */
+  function fieldAlign(n) {
+    var f = tpl && tpl.fields[n];
+    return f && f.align ? f.align : null;
+  }
+  function fieldMax(n) {
+    var f = tpl && tpl.fields[n];
+    return f && f.max_chars ? Math.min(CFG.textMaxLen, f.max_chars) : null;
+  }
+  function fieldLen(n, v) {      // ds_spec.validate와 같게: 칸 한도는 줄바꿈을 빼고 센다
+    return fieldMax(n) ? cpLen(nfc(v).replace(/\n/g, '')) : cpLen(nfc(v));
+  }
   function fitText(n) {
     var o = tpl.objs[n], b = tpl.base[n], cur = o.text;
     var wO = natWidth(o, tpl.orig[n], b.fontSize);
@@ -1198,16 +1245,26 @@
     var ratio = wO > 0 ? wN / wO : (wN > 0 ? Infinity : 1);
     var k = ratio > 1 ? Math.max(FIT_MIN, 1 / ratio) : 1;
     var over = ratio * k > FIT_TOL + 1e-9;
+    var al = fieldAlign(n), o0, o1, n0, n1;
     if (b.psd) {
       var fs = b.fontSize * k;
       var w = natWidth(o, cur, fs);
-      o.set({ text: cur, fontSize: fs, width: Math.max(4, w + 2), scaleX: 1 });
+      var sh = al === 'left' ? (w - wO) / 2 : al === 'right' ? (wO - w) / 2 : 0;
+      var rad = b.angle * Math.PI / 180;
+      o.set({ text: cur, fontSize: fs, width: Math.max(4, w + 2), scaleX: 1, left: b.left + sh * Math.cos(rad), top: b.top + sh * Math.sin(rad) });
+      o0 = b.left - wO / 2; o1 = b.left + wO / 2; n0 = b.left + sh - w / 2; n1 = b.left + sh + w / 2;
     } else {
-      o.set({ text: cur, fontSize: b.fontSize, width: Math.max(4, wN + 2), scaleX: k });
+      var wd = wN * k;
+      var x = al === 'center' ? b.left + (wO - wd) / 2 : al === 'right' ? b.left + wO - wd : b.left;
+      o.set({ text: cur, fontSize: b.fontSize, width: Math.max(4, wN + 2), scaleX: k, left: x });
+      o0 = b.left; o1 = b.left + wO; n0 = x; n1 = x + wd;
     }
     o.initDimensions(); o.setCoords(); o.dirty = true;
+    /* 정렬 기준으로 놓았을 때 판(캔버스) 가장자리 밖으로 원래보다 더 나가면 경고(막지는 않음 — 실제 판단은 서버 미리보기) */
+    var edge = !over && ((n0 < -0.5 && n0 < o0 - 0.5) || (n1 > W + 0.5 && n1 > o1 + 0.5));
     tpl.over[n] = over;
-    return { ratio: ratio, k: k, over: over };
+    tpl.edge[n] = edge;
+    return { ratio: ratio, k: k, over: over, edge: edge, align: al };
   }
   function refitAll() {
     if (mode !== 'template' || !tpl) return;
@@ -1228,21 +1285,31 @@
     var o = tpl.objs[n];
     var inp = li.querySelector('input,textarea');
     if (inp && document.activeElement !== inp && inp.value !== o.text) inp.value = o.text;
-    var len = cpLen(nfc(o.text));
-    li.querySelector('.cnt').textContent = len + '/' + CFG.textMaxLen;
+    var fm = fieldMax(n), max = fm || CFG.textMaxLen;
+    li.querySelector('.cnt').textContent = fieldLen(n, o.text) + '/' + max;
     var msg = li.querySelector('.msg');
     msg.className = 'msg';
     li.classList.toggle('over', !!fit.over);
-    if (limitHit) { msg.textContent = CFG.textMaxLen + '자까지만 입력할 수 있습니다. 넘는 글자는 잘렸습니다.'; msg.classList.add('err'); }
+    li.classList.toggle('edge', !!fit.edge);
+    if (limitHit) { msg.textContent = max + '자까지만 입력할 수 있습니다' + (fm ? '(이 칸의 글자 수 한도, 줄바꿈 제외)' : '') + '. 넘는 글자는 잘렸습니다.'; msg.classList.add('err'); }
     else if (fit.over) { msg.textContent = '글자가 너무 깁니다. 인쇄할 때 60%까지 줄여도 칸을 넘칩니다. 글자를 줄여 주세요.'; msg.classList.add('err'); }
+    else if (fit.edge) {
+      msg.textContent = (fit.align ? ALIGN_KO[fit.align] + ' 기준으로 놓으면' : '글자가') + ' 판 가장자리 밖으로 나갈 수 있습니다. 글자를 줄이거나 "인쇄 결과 미리보기"로 확인해 주세요.';
+      msg.classList.add('warn');
+    }
     else if (fit.k < 0.999) { msg.textContent = '칸에 맞추려고 글자 폭을 ' + Math.round(fit.k * 100) + '%로 줄여 넣습니다.'; msg.classList.add('warn'); }
     else msg.textContent = '';
   }
   function setTplText(n, raw) {
     var o = tpl.objs[n];
     var multi = tpl.orig[n].indexOf('\n') >= 0;
-    var v = cleanInput(raw, multi), hit = false;
+    var v = cleanInput(raw, multi), hit = false, fm = fieldMax(n);
     if (cpLen(nfc(v)) > CFG.textMaxLen) { v = Array.from(nfc(v)).slice(0, CFG.textMaxLen).join(''); hit = true; }
+    if (fm && fieldLen(n, v) > fm) {      // 칸별 한도(D31 max_chars): 줄바꿈을 빼고 fm자까지만 남긴다
+      var cnt = 0, keep = [];
+      Array.from(nfc(v)).forEach(function (ch) { if (ch === '\n') { if (cnt < fm) keep.push(ch); } else if (cnt < fm) { keep.push(ch); cnt++; } });
+      v = keep.join(''); hit = true;
+    }
     o.set('text', v);
     var fit = fitText(n);
     updateField(n, fit, hit);
@@ -1262,7 +1329,13 @@
       var b = document.createElement('span'); b.className = 'no'; b.textContent = String(no);
       var nm = document.createElement('label'); nm.className = 'nm'; nm.textContent = n;
       var cnt = document.createElement('span'); cnt.className = 'cnt';
-      fh.appendChild(b); fh.appendChild(nm); fh.appendChild(cnt);
+      fh.appendChild(b); fh.appendChild(nm);
+      if (fieldAlign(n)) {
+        var al = document.createElement('span'); al.className = 'al'; al.textContent = ALIGN_KO[fieldAlign(n)];
+        al.title = '인쇄할 때 원래 글자의 ' + ALIGN_KO[fieldAlign(n)] + '을 기준으로 새 글자를 놓습니다';
+        fh.appendChild(al);
+      }
+      fh.appendChild(cnt);
       var multi = tpl.orig[n].indexOf('\n') >= 0;
       var inp = document.createElement(multi ? 'textarea' : 'input');
       if (!multi) inp.type = 'text'; else inp.rows = 2;
@@ -1305,9 +1378,10 @@
       li.appendChild(fh); li.appendChild(row); li.appendChild(prog); li.appendChild(msg); li.appendChild(ppi);
       ol.appendChild(li);
     });
-    if (!no) {
+    if (!no || tpl.closed) {
       var e = document.createElement('li');
-      e.textContent = '이 상품에는 편집할 수 있는 칸이 없습니다.';
+      e.className = 'closed';
+      e.textContent = CLOSED_MSG;
       ol.appendChild(e);
     }
   }
@@ -1383,7 +1457,7 @@
         var c = o.clipPath; x0 = Math.max(0, c.left); y0 = Math.max(0, c.top); x1 = Math.min(W, c.left + c.width); y1 = Math.min(H, c.top + c.height);
       }
       var d = document.createElement('div');
-      d.className = 'box' + (tpl.over[n] ? ' over' : '') + (act === o ? ' cur' : '');
+      d.className = 'box' + (tpl.over[n] ? ' over' : tpl.edge[n] ? ' edge' : '') + (act === o ? ' cur' : '');
       d.setAttribute('data-name', n);
       d.style.left = (x0 * zoom - 3) + 'px'; d.style.top = (y0 * zoom - 3) + 'px';
       d.style.width = Math.max(6, (x1 - x0) * zoom + 6) + 'px'; d.style.height = Math.max(6, (y1 - y0) * zoom + 6) + 'px';
@@ -1430,7 +1504,10 @@
   function getEditIssues() {
     if (mode !== 'template' || !tpl) return [];
     var out = [];
-    tpl.texts.forEach(function (n) { if (tpl.over[n]) out.push({ name: n, code: 'overflow', msg: '글자가 칸을 넘칩니다' }); });
+    tpl.texts.forEach(function (n) {
+      if (tpl.over[n]) out.push({ name: n, code: 'overflow', msg: '글자가 칸을 넘칩니다' });
+      else if (tpl.edge[n]) out.push({ name: n, code: 'edge', msg: '판 가장자리 밖으로 나갈 수 있습니다' });
+    });
     tpl.images.forEach(function (n) {
       var o = tpl.objs[n];
       if (tpl.uploading[n]) out.push({ name: n, code: 'uploading', msg: '그림을 올리는 중입니다' });
@@ -2384,7 +2461,7 @@
   function closeIssue() { stopPolling(); var d = $('dlg-issue'); if (d.open) d.close(); }
   $('iss-close').addEventListener('click', closeIssue);
   $('iss-cancel').addEventListener('click', closeIssue);
-  $('dlg-issue').addEventListener('close', stopPolling);
+  $('dlg-issue').addEventListener('close', function () { stopPolling(); pvStop(); });
 
   /* 규격 목록: 카탈로그 sizes_mm + 직접 입력 (세로는 원본 비율, D12) */
   function sizeOptions() {
@@ -2442,6 +2519,7 @@
     getEditIssues().forEach(function (i) {
       if (i.code === 'not_uploaded') ul.appendChild(mkLi('그림 "' + i.name + '": 서버에 올리지 않은 그림이라 원본 그림으로 만듭니다.', 'warn'));
       if (i.code === 'overflow') ul.appendChild(mkLi('글자 "' + i.name + '": 칸을 넘칩니다. 글자를 줄여야 만들 수 있습니다.', 'err'));
+      if (i.code === 'edge') ul.appendChild(mkLi('글자 "' + i.name + '": 판 가장자리 밖으로 나갈 수 있습니다. 인쇄 결과 미리보기로 확인해 주세요.', 'warn'));
       if (i.code === 'uploading') ul.appendChild(mkLi('그림 "' + i.name + '": 아직 올리는 중입니다.', 'err'));
     });
     if (!ed.texts.length && !ed.images.length) ul.appendChild(mkLi('바꾼 칸이 없습니다. 원본 그대로 만듭니다.'));
@@ -2488,11 +2566,12 @@
     msg.className = 'msg' + (sc.ok ? '' : ' err'); msg.textContent = sc.ok ? '' : sc.msg;
     if (sc.ok && sc.w && sc.w !== issueW) { issueW = sc.w; updateAllSlots(); renderSummary(); }
     var issues = getEditIssues().filter(function (i) { return i.code === 'overflow' || i.code === 'uploading'; });
+    pvRender();
     var b = $('iss-submit');
     b.hidden = !!formState.hideSubmit;
-    b.disabled = iss.busy || formState.block || !sc.ok || issues.length > 0 || !$('iss-agree').checked;
+    b.disabled = iss.busy || formState.block || !sc.ok || issues.length > 0 || !$('iss-agree').checked || !pvOk();
   }
-  ['iss-size', 'iss-w', 'iss-bleed', 'iss-marks', 'iss-agree'].forEach(function (id) {
+  ['iss-size', 'iss-w', 'iss-bleed', 'iss-marks', 'iss-agree', 'pv-ack-overlap', 'pv-ack-color'].forEach(function (id) {
     $(id).addEventListener(id === 'iss-w' ? 'input' : 'change', function () {
       if (id === 'iss-size') {
         var c = $('iss-size').value === 'custom';
@@ -2502,6 +2581,295 @@
       refreshSubmit();
     });
   });
+  /* ---------- 인쇄 결과 미리보기 (A40, D30) ----------
+     POST /api/previews(편집 명세 v1, 발급 건수에 세지 않음) -> {id, status} -> GET /api/previews/<id> 조회
+     -> ready면 GET /api/previews/<id>/png 그림 + overlaps 상자 표시. 서버 값은 모두 textContent로만 넣는다.
+     만들기 단추: 지금 내용과 같은 미리보기 + ② 확인(색·인쇄 결과 차이) + (겹침·넘침이 있으면) ① 확인. 서버가 미리보기를
+     지원하지 않으면(404·405·501) ②만 확인하고 예전처럼 만든다(그때는 서버 자동 검사가 겹침을 보류로 처리 — D30 1층). */
+  var PV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+  var PV_PNG_RE = /^\/api\/previews\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/png(?:\?[A-Za-z0-9=&_.%-]{0,200})?$/;
+  var PV_REASON = { overflow: '글자가 칸을 넘칠 수 있음', overlap: '다른 글자와 겹칠 수 있음', safe_margin: '재단선 안쪽 안전 여백 밖으로 나감',
+    missing_glyph: '글꼴에 없는 글자가 있음', unsupported: '지원하지 않는 글자 속성' };
+  var pv = null;
+  function pvStop() {
+    if (!pv) return;
+    clearTimeout(pv.timer); pv.timer = null;
+    clearInterval(pv.tick); pv.tick = null;
+  }
+  function pvReset() {
+    pvStop();
+    pv = { gen: (pv ? pv.gen : 0) + 1, state: 'none', id: null, key: null, data: null, err: '', t0: 0, phase: null, expiresAt: null };
+    if ($('pv-ack-overlap')) { $('pv-ack-overlap').checked = false; $('pv-ack-color').checked = false; }
+    if ($('iss-pv')) pvRender();
+  }
+  /* 미리보기와 발급이 같은 내용인지: 서버 spec_hash와 같은 항목(상품·크기·편집·인쇄 옵션) */
+  function pvKey(spec) { return spec ? JSON.stringify([spec.product_id, spec.size || null, spec.edits, spec.print]) : null; }
+  function pvExpired() { return !!(pv && pv.expiresAt && Date.now() > pv.expiresAt); }
+  function pvCurrent() {
+    if (!pv || pv.state !== 'ready' || pvExpired() || mode !== 'template' || !tpl) return false;
+    return pvKey(issueSpec()) === pv.key;
+  }
+  function pvNeedOverlapAck() { return !!(pv && pv.data && (pv.data.overlaps.length || pv.data.blocking || pv.data.needsAck)); }
+  /* 서버가 미리보기를 쓰지 못하게 알림(me.preview: enabled false = 서버에 렌더 설정 없음, allowed false = 이 등급은 미리보기 없음) */
+  function pvNoService() {
+    var mp = srv.me && srv.me.preview;
+    if (!mp || typeof mp !== 'object') return null;
+    if (mp.enabled === false) return 'unsupported';
+    if (mp.allowed === false) return 'notallowed';
+    return null;
+  }
+  function pvDayLeft() {
+    var mp = srv.me && srv.me.preview;
+    return mp && typeof mp === 'object' && typeof mp.day_left === 'number' && isFinite(mp.day_left) ? mp.day_left : null;
+  }
+  function pvOk() {
+    if (!pv) return false;
+    if (pv.state === 'unsupported' || pv.state === 'notallowed') return $('pv-ack-color').checked;
+    return pvCurrent() && $('pv-ack-color').checked && (!pvNeedOverlapAck() || $('pv-ack-overlap').checked);
+  }
+  function pvBlockedReason() {
+    if (!srv.on) return '로그인해야 미리보기를 만들 수 있습니다.';
+    if (!tpl || tpl.closed) return CLOSED_MSG;
+    if (!sizeCheck().ok) return '출력 크기를 먼저 바르게 정해 주세요.';
+    if (getEditIssues().some(function (i) { return i.code === 'overflow' || i.code === 'uploading'; }))
+      return '넘치는 글자나 아직 올리는 중인 그림이 있어 미리보기를 만들 수 없습니다. 먼저 고쳐 주세요.';
+    return '';
+  }
+  function pvElapsed() { return Math.max(0, Math.round((Date.now() - pv.t0) / 1000)); }
+  function pvFail(state, msg) {
+    pvStop();
+    pv.state = state; pv.err = msg;
+    pvRender(); refreshSubmit();
+  }
+  function pvStart() {
+    if (mode !== 'template' || !tpl || !pv) return;
+    if (pvBlockedReason()) { pvRender(); return; }
+    var ns = pvNoService();
+    if (ns) { pvStop(); pv.state = ns; pvRender(); refreshSubmit(); return; }
+    var spec = issueSpec();
+    pvStop();
+    var gen = ++pv.gen;
+    pv.state = 'requesting'; pv.key = pvKey(spec); pv.id = null; pv.data = null; pv.err = ''; pv.t0 = Date.now(); pv.phase = null; pv.expiresAt = null;
+    $('pv-ack-overlap').checked = false; $('pv-ack-color').checked = false;
+    pvRender(); refreshSubmit();
+    api('POST', '/api/previews', spec).then(function (r) {
+      if (gen !== pv.gen) return;
+      var d = r.data || {}, code = d.code;
+      if ((r.status === 200 || r.status === 201 || r.status === 202) && typeof d.id === 'string' && PV_ID_RE.test(d.id)) {
+        pv.id = d.id;
+        var mp = srv.me && srv.me.preview;
+        if (mp && typeof mp === 'object' && typeof d.day_left === 'number') mp.day_left = d.day_left;
+        if (d.status === 'ready') { pvPoll(true); return; }     // 같은 내용의 준비된 미리보기를 서버가 다시 씀(reused): 정보를 받아 온다
+        pvApply(d, r);
+        return;
+      }
+      if (r.status === 401) { loggedOut(); pvFail('failed', '로그인이 만료되었습니다. 다시 로그인한 뒤 미리보기를 만들 수 있습니다.'); return; }
+      if (r.status === 429) {
+        pvFail('limited', (code === 'preview_day_limit' || code === 'day_limit' ? '오늘 만들 수 있는 미리보기 수를 모두 썼습니다' : '미리보기 요청이 너무 많습니다') +
+          (d.error ? ' (' + serverMsg(r, '') + ')' : '') + '.' + retryAt(r));
+        return;
+      }
+      if (r.status === 404 || r.status === 405 || r.status === 501 || (r.status === 503 && code === 'preview_unavailable')) {
+        pvStop(); pv.state = 'unsupported'; pvRender(); refreshSubmit(); return;
+      }
+      if (r.status === 403 && (code === 'tier_forbidden' || code === 'tier_recheck')) {
+        pvFail('failed', '지금 회원 등급으로는 미리보기를 만들 수 없습니다: ' + serverMsg(r, '')); return;
+      }
+      if (r.status >= 400 && r.status < 500) { pvFail('failed', '미리보기 요청을 받지 않았습니다: ' + serverMsg(r, '')); return; }
+      pvFail('failed', '서버에 문제가 있어 미리보기를 만들지 못했습니다. 잠시 뒤 다시 시도해 주세요. ' + serverMsg(r, ''));
+    }, function () {
+      if (gen !== pv.gen) return;
+      pvFail('failed', '서버에 연결하지 못해 미리보기를 요청하지 못했습니다. 연결을 확인하고 다시 시도해 주세요.');
+    });
+  }
+  function pvTimedOut() { return Date.now() - pv.t0 > Math.max(10, Number(CFG.previewTimeoutSec) || 180) * 1000; }
+  function pvTimeout() {
+    pvFail('timeout', '미리보기가 ' + pvElapsed() + '초 안에 끝나지 않아 기다리기를 멈췄습니다. 서버가 바쁠 수 있습니다. 잠시 뒤 다시 시도해 주세요.');
+  }
+  function pvSchedule(ms) {
+    clearTimeout(pv.timer);
+    if (ms == null) ms = Math.max(200, Number(CFG.previewPollMs) || 1000);
+    var gen = pv.gen;
+    pv.timer = setTimeout(function () { if (gen === pv.gen) pvPoll(); }, ms);
+    if (!pv.tick) pv.tick = setInterval(function () { if (pv.state === 'waiting') pvRender(); }, 1000);
+  }
+  function pvApply(d, r) {
+    var st = d.status;
+    if (st === 'ready') { pvShow(d); return; }
+    if (st === 'failed') {
+      pvFail('failed', '미리보기를 만들지 못했습니다' + (typeof d.error === 'string' && d.error ? ' (사유: ' + d.error.slice(0, 200) + ')' : '') +
+        '. 다시 시도해 주세요. 계속 실패하면 문의해 주세요.');
+      return;
+    }
+    if (st === 'expired') { pvFail('failed', '미리보기를 볼 수 있는 기간이 지났습니다. 다시 만들어 주세요.'); return; }
+    if (st !== 'queued' && st !== 'rendering') {
+      pvFail('failed', (typeof d.error === 'string' && d.error ? d.error.slice(0, 200) + '. ' : '미리보기 상태를 알 수 없습니다. ') + '다시 만들어 주세요.');
+      return;
+    }
+    pv.state = 'waiting'; pv.phase = st;
+    if (pvTimedOut()) { pvTimeout(); return; }
+    pvRender();
+    pvSchedule(waitMs(d, r));
+  }
+  function pvPoll(force) {
+    var gen = pv.gen, id = pv.id;
+    if (!id || (!force && (pv.state !== 'waiting' || !$('dlg-issue').open))) return;
+    api('GET', '/api/previews/' + encodeURIComponent(id)).then(function (r) {
+      if (gen !== pv.gen) return;
+      if (r.status === 200 && r.data && typeof r.data.status === 'string') { pvApply(r.data, r); return; }
+      if (r.status === 401) { loggedOut(); pvFail('failed', '로그인이 만료되었습니다. 다시 로그인한 뒤 미리보기를 만들 수 있습니다.'); return; }
+      if (r.status === 404) { pvFail('failed', '미리보기를 찾을 수 없습니다(기간이 지났거나 새 미리보기로 바뀌었습니다). 다시 만들어 주세요.'); return; }
+      if (pvTimedOut()) { pvTimeout(); return; }
+      if (r.status === 429 || r.status >= 500) { pv.note = r.status === 429 ? '상태 확인 요청이 잦아 조금 늦게 확인합니다.' : '상태를 확인하지 못해 잠시 뒤 다시 확인합니다.'; pvRender(); pvSchedule(waitMs(null, r)); return; }
+      pvFail('failed', '미리보기 상태를 확인하지 못했습니다: ' + serverMsg(r, ''));
+    }, function () {
+      if (gen !== pv.gen) return;
+      if (pvTimedOut()) { pvTimeout(); return; }
+      pv.note = '연결이 끊겨 잠시 뒤 다시 확인합니다.'; pvRender(); pvSchedule(null);
+    });
+  }
+  function pvBox(b) {
+    return Array.isArray(b) && b.length === 4 && b.every(function (v) { return typeof v === 'number' && isFinite(v); }) ? b.slice() : null;
+  }
+  function pvTime(v) {
+    if (typeof v === 'number' && isFinite(v) && v > 0) return v < 1e12 ? v * 1000 : v;
+    if (typeof v === 'string' && v) { var t = Date.parse(v.length <= 19 ? v.replace(' ', 'T') : v); return isFinite(t) ? t : null; }
+    return null;
+  }
+  function pvShow(d) {
+    pvStop();
+    var str = function (v, n) { return typeof v === 'string' ? v.slice(0, n) : ''; };
+    var overlaps = (Array.isArray(d.overlaps) ? d.overlaps : []).filter(function (o) { return o && typeof o === 'object'; }).slice(0, 50).map(function (o) {
+      return { name: str(o.name, 100) || '(이름 없음)', reason: PV_REASON[o.reason] ? o.reason : 'other', detail: str(o.detail, 200),
+        other: str(o.other, 100), box: pvBox(o.box_px), otherBox: pvBox(o.other_box_px) };
+    });
+    var warnings = (Array.isArray(d.warnings) ? d.warnings : []).filter(function (w) { return typeof w === 'string' && w; }).slice(0, 20)
+      .map(function (w) { return w.slice(0, 300); });
+    pv.data = { overlaps: overlaps, warnings: warnings, blocking: d.blocking === true || (Array.isArray(d.blocking) && d.blocking.length > 0),
+      needsAck: d.needs_ack_overlaps === true };
+    pv.expiresAt = pvTime(d.expires);
+    pv.state = 'loading';
+    pvRender();
+    var url = API + (typeof d.png_url === 'string' && PV_PNG_RE.test(d.png_url) ? d.png_url : '/api/previews/' + encodeURIComponent(pv.id) + '/png');
+    var img = $('pv-img'), gen = pv.gen;
+    img.onload = function () {
+      if (gen !== pv.gen) return;
+      pv.state = 'ready'; pv.err = '';
+      pvRender(); refreshSubmit();
+    };
+    img.onerror = function () {
+      if (gen !== pv.gen) return;
+      pvFail('failed', '미리보기 그림을 불러오지 못했습니다. 다시 시도해 주세요.');
+    };
+    if (CROSS) img.crossOrigin = 'use-credentials'; else img.removeAttribute('crossorigin');
+    img.src = url;
+  }
+  function pvDrawBoxes() {
+    var box = $('pv-boxes'), img = $('pv-img');
+    box.textContent = '';
+    if (!pv.data || !img.naturalWidth) return;
+    var iw = img.naturalWidth, ih = img.naturalHeight;
+    var put = function (b, cls, label, name) {
+      var x0 = Math.max(0, Math.min(b[0], b[2])), x1 = Math.min(iw, Math.max(b[0], b[2]));
+      var y0 = Math.max(0, Math.min(b[1], b[3])), y1 = Math.min(ih, Math.max(b[1], b[3]));
+      if (x1 <= x0 || y1 <= y0) { x1 = Math.min(iw, x0 + 2); y1 = Math.min(ih, y0 + 2); }
+      var e = document.createElement('div');
+      e.className = 'pvbox ' + cls;
+      e.setAttribute('data-name', name);
+      e.style.left = (x0 / iw * 100) + '%'; e.style.top = (y0 / ih * 100) + '%';
+      e.style.width = ((x1 - x0) / iw * 100) + '%'; e.style.height = ((y1 - y0) / ih * 100) + '%';
+      if (label) { var t = document.createElement('b'); t.textContent = label; e.appendChild(t); }
+      box.appendChild(e);
+    };
+    pv.data.overlaps.forEach(function (o, i) {
+      if (o.otherBox) put(o.otherBox, 'other', '', o.other);
+      if (o.box) put(o.box, 'r-' + o.reason, String(i + 1), o.name);
+    });
+  }
+  function pvRender() {
+    var sec = $('iss-pv');
+    if (!sec || !pv) return;
+    var st = pv.state, cur = pvCurrent(), stale = st === 'ready' && !cur;
+    var busy = st === 'requesting' || st === 'waiting' || st === 'loading';
+    var specNow = mode === 'template' && tpl ? pvKey(issueSpec()) : null;
+    var busyOld = busy && specNow !== pv.key;      // 요청한 뒤 내용이 바뀜 -> 새로 요청할 수 있게
+    sec.setAttribute('data-state', stale ? 'stale' : st);
+    var why = pvBlockedReason();
+    var b = $('pv-start');
+    b.disabled = !!why || (busy && !busyOld);
+    b.textContent = busy && !busyOld ? '미리보기 만드는 중…' : st === 'none' || st === 'unsupported' || st === 'notallowed' ? '인쇄 결과 미리보기' : '미리보기 다시 만들기';
+    if (st === 'notallowed' || st === 'unsupported') b.disabled = true;
+    b.classList.toggle('primary', st === 'none' || stale || busyOld || st === 'failed' || st === 'timeout');
+    $('pv-prog').hidden = !busy;
+    var msg = $('pv-status'), text = '', cls = '';
+    if (st === 'none') text = why || '인쇄 파일을 만들기 전에 미리보기를 만들어 확인해야 합니다.';
+    else if (st === 'requesting') text = '미리보기를 요청하는 중…';
+    else if (st === 'waiting') {
+      var secs = pvElapsed(), slow = secs >= Math.max(1, Number(CFG.previewSlowSec) || 20);
+      text = (pv.phase === 'queued' ? '미리보기 차례를 기다리는 중' : '서버가 미리보기를 만드는 중') + ' · ' + secs + '초 지남' +
+        (slow ? ' — 평소보다 오래 걸리고 있습니다. 계속 기다리거나 다시 요청할 수 있습니다.' : '') + (pv.note ? ' ' + pv.note : '');
+      if (slow) cls = 'warn';
+    } else if (st === 'loading') text = '미리보기 그림을 불러오는 중…';
+    else if (stale) {
+      text = pvExpired() ? '미리보기를 볼 수 있는 기간이 지났습니다. 다시 만들어 주세요.' :
+        '편집 내용이나 크기·도련·재단선 선택이 바뀌어 이 미리보기는 지금 내용과 다릅니다. 다시 만들어 주세요.';
+      cls = 'warn';
+    } else if (st === 'ready') {
+      var n = pv.data.overlaps.length;
+      text = n ? '자동 검사에서 확인할 곳 ' + n + '곳을 찾아 그림에 표시했습니다. 그림을 보고 아래 두 가지를 확인해 주세요.' :
+        (pv.data.blocking ? '자동 검사에서 확인할 항목이 있습니다. 아래 내용을 보고 확인해 주세요.' :
+          '자동 검사에서 표시할 겹침·넘침은 찾지 못했습니다. 자동 검사는 모든 문제를 찾지 못하므로 그림을 직접 보고 확인해 주세요.');
+      if (n || pv.data.blocking) cls = 'warn';
+    } else if (st === 'unsupported') {
+      text = '이 서버는 아직 인쇄 결과 미리보기를 지원하지 않습니다. 미리보기 없이 만들 수 있으며, 서버 자동 검사에서 글자 겹침·넘침이 보이면 보류됩니다.';
+      cls = 'warn';
+    } else if (st === 'notallowed') {
+      text = '지금 회원 등급으로는 인쇄 결과 미리보기를 쓸 수 없습니다. 서버 자동 검사에서 글자 겹침·넘침이 보이면 보류됩니다.';
+      cls = 'warn';
+    } else { text = pv.err; cls = 'err'; }
+    var left = pvDayLeft();
+    if (left != null && (st === 'none' || st === 'ready' || stale || st === 'failed' || st === 'limited')) text += ' (오늘 남은 미리보기 ' + left + '회)';
+    if (busyOld && !why) { text += ' (요청한 뒤 내용이 바뀌었습니다. 다시 만들어야 합니다.)'; cls = 'warn'; }
+    msg.className = 'msg' + (cls ? ' ' + cls : '');
+    msg.textContent = text;
+    var acts = $('pv-actions'); acts.textContent = '';
+    if ((st === 'waiting' && pvElapsed() >= (Number(CFG.previewSlowSec) || 20)) || st === 'failed' || st === 'timeout' || st === 'limited') {
+      if (!why) acts.appendChild(btn(st === 'waiting' ? '새로 요청하기' : '다시 시도', pvStart));
+    }
+    var show = (st === 'ready') && pv.data;
+    $('pv-fig').hidden = !show;
+    $('pv-wrap').classList.toggle('stale', stale);
+    $('pv-stale').hidden = !stale;
+    $('pv-stale').textContent = stale ? '지금 내용과 다른 미리보기' : '';
+    var ol = $('pv-overlaps'), wl = $('pv-warnings');
+    ol.textContent = ''; wl.textContent = '';
+    if (show) {
+      var img = $('pv-img');
+      $('pv-cap').textContent = '서버가 만든 저해상도 그림(' + img.naturalWidth + '×' + img.naturalHeight + 'px, 워터마크 포함)입니다. 실제 인쇄 파일은 해상도가 다르고, 색은 모니터에 따라 다르게 보입니다.' +
+        (pv.expiresAt ? ' 볼 수 있는 기한: ' + fmtTime(pv.expiresAt) + '.' : '');
+      pvDrawBoxes();
+      pv.data.overlaps.forEach(function (o, i) {
+        var li = document.createElement('li'); li.className = 'warn'; li.setAttribute('data-name', o.name);
+        var no = document.createElement('span'); no.className = 'pvno'; no.textContent = String(i + 1);
+        var t = document.createElement('span');
+        t.textContent = '"' + o.name + '": ' + (PV_REASON[o.reason] || '확인이 필요함') + (o.other ? ' (상대: "' + o.other + '")' : '') + (o.detail ? ' — ' + o.detail : '') +
+          (o.box ? '' : ' (위치 정보 없음)');
+        li.appendChild(no); li.appendChild(t); ol.appendChild(li);
+      });
+      if (pv.data.blocking) ol.appendChild(mkLi('이 상태로 만들기를 요청하면 자동 검사에서 보류(운영자 확인 대기)될 수 있습니다. 글자를 고쳐 미리보기를 다시 만드는 것을 권합니다.', 'err'));
+      pv.data.warnings.forEach(function (w) { wl.appendChild(mkLi(w, 'warn')); });
+    }
+    var need = show && pvNeedOverlapAck();
+    $('pv-ack-overlap-row').hidden = !need;
+    var ao = $('pv-ack-overlap'), ac = $('pv-ack-color');
+    ao.disabled = !(cur && need);
+    ac.disabled = !(cur || st === 'unsupported' || st === 'notallowed');
+    if (ao.disabled) ao.checked = false;
+    if (ac.disabled) ac.checked = false;
+  }
+  $('pv-start').addEventListener('click', function () { pvStart(); });
+  $('pv-img').addEventListener('load', function () { if (pv && pv.state === 'ready') pvDrawBoxes(); });
+
   function buildForm() {
     var sel = $('iss-size'); sel.textContent = '';
     var opts = sizeOptions(), cur = outWmm();
@@ -2534,21 +2902,31 @@
     if (tu) { tt.appendChild(document.createElement('br')); tt.appendChild(linkBtn('약관 전문 보기', tu, false)); }
     $('iss-terms-ver').textContent = termsVer() || '(정해지지 않음)';
     $('iss-agree').checked = false;
+    $('pv-ack-overlap').checked = false; $('pv-ack-color').checked = false;
+    var ns = pvNoService();
+    if (ns && pv.state === 'none') { pv.state = ns; pv.fromMe = true; }
+    else if (!ns && pv.fromMe) { pv.state = 'none'; pv.fromMe = false; }
+    $('pv-ack-overlap-text').textContent = typeof CFG.ackOverlapText === 'string' && CFG.ackOverlapText ? CFG.ackOverlapText :
+      '① 미리보기에 표시된 곳의 글자가 겹치거나 넘친 채로 인쇄될 수 있음을 확인했습니다.';
+    $('pv-ack-color-text').textContent = typeof CFG.ackColorText === 'string' && CFG.ackColorText ? CFG.ackColorText :
+      '② 화면과 미리보기의 색·모양은 실제 인쇄 결과와 다를 수 있음을 확인했습니다.';
     renderSummary(); renderNotes();
     formState = renderQuota();
     refreshSubmit();
     $('iss-form').setAttribute('data-ready', '1');
   }
-  function openIssue() {
+  function openIssue(opt) {
     if (mode !== 'template' || !tpl) return;
+    opt = opt || {};
     var d = $('dlg-issue');
+    if (tpl.closed) { stopScreen('이 상품은 준비 중입니다', CLOSED_MSG); return; }
     if (!srv.on) {
       var lu = safeLink(CFG.loginUrl);
       stopScreen('로그인한 회원만 인쇄 파일을 만들 수 있습니다', '로그인한 뒤 이 템플릿을 다시 열어 주세요. 지금 편집한 내용은 이 브라우저에 보관됩니다.',
         [lu ? linkBtn('로그인', lu, true) : null]);
       return;
     }
-    iss.keepOpts = false;
+    iss.keepOpts = !!opt.keep;
     $('iss-form').removeAttribute('data-ready');
     pane('iss-form');
     $('iss-msg').className = 'iss-msg'; $('iss-msg').textContent = '확인 중…';
@@ -2573,13 +2951,27 @@
       if (srv.dirty || srv.conflict) {
         m.className = 'iss-msg warn';
         m.textContent = '디자인을 서버에 저장하지 못했습니다(' + (STATUS[$('save-status').dataset.state] || '') + '). 인쇄 파일은 지금 화면의 내용으로 만들어집니다.';
-      } else { m.className = 'iss-msg'; m.textContent = srv.designId ? '디자인이 저장되었습니다. 아래 내용을 확인하고 만들기를 누르세요.' : ''; }
+      } else { m.className = 'iss-msg'; m.textContent = srv.designId ? '디자인이 저장되었습니다. 미리보기를 확인하고 만들기를 누르세요.' : ''; }
+      /* 창을 닫는 동안 멈춘 미리보기 조회를 잇고, 미리보기 단추로 열었으면 바로 요청 */
+      if (pv.state === 'waiting') pvPoll();
+      if (opt.preview) {
+        var busy = pv.state === 'requesting' || pv.state === 'waiting' || pv.state === 'loading';
+        if (!pvCurrent() && !(busy && pvKey(issueSpec()) === pv.key)) pvStart();
+        try { $('iss-pv').scrollIntoView({ block: 'start' }); } catch (e) { /* 무시 */ }
+      }
     });
   }
-  $('issue').addEventListener('click', openIssue);
+  $('issue').addEventListener('click', function () { openIssue(); });
+  $('preview-print').addEventListener('click', function () { openIssue({ preview: true }); });
   $('iss-submit').addEventListener('click', function () {
     if ($('iss-submit').disabled) return;
-    submitJob(issueSpec());
+    var spec = issueSpec();
+    if (pvCurrent()) {
+      spec.preview_id = pv.id;
+      spec.ack_preview = true;          // ② "인쇄될 모습(색·결과 차이)을 확인" (서버 DS_PREVIEW_REQUIRED일 때 필요)
+      if (pvNeedOverlapAck() && $('pv-ack-overlap').checked) spec.ack_overlaps = true;
+    }
+    submitJob(spec);
   });
   function retryAt(r) {
     var s = parseInt(r.retryAfter || (r.data && r.data.retry_after) || '', 10);
@@ -2626,6 +3018,17 @@
         stopScreen('그림을 바꾼 인쇄 파일은 아직 만들 수 없습니다',
           '지금 서버 설정에서는 회원이 올린 그림을 넣은 인쇄 파일을 받지 않습니다. 그림 칸을 원래대로 돌리면 글자만 바꾼 인쇄 파일을 만들 수 있습니다. 올린 그림은 디자인에 그대로 남습니다.',
           [btn('그림 칸을 원래대로 돌리고 다시 보기', function () { resetImageSlots().then(openIssue); }, 'primary')]);
+        return;
+      }
+      if (r.status === 400 && code === 'overlap_unconfirmed') {
+        stopScreen('표시된 곳을 확인해야 만들 수 있습니다', msg + '. 미리보기에서 표시된 곳을 보고 ① 확인란에 체크한 뒤 다시 만들어 주세요.',
+          [btn('미리보기로 돌아가기', function () { openIssue({ keep: true }); }, 'primary')]);
+        return;
+      }
+      if (r.status >= 400 && r.status < 500 && typeof code === 'string' && /^preview/.test(code)) {
+        pvReset();
+        stopScreen('미리보기를 다시 만들어 주세요', msg + '. 미리보기가 지금 편집 내용과 다르거나 볼 수 있는 기간이 지났습니다.',
+          [btn('미리보기로 돌아가기', function () { openIssue({ keep: true, preview: true }); }, 'primary')]);
         return;
       }
       if (r.status === 404 && code === 'asset_not_found') {
@@ -2990,6 +3393,7 @@
     histInfo: function () { return { n: hist.length, chars: histChars, pool: poolById.size, hi: hi }; },
     server: function () { return { on: srv.on, designId: srv.designId, rev: srv.rev, dirty: srv.dirty, conflict: !!srv.conflict }; },
     issueSpec: function () { return issueSpec(); },
+    preview: function () { return pv ? { state: pv.state, id: pv.id, current: pvCurrent(), ok: pvOk(), data: pv.data } : null; },
     slotPpi: function (n) { return tpl && tpl.objs[n] ? slotPpi(n) : null; },
     localJobs: function () { return localJobs(); }
   };

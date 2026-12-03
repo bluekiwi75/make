@@ -81,13 +81,13 @@ def test_size_scale_and_intake_limits():
     for w in (17.9, 3600.1):
         with pytest.raises(ds_spec.SpecError):
             ds_spec.size_scale(w, (180, 30), CFG)
-    # 접수 단계 페이지 한도 검사: 300x100 상품의 6000mm(2000%)는 긴 변 10000 이하지만 PDF 한도 5000mm 초과 -> 거부
+    # 접수 단계 페이지 한도 검사(D27): 300x100 상품의 6000mm(2000%)는 PDF 한도 5000mm 초과 -> validate가 바로 거부
     cat = {'B1': {'type': 'ai', 'path': '/a.ai', 'trim_mm': [300.0, 100.0]}}
-    norm = ds_spec.validate({'product_id': 'B1', 'size': {'w_mm': 6000}}, cat, CFG)
     with pytest.raises(ds_spec.SpecError, match='PDF 한 페이지'):
-        ds_spec.check_page_limit(norm, cat, CFG)
-    norm = ds_spec.validate({'product_id': 'B1', 'size': {'w_mm': 4990}, 'print': {'bleed_mm': 3, 'marks': True}}, cat, CFG)
-    with pytest.raises(ds_spec.SpecError):                       # 4990 + 6 + 10 > 5000
-        ds_spec.check_page_limit(norm, cat, CFG)
+        ds_spec.validate({'product_id': 'B1', 'size': {'w_mm': 6000}}, cat, CFG)
+    with pytest.raises(ds_spec.SpecError, match='PDF 한 페이지'):                       # 4990 + 6 + 10 > 5000
+        ds_spec.validate({'product_id': 'B1', 'size': {'w_mm': 4990}, 'print': {'bleed_mm': 3, 'marks': True}}, cat, CFG)
+    norm = ds_spec.validate({'product_id': 'B1', 'size': {'w_mm': 4984}, 'print': {'bleed_mm': 3, 'marks': True}}, cat, CFG)
+    assert ds_spec.check_page_limit(norm, cat, CFG) == pytest.approx(4984 / 300)  # 4984 + 6 + 10 = 5000 (D27 구현 지시의 약 4,984mm)
     norm = ds_spec.validate({'product_id': 'B1', 'size': {'w_mm': 4900}}, cat, CFG)
     assert ds_spec.check_page_limit(norm, cat, CFG) == pytest.approx(4900 / 300)

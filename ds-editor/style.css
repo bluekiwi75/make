@@ -189,3 +189,30 @@ body.tpl .modelabel{background:#1f7a4d}
 /* ---------- 그림 칸 잠금 (wave5: me.image_edits === false) ---------- */
 .fields li.locked{background:#fafbfc}
 .fields button:disabled{opacity:.45;cursor:not-allowed}
+/* ---------- 편집 칸 제한 (D31) / 인쇄 결과 미리보기 (A40, D30) ---------- */
+.fields .al{font-size:10px;color:#1f5f8b;background:#e8f2fb;border-radius:3px;padding:0 5px}
+.fields li.edge{border-color:#d08a00}
+.fields li.closed{background:#fff8e6;border-color:#f0d58a;color:#5a4300;font-size:12px;line-height:1.6}
+.boxes .box.edge{border-color:#d08a00;background:rgba(208,138,0,.10)}
+.boxes .box.edge b{background:#d08a00}
+.top button:disabled{opacity:.45;cursor:not-allowed}
+.pv .pv-help{margin:0 0 6px}
+.pv-prog{width:140px;height:8px;accent-color:var(--brand)}
+.pv-actions{display:flex;gap:8px;flex-wrap:wrap}
+.pv-actions:empty{display:none}
+.pv-fig{margin:8px 0 0}
+.pv-wrap{position:relative;display:inline-block;max-width:100%;border:1px solid var(--line);background:#f1f3f7;line-height:0}
+.pv-wrap img{display:block;max-width:100%;max-height:46vh;height:auto}
+.pv-wrap.stale img,.pv-wrap.stale .pv-boxes{opacity:.3}
+.pv-stale{position:absolute;inset:0;margin:0;display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:700;color:#7a4b00;line-height:1.4;text-align:center}
+.pv-boxes{position:absolute;inset:0;pointer-events:none}
+.pvbox{position:absolute;border:2px solid var(--danger);background:rgba(214,58,58,.12);box-sizing:border-box}
+.pvbox.r-safe_margin{border-color:#d08a00;background:rgba(208,138,0,.12)}
+.pvbox.other{border:2px dashed #9a5b00;background:none}
+.pvbox b{position:absolute;left:-2px;top:-18px;background:var(--danger);color:#fff;font-size:11px;line-height:16px;padding:0 5px;border-radius:3px 3px 0 0}
+.pvbox.r-safe_margin b{background:#d08a00}
+.pv-overlaps li{list-style:none;margin-left:-18px;display:flex;gap:6px;align-items:baseline}
+.pvno{flex:none;background:var(--danger);color:#fff;border-radius:3px;font-size:11px;padding:0 6px;font-weight:700}
+.pv-acks{margin-top:4px}
+.pv-acks .small{margin:6px 0 0}
+.dlg button.primary:disabled{opacity:.45}

@@ -33,19 +33,9 @@ import urllib.parse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ds_config, ds_spec
 
-# 편집기/원본 글꼴 이름 -> 서버에 설치된 글꼴 (fc-list 이름, 굵은 TTF, 보통 TTF). 필요하면 여기에 추가한다.
-# TTF가 None인 글꼴(OTF/TTC)은 PSD(Chromium)에서만 쓰고, AI(reportlab)에서는 FALLBACK으로 대체한다.
-FONT_MAP = [
-    (r'NanumBarunGothic', 'NanumBarunGothic', 'NanumBarunGothicBold.ttf', 'NanumBarunGothic.ttf'),
-    (r'NanumGothic', 'NanumGothic', 'NanumGothicBold.ttf', 'NanumGothic.ttf'),
-    (r'NanumMyeongjo', 'NanumMyeongjo', 'NanumMyeongjoBold.ttf', 'NanumMyeongjo.ttf'),
-    (r'NotoSansCJK|NotoSansKR|Noto Sans CJK|Noto Sans KR', 'Noto Sans CJK KR', None, None),
-]
-FONT_DIRS = ['/usr/share/fonts/truetype/nanum', '/usr/share/fonts/opentype/noto', os.path.expanduser('~/.fonts')]
-# 표에 없는 글꼴의 정해진 대체 글꼴(REVIEW R2). 파일이 없으면 렌더는 명확한 오류로 실패한다.
-FALLBACK = ('NanumGothic', 'NanumGothicBold.ttf', 'NanumGothic.ttf')
-FALLBACK_FAMILY = FALLBACK[0]
-BOLD_RE = re.compile(r'Bold|Black|Heavy|ExtraB|SemiB|DemiB|Demi|Ultra|-B$|_B$', re.I)
+# 글꼴(A23, D13-1): 편집기와 같은 대응표 ds-editor/fonts.json(설정 DS_FONTS_JSON)을 읽는다. 이름 패턴을 여기 적지 않는다.
+# 서버 TTF가 없는 글꼴(OTF/TTC)은 PSD(Chromium)에서만 쓰고, AI(reportlab)에서는 대응표의 대체 글꼴(fallback)로 바꾼다.
+FONT_DIRS = ds_config.FONT_DIRS
 MM = 72.0 / 25.4          # 1mm = pt
 
 
@@ -86,31 +76,63 @@ def sh(cmd, timeout=300):
 
 
 def font_installed(family):
-    try:
-        out = subprocess.run(['fc-list', family, 'family'], stdout=subprocess.PIPE, timeout=20).stdout.decode('utf8', 'replace')
-        return bool(out.strip())
-    except Exception:
-        return False
+    """fontconfig(fc-list)에 이 이름의 글꼴이 설치되어 있는가(Chromium이 다른 글꼴로 몰래 바꾸지 않게 같은 이름만 인정)"""
+    return ds_config.fc_has_family(family)
 
 
 def _find_ttf(fn):
-    for d in FONT_DIRS:
-        if fn and os.path.exists(os.path.join(d, fn)): return os.path.join(d, fn)
-    return None
+    return ds_config.find_ttf(fn, FONT_DIRS)
+
+
+def font_table():
+    """글꼴 대응표(설정 DS_FONTS_JSON, 기본 저장소 ds-editor/fonts.json). 없거나 형식이 틀리면 JobError"""
+    try:
+        return ds_config.load_font_table()
+    except ds_config.FontTableError as e:
+        raise JobError(str(e))
+
+
+def map_font(name):
+    """원본 글꼴 이름 -> 대응표 항목(인쇄 경로: 서버 글꼴이 있는 항목만). ds_config.map_font 참조"""
+    return ds_config.map_font(font_table(), name, True)
+
+
+def fallback_font():
+    """대응표의 대체 글꼴 -> (fc 이름, 굵은 TTF 경로 또는 None, 보통 TTF 경로 또는 None)"""
+    s = font_table()['fallback']['server']
+    return s['family'], _find_ttf(s['bold']), _find_ttf(s['regular'])
+
+
+def __getattr__(name):              # 옛 이름 호환(시험·도구): FALLBACK_FAMILY
+    if name == 'FALLBACK_FAMILY':
+        return fallback_font()[0]
+    raise AttributeError(name)
 
 
 def is_bold(name):
-    return bool(BOLD_RE.search(name or ''))
+    return map_font(name)['bold']
 
 
 def resolve_font(name, bold=None):
     """원본 글꼴 이름 -> (설치된 글꼴 family, TTF 경로 또는 None, 대체 여부). bold=None이면 이름에서 굵기를 읽는다(R3)."""
-    if bold is None: bold = is_bold(name)
-    for pat, fam, ttf_b, ttf_r in FONT_MAP:
-        if re.search(pat, name or '', re.I):
-            ttf = ttf_b if bold else ttf_r
-            return fam, (_find_ttf(ttf) if ttf else None), False
-    return FALLBACK[0], _find_ttf(FALLBACK[1] if bold else FALLBACK[2]), True
+    m = map_font(name)
+    if bold is None: bold = m['bold']
+    s = m['server']
+    ttf = s['bold'] if bold else s['regular']
+    return s['family'], (_find_ttf(ttf) if ttf else None), m['substituted']
+
+
+def as_fallback(m):
+    """대응표 결과 m(굵기 유지)을 대체 글꼴 항목으로 바꾼 것"""
+    fb = font_table()['fallback']
+    return dict(m, id=fb['id'], family=fb['family'], server=fb['server'], license=fb['license'], license_checked=fb['license_checked'],
+                substituted=True)
+
+
+def font_record(layer, src_font, m, used_family, why=None):
+    """meta fonts_used 한 줄(A23): 어느 칸이 대응표의 어느 글꼴로 그려졌는지, 대체 이유, 라이선스 확인 여부"""
+    return {'name': layer, 'source_font': (src_font or '')[:100], 'font_id': m['id'], 'family': used_family, 'weight': m['weight'],
+            'substituted': bool(m['substituted']), 'why': why, 'license': m['license'], 'license_checked': m['license_checked']}
 
 
 def fmt(v):
@@ -193,6 +215,7 @@ def render_ai(job, work, warns, checks, cfg):
     min_scale = cfg['text_min_scale_pct']
     pol = cfg['overlap_action']
     new_boxes = {}
+    fonts_used = []                     # A23: 바꾼 칸마다 쓴 글꼴(대응표 항목·대체 이유·라이선스)
     issues = []                         # A40: 칸별 문제(넘침·겹침·글자 없음·지원 안 함) — 미리보기가 위치와 함께 보여 준다
     align_override = (job.get('source') or {}).get('text_align') or {}     # D31: 운영자가 칸마다 정한 정렬(카탈로그 -> 작업기)
     for n, e in edits.items():
@@ -201,11 +224,21 @@ def render_ai(job, work, warns, checks, cfg):
         if why:                                 # 색을 못 읽음, 경로 위 글자, (설정) RGB·회전 글자: 틀리게 그리지 않고 보류(D31 5번)
             checks.append(('글자 편집 가능', 'fail', '%s: 지원하지 않는 글자 속성(%s)' % (n, '; '.join(why))))
             issues.append({'name': n, 'reason': 'unsupported', 'detail': '지원하지 않는 글자 속성(%s)' % '; '.join(why)})
+        m_ = map_font(l['font'])
         fam, ttf, subst = resolve_font(l['font'])
-        if not ttf:                         # 표에는 있으나 TTF가 아닌 글꼴(예: Noto CJK OTF) -> 정해진 대체 글꼴
-            fam, ttf, subst = FALLBACK[0], _find_ttf(FALLBACK[1] if is_bold(l['font']) else FALLBACK[2]), True
+        why_ = 'not_in_table' if subst else None
+        if not ttf:                         # 표에는 있으나 TTF가 아닌 글꼴(예: Noto CJK OTF)이거나 파일이 없음 -> 대응표의 대체 글꼴
+            srv_ttf = m_['server']['bold' if m_['bold'] else 'regular']
+            why_ = 'no_ttf' if not srv_ttf else 'not_installed'
+            if srv_ttf: warns.append('%s: 서버에 글꼴 파일 %s가 없어 대체 글꼴로 그렸습니다' % (n, srv_ttf))
+            m_ = as_fallback(m_)
+            fb_ = fallback_font()
+            fam, ttf, subst = fb_[0], (fb_[1] if m_['bold'] else fb_[2]), True
         if not ttf:
-            raise JobError('대체 글꼴 파일(%s)을 찾지 못했습니다: fonts-nanum 설치 필요' % FALLBACK[2])
+            raise JobError('대체 글꼴 파일(%s)을 찾지 못했습니다: fonts-nanum 설치 필요' % font_table()['fallback']['server']['regular'])
+        elif subst and why_ == 'not_in_table':
+            m_ = as_fallback(m_)
+        fonts_used.append(font_record(n, l['font'], m_, fam, why_))
         if ttf not in reg:
             f = TTFont(os.path.basename(ttf), ttf); pdfmetrics.registerFont(f); reg[ttf] = (os.path.basename(ttf), f)
         fn, font = reg[ttf]
@@ -332,7 +365,7 @@ def render_ai(job, work, warns, checks, cfg):
             oth[it['other']] = list(new_boxes.get(it['other']) or [tuple(b) for b in (texts[it['other']].get('boxes') or [])])
     return out, trim, trim_mm, {'outside_mm': info.get('outside_mm') or [0, 0, 0, 0], 'rasters': info.get('rasters', 0), 'fit': (1.0, 1.0),
                                 'text_boxes': {n: [[round(v, 2) for v in b] for b in bs] for n, bs in new_boxes.items()},
-                                'field_boxes': fb, 'other_boxes': oth, 'field_issues': issues}
+                                'field_boxes': fb, 'other_boxes': oth, 'field_issues': issues, 'fonts_used': fonts_used}
 
 
 # ------------------------------------------------------------ Chromium (격리, A19)
@@ -802,6 +835,7 @@ def render_psd(job, work, warns, checks, cfg):
     rect_pt = lambda l: (l.left / ppi * 72, Hpt - (l.top + l.height) / ppi * 72, (l.left + l.width) / ppi * 72, Hpt - l.top / ppi * 72)
     draws, cur = [], None             # draws: ('img', (색, 알파, 'rgb'|'cmyk', icc, x, y)) | ('text', [html 조각])
     seen, names, img_ppi, exact = set(), [], [], {}
+    fonts_used = []                   # A23: 바꾼 칸마다 쓴 글꼴
 
     def push():
         nonlocal cur
@@ -828,12 +862,25 @@ def render_psd(job, work, warns, checks, cfg):
                 edited = l.name in t_edits
                 if edited: text = t_edits[l.name]['text']; seen.add(('t', l.name)); fboxes[l.name] = [rect_pt(l)]
                 if ex['caps']: text = text.upper()
-                fam, _, subst = resolve_font(ex['font'] or '', True)
-                if ex['font'] and (subst or not font_installed(fam)):
+                # A23: 대응표(편집기와 같은 표)로 글꼴·굵기를 정한다. 서버(fc-list)에 없는 글꼴이면 Chromium이 아무 글꼴로나
+                # 바꾸지 않게 대응표의 대체 글꼴을 쓰고 경고(meta fonts_used에 이유)를 남긴다.
+                m_ = map_font(ex['font'] or '')
+                fam, why_ = m_['server']['family'], ('not_in_table' if m_['substituted'] else None)
+                if not font_installed(fam):
+                    why_ = 'not_installed'
+                    if ex['font'] and not m_['substituted']:
+                        warns.append('%s: 서버에 글꼴 %s가 설치되어 있지 않아 대체 글꼴로 그렸습니다' % (l.name, fam))
+                    m_ = as_fallback(m_); fam = m_['server']['family']
+                    if not font_installed(fam):
+                        raise JobError('대체 글꼴(%s)이 서버에 설치되어 있지 않습니다: fonts-nanum 설치 필요' % fam)
+                elif m_['substituted']:
+                    m_ = as_fallback(m_)
+                if ex['font'] and m_['substituted']:
                     warns.append('%s: 글꼴 %s -> %s 로 대체' % (l.name, ex['font'], fam))
-                weight = 900 if re.search(r'Black|Heavy', ex['font'] or '', re.I) else 700 if re.search(r'Bold', ex['font'] or '', re.I) else 400
+                weight = m_['weight']
                 if edited:
-                    mg = missing_glyphs(text, fam, weight >= 700)
+                    fonts_used.append(font_record(l.name, ex['font'], m_, fam, why_))
+                    mg = missing_glyphs(text, fam, m_['bold'])
                     if mg is None:
                         warns.append('%s: 글꼴에 없는 글자 검사를 하지 못했습니다' % l.name)
                     else:
@@ -946,7 +993,7 @@ def render_psd(job, work, warns, checks, cfg):
     return out, (0.0, 0.0, Wpt, Hpt), (tw * 25.4, th * 25.4), {
         'px': (W, H), 'ppi': ppi, 'blocked': blocked, 'fit': (1.0, 1.0), 'image_ppi': img_ppi, 'exact_colors': exact,
         'psd_mode': mode, 'psd_render': render, 'psd_issues': ['%s: %s' % x for x in issues], 'psd_diff_pct': None if diff is None else round(diff, 3),
-        'timings': tm, 'field_boxes': fboxes, 'other_boxes': {}, 'field_issues': fissues}
+        'timings': tm, 'field_boxes': fboxes, 'other_boxes': {}, 'field_issues': fissues, 'fonts_used': fonts_used}
 
 
 # ------------------------------------------------------------ 색 준비 (A05 검정, A06 ICC)
@@ -1242,7 +1289,7 @@ def marks_overlay(work, size, T, bleed, slug, text, cfg):
         for cy, sy in ((T[1], -1), (T[3], 1)):
             c.line(cx + sx * start, cy, cx + sx * end, cy)       # 가로 재단선
             c.line(cx, cy + sy * start, cx, cy + sy * end)       # 세로 재단선
-    ttf = _find_ttf(FALLBACK[2])
+    ttf = fallback_font()[2]
     if ttf:
         pdfmetrics.registerFont(TTFont('DSMarks', ttf)); fn = 'DSMarks'
     else:
@@ -1352,10 +1399,10 @@ def pdf_date(dt):
     return "D:%s%s%02d'%02d'" % (dt.strftime('%Y%m%d%H%M%S'), '+' if m >= 0 else '-', abs(m) // 60, abs(m) % 60)
 
 
-def finalize_pdf(pdf, trim_mm, bleed_mm, issue_id, created, boxes=None, intent=None):
+def finalize_pdf(pdf, trim_mm, bleed_mm, issue_id, created, boxes=None, intent=None, embed_icc=True):
     """재단/도련 박스와 출력 의도를 넣고 문서 정보를 새로 쓴다(D01, D18, A09).
     boxes: {'trim': (x0,y0,x1,y1), 'bleed': …} (없으면 페이지 가장자리에서 bleed_mm 안쪽이 재단선)
-    intent: (이름, ICC 바이트) 또는 None.
+    intent: (이름, ICC 바이트) 또는 None. embed_icc=False면 프로파일은 넣지 않고 이름(등록 특성 이름)만 적는다(D29 6번, DS_ICC_EMBED).
     남기는 것: 제목 = 발급번호, 만든 프로그램 = DS, 만든 시각, Trapped=False. 지우는 것: 원본·Ghostscript가 남긴 문서 정보,
     XMP, 페이지 부속 데이터. 회원 번호·이름·원본 경로는 처음부터 넣지 않는다. ArtBox는 넣지 않는다(PDF/X는 TrimBox만 권장)."""
     from pypdf import PdfReader, PdfWriter
@@ -1380,13 +1427,14 @@ def finalize_pdf(pdf, trim_mm, bleed_mm, issue_id, created, boxes=None, intent=N
     if '/Metadata' in root: del root['/Metadata']
     if intent:
         name, data = intent
-        prof = DecodedStreamObject(); prof.set_data(data); prof[NameObject('/N')] = NumberObject(4)
         oi = DictionaryObject({NameObject('/Type'): NameObject('/OutputIntent'), NameObject('/S'): NameObject('/GTS_PDFX'),
                                NameObject('/OutputConditionIdentifier'): TextStringObject(name),
                                NameObject('/OutputCondition'): TextStringObject(name),
                                NameObject('/Info'): TextStringObject(name),
-                               NameObject('/RegistryName'): TextStringObject('http://www.color.org'),
-                               NameObject('/DestOutputProfile'): w._add_object(prof)})
+                               NameObject('/RegistryName'): TextStringObject('http://www.color.org')})
+        if embed_icc:
+            prof = DecodedStreamObject(); prof.set_data(data); prof[NameObject('/N')] = NumberObject(4)
+            oi[NameObject('/DestOutputProfile')] = w._add_object(prof)
         root[NameObject('/OutputIntents')] = ArrayObject([w._add_object(oi)])
     tmp = pdf + '.tmp'
     with open(tmp, 'wb') as f: w.write(f)
@@ -1403,7 +1451,7 @@ def pdf_facts(pdf):
     from pypdf import PdfReader
     r = PdfReader(pdf); p = r.pages[0]
     f = {'colorspaces': set(), 'rgb_ops': 0, 'rgb_ops_in_forms': 0, 'trans': [], 'spots': set(), 'version': r.pdf_header.replace('%PDF-', ''),
-         'forms': 0, 'inline_rgb': 0, 'images': 0, 'image_widths': []}
+         'forms': 0, 'inline_rgb': 0, 'images': 0, 'image_widths': [], 'group_cs': []}
     seen = set()
 
     def cs_name(cs, depth=0):
@@ -1425,6 +1473,21 @@ def pdf_facts(pdf):
             return str(cs).lstrip('/')
         except Exception:
             return '?'
+
+    def group_cs(g, where):
+        """투명 그룹의 혼합 색공간(/CS) 기록(D26 X-4 수준 검사): DeviceCMYK·ICCBased(N=4)·지정 없음(상속)·그 밖"""
+        try:
+            cs = g.get('/CS')
+            if cs is None: k = '지정 없음'
+            else:
+                cs = cs.get_object() if hasattr(cs, 'get_object') else cs
+                if isinstance(cs, list) and cs and str(cs[0]) == '/ICCBased':
+                    k = 'ICCBased(N=%s)' % cs[1].get_object().get('/N')
+                else:
+                    k = cs_name(cs)
+        except Exception:
+            k = '해석 불가'
+        f['group_cs'].append((where, k))
 
     def scan(data, in_form):
         s = data.decode('latin1', 'replace')
@@ -1472,11 +1535,13 @@ def pdf_facts(pdf):
             elif x.get('/Subtype') == '/Form':
                 f['forms'] += 1
                 g = x.get('/Group')
-                if g is not None and g.get_object().get('/S') == '/Transparency': f['trans'].append('투명 그룹')
+                if g is not None and g.get_object().get('/S') == '/Transparency':
+                    f['trans'].append('투명 그룹'); group_cs(g.get_object(), '묶음')
                 scan(x.get_data(), True)
                 walk(x.get('/Resources'), depth + 1)
     g = p.get('/Group')
-    if g is not None and g.get_object().get('/S') == '/Transparency': f['trans'].append('페이지 투명 그룹')
+    if g is not None and g.get_object().get('/S') == '/Transparency':
+        f['trans'].append('페이지 투명 그룹'); group_cs(g.get_object(), '페이지')
     cont = p.get_contents()
     if cont is not None: scan(cont.get_data(), False)
     walk(p.get('/Resources'), 0)
@@ -1491,6 +1556,8 @@ def pdf_facts(pdf):
 
 
 BAD_CS = ('DeviceRGB', 'RGB', 'CalRGB', 'Lab', 'ICCBased', 'CalGray')
+# X-4 수준(D26)에서 문제없다고 보는 투명 그룹 혼합 색공간. '지정 없음'은 상위(페이지·출력 의도 CMYK)를 물려받음
+GROUP_CS_OK = ('DeviceCMYK', 'CMYK', 'ICCBased(N=4)', '지정 없음')
 
 
 def black_text_ratio(pdf, w_mm, h_mm, timeout=300):
@@ -1568,6 +1635,11 @@ def preflight(pdf, trim_mm, bleed_mm, pr, geom=None):
         add('RGB·Lab·ICC 기반 색 없음', 'ok' if not bad and not fx['rgb_ops'] else 'fail',
             '색공간 %s' % (', '.join(sorted(fx['colorspaces'])) or '장치 CMYK/회색만') + (' / 문제: %s' % ', '.join(bad) if bad else ''))
         add('투명도', 'ok', (', '.join(sorted(set(fx['trans']))) or '없음') + ' (투명도 유지)')
+        # 투명 그룹의 혼합 색공간: CMYK가 아니면(RGB 등) 겹침 계산 색이 달라질 수 있음 -> 경고(D26 이유 4번, wave5-R 남은 것)
+        gbad = sorted({'%s:%s' % (wh, k) for wh, k in fx['group_cs'] if k not in GROUP_CS_OK})
+        add('투명 그룹 색공간', 'warn' if gbad else 'ok',
+            ('CMYK가 아닌 투명 그룹 %d개: %s' % (len(gbad), ', '.join(gbad[:6]))) if gbad else
+            ('투명 그룹 %d개, 모두 CMYK 또는 지정 없음' % len(fx['group_cs']) if fx['group_cs'] else '투명 그룹 없음'))
         ver = fx['version']
         add('PDF 버전', 'ok' if ver in ('1.3', '1.4', '1.5', '1.6') else 'fail', '%s (X-4: 1.6 이하)' % ver)
     else:
@@ -1581,8 +1653,10 @@ def preflight(pdf, trim_mm, bleed_mm, pr, geom=None):
         if want is None:
             add('출력 의도', 'warn', '없음(ICC 없이 허용 설정)')
         else:
-            good = bool(ois) and ois[0]['id'] == want and ois[0]['has_profile']
-            add('출력 의도', 'ok' if good else 'fail', (ois[0]['id'] if ois else '없음') + ' (설정: %s)' % want)
+            emb = geom.get('intent_embed', True)
+            good = bool(ois) and ois[0]['id'] == want and (ois[0]['has_profile'] if emb else not ois[0]['has_profile'])
+            add('출력 의도', 'ok' if good else 'fail', (ois[0]['id'] if ois else '없음') + ' (설정: %s%s)' % (
+                want, '' if emb else ', 프로파일 미내장: 이름만(DS_ICC_EMBED=0)'))
     # 검정 글자/선(D07, A05): 그림을 뺀 글자·벡터 중 4색 검정 면적 비율
     try:
         ratio, n = black_text_ratio(pdf, w_mm, h_mm)
@@ -1678,7 +1752,8 @@ def preview_png(pdf, png, cfg, icc, page_pt, timeout=300):
         ov = Image.new('RGBA', im.size, (0, 0, 0, 0))
         d = ImageDraw.Draw(ov)
         fs = max(10, int(min(im.size) / 6))
-        ttf = _find_ttf(FALLBACK[1]) or _find_ttf(FALLBACK[2])
+        fb_ = fallback_font()
+        ttf = fb_[1] or fb_[2]
         font = ImageFont.truetype(ttf, fs) if ttf else ImageFont.load_default()
         tw_ = d.textlength(wm, font=font) + fs * 2
         for yy in range(0, im.size[1] + fs, fs * 3):
@@ -1787,6 +1862,9 @@ def main():
             pr, ignored = ds_spec.print_options(job.get('print'), cfg, strict=False)
             job['edits'] = ds_spec.check_render_job(job, cfg)        # 3중 검증의 마지막 단계 (A12)
             job['print'] = dict(pr)
+            # A23: 글꼴 대응표(편집기와 같은 파일). 없거나 형식이 틀리면 렌더 전에 분명한 오류로 실패
+            ft_ = font_table()
+            with open(ft_['path'], 'rb') as f_: extra['font_table_sha256'] = hashlib.sha256(f_.read()).hexdigest()
             # ICC(D02)·출력 의도(D01): 설정이 없으면 조용히 넘어가지 않고 실패(시험용 allow_no_icc 예외)
             intent = None
             if cfg['icc']:
@@ -1805,6 +1883,10 @@ def main():
             if typ == 'ai': composed, trim, trim_mm, info = render_ai(job, work, warns, checks, cfg)
             elif typ == 'psd': composed, trim, trim_mm, info = render_psd(job, work, warns, checks, cfg)
             else: raise JobError('지원하지 않는 원본 형식: %s' % typ)
+            fu_ = info.get('fonts_used') or []
+            extra.update({'fonts_used': fu_, 'font_substituted': any(x['substituted'] for x in fu_),
+                          # 라이선스 미확인(license_checked=false) 글꼴로 그린 칸이 있으면 표시(D13-1, 회원 안내 문구에는 넣지 않음)
+                          'font_license_unchecked': sorted({x['font_id'] for x in fu_ if not x['license_checked']})})
             bleed_mm = pr['bleed_mm']
             marks = pr['marks']
             if marks and bleed_mm == 0:
@@ -1914,10 +1996,12 @@ def main():
                       'trim_px': px_(T_), 'bleed_mm': bleed_mm, 'marks': bool(marks), 'fields': fields, 'overlaps': ov,
                       'checks': [{'item': k, 'result': s_, 'detail': m} for k, s_, m in checks],
                       'blocking': ['%s: %s' % (k, m) for k, s_, m in checks if s_ == 'fail'],
-                      'pdfx_mode': plan['mode'], 'transparency': transp, 'timings': st_}
+                      'pdfx_mode': plan['mode'], 'transparency': transp, 'timings': st_,
+                      'fonts_used': extra.get('fonts_used'), 'font_substituted': extra.get('font_substituted'),
+                      'font_license_unchecked': extra.get('font_license_unchecked')}
                 status = 'preview'
                 raise _PreviewDone()
-            finalize_pdf(final, trim_mm, bleed_mm, jid, now, boxes=g, intent=intent)
+            finalize_pdf(final, trim_mm, bleed_mm, jid, now, boxes=g, intent=intent, embed_icc=cfg['icc_embed'])
             st_['finalize'] = round(time.time() - t0, 2)
             size_b = os.path.getsize(final)
             if size_b > cfg['max_output_mb'] * (1 << 20):
@@ -1930,7 +2014,7 @@ def main():
                     v = p_ / scale; img_eff[nm_] = round(v, 1)
                     if v < eff: eff, eff_src = v, nm_
             geom = {'page_mm': (g['page'][0] / MM, g['page'][1] / MM), 'out_mm': out_mm, 'pdfx': plan['mode'],
-                    'intent_name': intent[0] if intent else None, 'psd_eff_ppi': eff, 'psd_eff_src': eff_src}
+                    'intent_name': intent[0] if intent else None, 'intent_embed': cfg['icc_embed'], 'psd_eff_ppi': eff, 'psd_eff_src': eff_src}
             pf = checks + preflight(final, trim_mm, bleed_mm, dict(rprof, bleed_mm=bleed_mm), geom)
             st_['preflight'] = round(time.time() - t0, 2)
             fails = [x for x in pf if x[1] == 'fail']
@@ -1945,7 +2029,8 @@ def main():
                 pdfx = 'x4-조건충족(선언 없음)' if not names & set(x4_items) else 'x4-조건미충족'
             extra.update({'bleed_fill': fill, 'size': {'w_mm': round(out_mm[0], 2), 'h_mm': round(out_mm[1], 2), 'scale': round(scale, 6)},
                      'out_trim_mm': [round(out_mm[0], 2), round(out_mm[1], 2)], 'page_mm': [round(v / MM, 2) for v in g['page']],
-                     'pdfx': pdfx, 'output_intent': intent[0] if intent else None, 'flattened_ppi': flat, 'colors': cstats,
+                     'pdfx': pdfx, 'output_intent': intent[0] if intent else None,
+                     'icc_embedded': bool(intent) and bool(cfg['icc_embed']), 'flattened_ppi': flat, 'colors': cstats,
                      'outside_mm': info.get('outside_mm'), 'psd_eff_ppi': round(eff, 1) if eff else None})
             if typ == 'psd':
                 extra.update({'isolation_blocked': info['blocked'], 'image_eff_ppi': img_eff, 'psd_mode': info.get('psd_mode'),

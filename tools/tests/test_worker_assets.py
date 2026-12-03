@@ -268,7 +268,10 @@ def test_lost_during_upload_aborts_stream(aenv, monkeypatch):
         assert time.time() - t0 < 20
     finally:
         hb.stop()
-    time.sleep(0.5)
+    # 가짜 대기열은 소켓 버퍼에 남은 본문을 마저 읽고 EOF를 본 뒤에야 partial에 기록한다(0.4~0.6초, 부하에 따라 더) — 고정 대기 대신 기다림
+    deadline = time.time() + 30
+    while not fq.partial and time.time() < deadline:
+        time.sleep(0.05)
     assert fq.uploads == [] and fq.partial and fq.partial[0][0] < fq.partial[0][1]
 
 

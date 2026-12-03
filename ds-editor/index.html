@@ -29,6 +29,7 @@
   <button id="save-json" type="button" title="디스 작업용 편집 JSON">편집 JSON</button>
   <button id="load-json" type="button">불러오기</button>
   <button id="save-spec" type="button" class="tpl-only" title="인쇄 발급용 편집 명세(v1)">편집 명세</button>
+  <button id="preview-print" type="button" class="tpl-only" title="서버가 실제 인쇄 파일과 같은 방법으로 그린 저해상도 그림을 봅니다">인쇄 결과 미리보기</button>
   <button id="issue" type="button" class="tpl-only primary" title="편집 내용을 확인하고 인쇄용 PDF를 요청합니다">인쇄 파일 만들기</button>
   <button id="to-free" type="button" class="tpl-only" title="자유 모드로 바꾸면 인쇄 발급은 할 수 없습니다">자유 모드로</button>
   <button id="export" type="button" class="primary">PNG 저장</button>
@@ -202,6 +203,27 @@
       <div class="iss-row">
         <label>도련 <select id="iss-bleed"></select></label>
         <label class="chk"><input id="iss-marks" type="checkbox"> 재단선 포함</label>
+      </div>
+    </section>
+    <section id="iss-pv" class="iss-sec pv" data-state="none">
+      <h4>인쇄 결과 미리보기</h4>
+      <p class="mute small pv-help">위에서 고른 크기·도련으로 서버가 인쇄 파일과 같은 방법으로 그린 저해상도 그림입니다(워터마크 포함). 미리보기는 발급 건수에 세지 않습니다.</p>
+      <div class="iss-row">
+        <button id="pv-start" type="button">인쇄 결과 미리보기</button>
+        <progress id="pv-prog" class="pv-prog" hidden></progress>
+      </div>
+      <p id="pv-status" class="msg" role="status" aria-live="polite"></p>
+      <div id="pv-actions" class="pv-actions"></div>
+      <figure id="pv-fig" class="pv-fig" hidden>
+        <div id="pv-wrap" class="pv-wrap"><img id="pv-img" alt="서버가 만든 인쇄 결과 미리보기"><div id="pv-boxes" class="pv-boxes" aria-hidden="true"></div><p id="pv-stale" class="pv-stale" hidden></p></div>
+        <figcaption id="pv-cap" class="mute small"></figcaption>
+      </figure>
+      <ul id="pv-overlaps" class="iss-list pv-overlaps"></ul>
+      <ul id="pv-warnings" class="iss-notes"></ul>
+      <div id="pv-acks" class="pv-acks">
+        <label id="pv-ack-overlap-row" class="chk" hidden><input id="pv-ack-overlap" type="checkbox" disabled> <span id="pv-ack-overlap-text"></span></label>
+        <label class="chk"><input id="pv-ack-color" type="checkbox" disabled> <span id="pv-ack-color-text"></span></label>
+        <p class="mute small">확인 문구 <span class="tag">사용자 확정 필요</span></p>
       </div>
     </section>
     <section class="iss-sec">

@@ -18,7 +18,12 @@
                   로그인 회원은 서버(/api/me의 limits), 비로그인 템플릿 모드는 /api/config 값이 이 값을 덮어씁니다.
                   여기 값은 서버가 한도를 주지 않을 때(옛 서버·서버 없음)의 기본값입니다. 최종 판단은 서버가 합니다.
    designMaxBytes, designMaxAssets : 디자인 1개 크기와 그림 수(D19, D20). 서버 limits가 있으면 그 값.
-   freeUpload   : false면 자유 모드 그림을 서버에 올리지 않습니다(D28 되돌리기: 그림이 든 자유 디자인은 브라우저에만). */
+   freeUpload   : false면 자유 모드 그림을 서버에 올리지 않습니다(D28 되돌리기: 그림이 든 자유 디자인은 브라우저에만).
+   인쇄 결과 미리보기(A40, D30):
+   previewPollMs     : 서버가 poll_after_sec을 주지 않을 때 미리보기 상태 조회 간격.
+   previewSlowSec    : 이 초를 넘기면 "평소보다 오래 걸립니다"와 "새로 요청하기"를 보임 [추측].
+   previewTimeoutSec : 이 초를 넘기면 기다리기를 멈추고 실패 화면 [추측: 작업기 미리보기 제한 120초 + 대기 여유].
+   ackOverlapText, ackColorText : 발급 창의 확인 문구 ①(겹침·넘침) ②(색·인쇄 결과 차이). null이면 자리 표시 문구 — 사용자·법률 검토로 확정하세요. */
 window.DS_CONFIG = Object.assign({
   apiBase: '',
   useServer: true,
@@ -50,5 +55,10 @@ window.DS_CONFIG = Object.assign({
   rightsVersion: 'draft-0',
   designMaxBytes: 2000000,
   designMaxAssets: 20,
-  freeUpload: true
+  freeUpload: true,
+  previewPollMs: 1000,
+  previewSlowSec: 20,
+  previewTimeoutSec: 180,
+  ackOverlapText: null,
+  ackColorText: null
 }, window.DS_CONFIG || {});

@@ -22,7 +22,7 @@ EDITABLE = {'texts': ['텍스트 1', '텍스트 2'], 'images': []}
 
 def worker_env(srv):
     e = {k: v for k, v in os.environ.items() if not k.startswith('DS_')}
-    e.update({k: v for k, v in os.environ.items() if k in ('DS_ICC', 'DS_ALLOW_NO_ICC')})   # 렌더 필수 설정(conftest)
+    e.update({k: v for k, v in os.environ.items() if k in ('DS_ICC', 'DS_ICC_DEV', 'DS_ALLOW_NO_ICC')})   # 렌더 필수 설정(conftest)
     e.update({'DS_WORKER_TOKEN': srv.keys['DS_WORKER_TOKEN'], 'DS_WORKER_NAME': 'itest-worker', 'PYTHONDONTWRITEBYTECODE': '1'})
     return e
 

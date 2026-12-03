@@ -205,9 +205,7 @@ def validate(spec, catalog, cfg=None):
             long_side = max(w, w * th / tw)
         else:
             long_side = w
-        if long_side > cfg['size_max_long_mm']:
-            raise SpecError('긴 변이 %.0fmm를 넘습니다' % cfg['size_max_long_mm'])
-        out['size'] = {'w_mm': round(w, 3)}
+        out['size'] = {'w_mm': round(w, 3)}       # 긴 변 한도(D27)는 도련·여백을 안 뒤 아래에서
 
     ed = spec.get('edits', {})
     _keys(ed, EDIT_KEYS, '편집 내용')
@@ -256,7 +254,30 @@ def validate(spec, catalog, cfg=None):
     db = entry.get('bleed_default_mm', 0)
     if isinstance(db, bool) or not isinstance(db, (int, float)) or not (0 <= db <= cfg['bleed_max_mm']): db = 0
     out['print'], _ = print_options(spec.get('print', {}), cfg, strict=True, default_bleed=db)
+    # D27: 한 페이지 한도(page_max_mm, 도련·재단선 여백 포함)를 접수 검증에서 바로 본다(렌더에서야 실패해 발급 건수를 헛되이 쓰지 않게).
+    # 원본 크기를 모르면(옛 카탈로그) 가로만으로 본다.
+    extra = page_extra_mm(out['print'], cfg)
+    if out.get('size'):
+        if long_side + extra > cfg['page_max_mm'] + 1e-6:
+            raise SpecError(PAGE_LIMIT_MSG % cfg['page_max_mm'])
+        if long_side > cfg['size_max_long_mm'] + 1e-6:
+            raise SpecError('긴 변이 %.0fmm를 넘습니다' % cfg['size_max_long_mm'])
+    else:
+        trim = entry.get('trim_mm')
+        if isinstance(trim, (list, tuple)) and len(trim) == 2 and all(isinstance(x, (int, float)) and x > 0 for x in trim) \
+                and max(trim) + extra > cfg['page_max_mm'] + 1e-6:
+            raise SpecError(PAGE_LIMIT_MSG % cfg['page_max_mm'])
     return out
+
+
+PAGE_LIMIT_MSG = ('PDF 한 페이지로 만들 수 있는 크기는 긴 변 %.0fmm까지입니다(도련·재단선 여백 포함). '
+                  '더 크게 출력하려면 같은 비율의 작은 크기로 발급받아 인쇄소에 확대 출력을 요청하세요.')
+
+
+def page_extra_mm(pr, cfg):
+    """페이지에 더해지는 도련·재단선 여백(양쪽 합) mm"""
+    pr = pr or {}
+    return 2 * float(pr.get('bleed_mm', 0)) + (2 * cfg['marks_slug_mm'] if pr.get('marks') else 0)
 
 
 def field_max_chars(entry, name):
@@ -360,6 +381,7 @@ def open_image_safely(path, cfg=None):
     import warnings
     from PIL import Image
     cfg = cfg or ds_config.load()
+    old_max = Image.MAX_IMAGE_PIXELS
     Image.MAX_IMAGE_PIXELS = cfg['image_max_pixels']
     with warnings.catch_warnings():
         warnings.simplefilter('error', Image.DecompressionBombWarning)
@@ -367,6 +389,8 @@ def open_image_safely(path, cfg=None):
             im = Image.open(path)
         except (Image.DecompressionBombError, Image.DecompressionBombWarning):
             raise SpecError('그림 화소 수가 너무 많습니다')       # 머리만 읽고 거부(화소를 풀기 전)
+        finally:
+            Image.MAX_IMAGE_PIXELS = old_max        # 과정 전체의 Pillow 한도를 바꿔 두지 않는다(같은 과정의 다른 그림 처리·시험 순서에 영향)
     w, h = im.size
     if w * h > cfg['image_max_pixels']:
         im.close(); raise SpecError('그림 화소 수가 너무 많습니다')
@@ -434,21 +458,21 @@ def size_scale(w_mm, trim_mm, cfg, extra_mm=0.0):
         raise SpecError('가로(w_mm) 범위 밖입니다 (%.0f~%.0fmm)' % (lo, hi))
     s = w / tw
     long_side = max(tw, th) * s
+    if long_side + extra_mm > cfg['page_max_mm'] + 1e-6:
+        raise SpecError(PAGE_LIMIT_MSG % cfg['page_max_mm'])
     if long_side > cfg['size_max_long_mm'] + 1e-6:
         raise SpecError('긴 변이 %.0fmm를 넘습니다' % cfg['size_max_long_mm'])
-    if long_side + extra_mm > cfg['page_max_mm'] + 1e-6:
-        raise SpecError('PDF 한 페이지로 만들 수 있는 크기(%.0fmm)를 넘습니다' % cfg['page_max_mm'])
     return s
 
 
 def check_page_limit(norm, catalog, cfg=None):
-    """접수 단계에서 validate() 뒤에 부르는 PDF 페이지 한도 검사(A10). validate()의 긴 변 한도(D12, 10000mm)보다
-    PDF 한 페이지 한도(page_max_mm, 기본 5000mm)가 작아서 따로 둔다. 도련·재단선 여백을 포함해 계산한다."""
+    """PDF 페이지 한도 검사(A10). D27 이후 validate()가 같은 한도(page_max_mm, 도련·재단선 여백 포함)를 이미 보므로
+    옛 호출(대기열 render_range_error) 호환으로 남긴다. -> 배율 또는 None(원본 크기 모름)"""
     cfg = cfg or ds_config.load()
     entry = catalog_entry(catalog, norm['product_id'])
     trim = entry.get('trim_mm')
     pr = norm.get('print') or {}
-    extra = 2 * float(pr.get('bleed_mm', 0)) + (2 * cfg['marks_slug_mm'] if pr.get('marks') else 0)
+    extra = page_extra_mm(pr, cfg)
     if not (isinstance(trim, (list, tuple)) and len(trim) == 2):
         return None
     w = norm['size']['w_mm'] if norm.get('size') else float(trim[0])

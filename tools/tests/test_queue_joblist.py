@@ -44,7 +44,7 @@ def test_config_public_and_matches_server(tmp_path):
         lim = c['limits']
         assert c['image_edits'] is True
         assert lim['bleed_min_mm'] == 0 and lim['bleed_max_mm'] == 2 and lim['page_max_mm'] == 4000 and lim['size_max_pct'] == 500
-        assert lim['size_min_pct'] == 10 and lim['size_max_long_mm'] == 10000 and lim['marks_slug_mm'] == 5
+        assert lim['size_min_pct'] == 10 and lim['size_max_long_mm'] == L.DQ._ds_config.DEFAULTS['size_max_long_mm'][0] and lim['marks_slug_mm'] == 5
         assert (lim['max_texts'], lim['max_text_len'], lim['max_images'], lim['max_name_len']) == (50, 200, 20, 100)
         assert lim['image_max_bytes'] == 20_000_000 and lim['image_max_pixels'] == 50_000_000 and lim['image_max_side'] == 10000
         assert lim['image_types'] == ['image/jpeg', 'image/png'] and lim['design_max_bytes'] == 1500000

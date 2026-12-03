@@ -14,7 +14,7 @@
 import hashlib, json, math, os, re, sys
 
 # 렌더 결과가 바뀌는 수정을 하면 올립니다. meta.json에 기록되어 어떤 코드로 만든 파일인지 추적합니다.
-RENDER_VERSION = '2026.12.4'
+RENDER_VERSION = '2026.12.5'
 
 # (기본값, 설명) — 설명은 README 표와 `ds_config.py` 출력에 씁니다.
 DEFAULTS = {
@@ -36,6 +36,8 @@ DEFAULTS = {
     'icc_sha256': (None, 'D29: DS_ICC 파일의 기대 SHA-256(소문자 16진 64자). 운영 필수. 다르면 렌더·작업기 시작 거부'),
     'icc_dev': (False, 'D29 개발·시험 전용: DS_ICC_SHA256 없이 렌더 허용, Ghostscript 기본(Artifex) 프로파일 허용, DS_ALLOW_NO_ICC 허용'),
     'icc_name': (None, 'OutputIntent에 적을 프로파일 이름. 없으면 ICC 파일 안의 설명(desc)'),
+    'icc_embed': (True, 'D29 6번: 출력 의도(OutputIntent)에 ICC 프로파일 자체를 넣음(DestOutputProfile). 끄면 프로파일 이름만 적음 — '
+                        '이때 DS_ICC_NAME에 인쇄 조건 등록 이름(예: Japan Color 2001 Coated는 JC200103)을 써야 받는 쪽이 알아봄'),
     'icc_intent': ('relative', 'RGB->CMYK 렌더링 의도: perceptual / relative / saturation / absolute'),
     'icc_bpc': (True, 'RGB->CMYK 변환에 검정점 보정(BPC) 사용'),
     'flatten_ppi': (600, 'x1a에서 투명도가 있을 때 페이지 평탄화 해상도 ppi'),
@@ -84,7 +86,10 @@ DEFAULTS = {
     'spec_max_name_len': (100, '레이어 이름 최대 길이'),
     'size_min_pct': (10.0, '크기 선택 최소 배율 %(D12)'),
     'size_max_pct': (2000.0, '크기 선택 최대 배율 %(D12)'),
-    'size_max_long_mm': (10000.0, '크기 선택 긴 변 최대 mm(D12)'),
+    'size_max_long_mm': (5000.0, '크기 선택 긴 변 최대 mm(D12를 D27이 5,000mm로 바꿈). 접수·렌더는 이 값과 page_max_mm(도련·재단선 여백 포함) '
+                                 '중 작은 쪽을 지킨다'),
+    # ---- 글꼴 대응표 (A23, D13-1)
+    'fonts_json': (None, '글꼴 대응표(편집기와 같은 파일, version 2) 경로. 없으면 저장소 안 ds-editor/fonts.json. 없거나 형식이 틀리면 렌더 실패'),
     # ---- 회원 그림(D20). 로컬에서 한 번 더 거는 한도
     'image_max_bytes': (20_000_000, '회원 그림 파일 최대 바이트'),
     'image_max_pixels': (50_000_000, '회원 그림 최대 화소 수'),
@@ -159,7 +164,14 @@ def load(env=None):
         raise ConfigError('psd_diff_max_pct·overlap_min_pct는 0~100, psd_diff_tol은 0~255, safe_margin_mm은 0 이상이어야 합니다')
     if cfg['marks_gap_mm'] >= cfg['marks_slug_mm'] > 0:
         raise ConfigError('marks_gap_mm은 marks_slug_mm보다 작아야 합니다')
+    if cfg['size_max_long_mm'] <= 0:
+        raise ConfigError('size_max_long_mm는 0보다 커야 합니다')
     return cfg
+
+
+def size_long_limit_mm(cfg, extra_mm=0.0):
+    """D27: 출력 재단 크기 긴 변의 실제 상한 = min(size_max_long_mm, page_max_mm - 도련·재단선 여백). 접수(ds_spec.validate)와 렌더가 같이 쓴다."""
+    return min(cfg['size_max_long_mm'], cfg['page_max_mm'] - extra_mm)
 
 
 def print_profile(cfg=None):
@@ -169,8 +181,8 @@ def print_profile(cfg=None):
 
 
 # meta.json의 profile에 print_profile과 함께 기록하는 색·규격·크기 값
-RENDER_PROFILE_KEYS = ('pdfx', 'icc_sha256', 'icc_dev', 'allow_no_icc', 'icc_name', 'icc_intent', 'icc_bpc', 'flatten_ppi', 'black_rgb_max',
-                       'black_4c_warn_pct', 'min_ppi_large', 'large_long_mm', 'page_max_mm')
+RENDER_PROFILE_KEYS = ('pdfx', 'icc_sha256', 'icc_dev', 'allow_no_icc', 'icc_name', 'icc_embed', 'icc_intent', 'icc_bpc', 'flatten_ppi', 'black_rgb_max',
+                       'black_4c_warn_pct', 'min_ppi_large', 'large_long_mm', 'page_max_mm', 'size_max_long_mm')
 
 
 def render_profile(cfg=None):
@@ -211,6 +223,149 @@ def icc_pin_problem(cfg, path, data, desc=None):
     return sha, None
 
 
+# ------------------------------------------------------------ 글꼴 대응표 (A23, D13-1)
+# 편집기(ds-editor/app.js mapFont)와 서버 렌더(render_job.resolve_font)가 같은 파일 하나를 읽는다. 형식: docs/notes/wave5-E.md.
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_FONTS_JSON = os.path.join(REPO_DIR, 'ds-editor', 'fonts.json')
+# AI(reportlab) 경로가 TTF 파일을 찾는 폴더(대응표의 server.regular/bold는 파일 이름만, 경로 문자 없음)
+FONT_DIRS = ['/usr/share/fonts/truetype/nanum', '/usr/share/fonts/opentype/noto', os.path.expanduser('~/.fonts')]
+_FONT_ID_RE = re.compile(r'[a-z0-9-]{1,40}')
+_TTF_RE = re.compile(r'[A-Za-z0-9_.-]{1,80}\.ttf')
+_font_cache = {}
+
+
+class FontTableError(ConfigError):
+    pass
+
+
+def fonts_json_path(cfg=None):
+    p = (cfg or {}).get('fonts_json') if cfg is not None else os.environ.get(ENV_PREFIX + 'FONTS_JSON', '').strip() or None
+    return p or DEFAULT_FONTS_JSON
+
+
+def _check_font_table(t, path):
+    def bad(msg):
+        raise FontTableError('글꼴 대응표 %s 형식 오류: %s' % (path, msg))
+    if not isinstance(t, dict): bad('최상위가 객체가 아님')
+    if t.get('version') != 2: bad('version은 2여야 함(지금 %r)' % t.get('version'))
+    fonts = t.get('fonts')
+    if not isinstance(fonts, list) or not fonts: bad('fonts 목록이 비었음')
+    for k in ('bold_min_weight', 'default_weight'):
+        if isinstance(t.get(k), bool) or not isinstance(t.get(k), int) or not (100 <= t[k] <= 900): bad('%s는 100~900 정수' % k)
+    rules = t.get('weight_rules')
+    if not isinstance(rules, list): bad('weight_rules가 목록이 아님')
+    out_rules = []
+    for r in rules:
+        if not isinstance(r, dict) or not isinstance(r.get('pattern'), str) or isinstance(r.get('weight'), bool) \
+                or not isinstance(r.get('weight'), int) or not (100 <= r['weight'] <= 900):
+            bad('weight_rules 항목 %r' % (r,))
+        try: out_rules.append((re.compile(r['pattern'], re.I), r['weight']))
+        except re.error as e: bad('weight_rules 정규식 %r: %s' % (r['pattern'], e))
+    ids, out_fonts = set(), []
+    for f in fonts:
+        if not isinstance(f, dict): bad('fonts 항목이 객체가 아님')
+        fid = f.get('id')
+        if not isinstance(fid, str) or not _FONT_ID_RE.fullmatch(fid): bad('글꼴 id %r' % (fid,))
+        if fid in ids: bad('글꼴 id %s가 두 번' % fid)
+        ids.add(fid)
+        m = f.get('match')
+        if not isinstance(m, list) or not m or not all(isinstance(p, str) and p for p in m): bad('%s: match 목록' % fid)
+        try: res = [re.compile(p, re.I) for p in m]
+        except re.error as e: bad('%s: match 정규식 %s' % (fid, e))
+        srv = f.get('server')
+        if srv is not None:
+            if not isinstance(srv, dict) or set(srv) != {'family', 'regular', 'bold'} or not isinstance(srv['family'], str) or not srv['family'].strip():
+                bad('%s: server는 null 또는 {family, regular, bold}' % fid)
+            for k in ('regular', 'bold'):
+                if srv[k] is not None and not (isinstance(srv[k], str) and _TTF_RE.fullmatch(srv[k])):
+                    bad('%s: server.%s는 null 또는 경로 없는 .ttf 파일 이름' % (fid, k))
+        if not isinstance(f.get('license'), str) or not f['license'].strip(): bad('%s: license 이름 없음' % fid)
+        if not isinstance(f.get('license_checked'), bool): bad('%s: license_checked는 true/false' % fid)
+        out_fonts.append(dict(f, _res=res))
+    fb = next((f for f in out_fonts if f['id'] == t.get('fallback')), None)
+    if fb is None: bad('fallback(%r)이 fonts에 없음' % t.get('fallback'))
+    if not fb['server'] or not fb['server']['regular'] or not fb['server']['bold']:
+        bad('fallback 글꼴(%s)은 서버 글꼴과 regular·bold TTF가 있어야 함' % fb['id'])
+    if t.get('default') not in ids: bad('default(%r)이 fonts에 없음' % t.get('default'))
+    return {'path': path, 'version': 2, 'fonts': out_fonts, 'fallback': fb, 'rules': out_rules,
+            'bold_min': t['bold_min_weight'], 'default_weight': t['default_weight'], 'default': t['default']}
+
+
+def load_font_table(cfg=None, path=None):
+    """글꼴 대응표를 읽어 검사한다(파일이 바뀌면 다시 읽음). 없거나 형식이 틀리면 FontTableError."""
+    path = path or fonts_json_path(cfg)
+    try:
+        st = os.stat(path)
+    except OSError:
+        raise FontTableError('글꼴 대응표가 없습니다: %s (설정 DS_FONTS_JSON 또는 저장소의 ds-editor/fonts.json)' % path)
+    key = (path, st.st_mtime_ns, st.st_size)
+    if key in _font_cache: return _font_cache[key]
+    try:
+        with open(path, 'rb') as f: raw = json.loads(f.read().decode('utf8'))
+    except (OSError, ValueError) as e:
+        raise FontTableError('글꼴 대응표를 읽지 못했습니다(%s): %s' % (path, str(e)[:120]))
+    t = _check_font_table(raw, path)
+    _font_cache.clear(); _font_cache[key] = t
+    return t
+
+
+def map_font(table, name, print_only=True):
+    """원본(PSD·AI) 글꼴 이름 -> 대응표 항목. 편집기 mapFont / tests ref_map()과 같은 규칙(wave5-E).
+    -> {'id','family'(편집기 글꼴),'weight'(정수),'bold','substituted','server'(dict|None),'license','license_checked'}"""
+    n = name or ''
+    w = table['default_weight']
+    for rx, wt in table['rules']:
+        if rx.search(n): w = wt; break
+    hit = None
+    for f in table['fonts']:
+        if (not print_only or f['server']) and any(rx.search(n) for rx in f['_res']):
+            hit = f; break
+    f = hit or table['fallback']
+    return {'id': f['id'], 'family': f['family'], 'weight': w, 'bold': w >= table['bold_min'], 'substituted': hit is None,
+            'server': f['server'], 'license': f['license'], 'license_checked': f['license_checked']}
+
+
+def find_ttf(fn, dirs=None):
+    for d in (dirs or FONT_DIRS):
+        if fn and os.path.exists(os.path.join(d, fn)): return os.path.join(d, fn)
+    return None
+
+
+def fc_has_family(family, _cache={}):
+    """fontconfig에 이 이름의 글꼴이 실제로 설치되어 있는가(대체 이름 일치가 아니라 같은 이름: fc-list의 family 목록에 그 이름이 있음)"""
+    if family in _cache: return _cache[family]
+    import subprocess
+    ok = False
+    try:
+        out = subprocess.run(['fc-list', ':', 'family'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20).stdout.decode('utf8', 'replace')
+        want = family.replace(' ', '').lower()
+        ok = any(want == x.strip().replace(' ', '').lower() for line in out.splitlines() for x in line.split(','))
+    except Exception:
+        ok = False
+    _cache[family] = ok
+    return ok
+
+
+def check_fonts(cfg=None, path=None):
+    """점검 명령: 대응표의 서버 글꼴마다 fc-list 이름과 TTF 파일이 있는지. -> (줄 목록, 문제 수)"""
+    t = load_font_table(cfg, path)
+    lines, bad = ['글꼴 대응표: %s' % t['path']], 0
+    for f in t['fonts']:
+        s = f['server']
+        lic = '%s%s' % (f['license'], '' if f['license_checked'] else ' (라이선스 미확인)')
+        if s is None:
+            lines.append('  - %-20s 서버 글꼴 없음(편집기 자유 모드 전용) / %s' % (f['id'], lic)); continue
+        probs = []
+        if not fc_has_family(s['family']): probs.append('fc-list에 "%s" 없음' % s['family'])
+        for k in ('regular', 'bold'):
+            if s[k] and not find_ttf(s[k]): probs.append('%s 파일 %s 없음' % (k, s[k]))
+        bad += len(probs)
+        lines.append('  %s %-20s %s / regular %s / bold %s / %s%s' % ('X' if probs else 'O', f['id'], s['family'], s['regular'], s['bold'], lic,
+                                                                     (' — ' + ', '.join(probs)) if probs else ''))
+    lines.append('대체 글꼴: %s' % t['fallback']['id'])
+    return lines, bad
+
+
 def markdown_table():
     rows = ['| 환경변수 | 기본값 | 설명 |', '|---|---|---|']
     for k, (d, desc) in DEFAULTS.items():
@@ -221,5 +376,13 @@ def markdown_table():
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == '--table':
         print(markdown_table())
+    elif len(sys.argv) > 1 and sys.argv[1] == '--check-fonts':
+        # A23 점검 명령: 대응표의 서버 글꼴(fc-list 이름·TTF 파일)이 이 장비에 있는지. 없으면 종료 코드 1
+        try:
+            ls, nbad = check_fonts(load())
+        except ConfigError as e:
+            print('오류:', e); sys.exit(2)
+        print('\n'.join(ls)); print('문제 %d개' % nbad)
+        sys.exit(1 if nbad else 0)
     else:
         print(json.dumps(dict(load(), render_version=RENDER_VERSION), ensure_ascii=False, indent=1))

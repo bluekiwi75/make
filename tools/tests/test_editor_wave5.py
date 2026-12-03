@@ -5,7 +5,7 @@ import json, os, re
 
 import pytest
 
-from test_editor_stub import Ctx, EDITOR, browser, stub, static, shot, png_bytes, fill_field, wait_state  # noqa: F401
+from test_editor_stub import Ctx, EDITOR, browser, stub, static, shot, png_bytes, fill_field, wait_state, preview_ready  # noqa: F401
 
 PID = '30004063_2'
 SLOT = 'Layer 4'
@@ -204,7 +204,7 @@ def test_job_list_fallback_when_api_missing(member, stub):
         pg = member.page('?product=' + PID)
         fill_field(pg, 'dream', 'LEGACY')
         pg.click('#issue'); pg.wait_for_function("document.getElementById('iss-form').dataset.ready === '1'", timeout=8000)
-        pg.check('#iss-agree'); pg.click('#iss-submit')
+        pg.check('#iss-agree'); preview_ready(pg); pg.click('#iss-submit')
         pg.wait_for_function("document.getElementById('job-state').textContent === '완료'", timeout=8000)
         jid = pg.inner_text('#job-id')
         pg.click('#iss-close'); pg.click('#my-jobs')
@@ -221,7 +221,7 @@ def test_poll_follows_server_hint(member, stub):
     pg = member.page('?product=' + PID)
     fill_field(pg, 'dream', 'POLL')
     pg.click('#issue'); pg.wait_for_function("document.getElementById('iss-form').dataset.ready === '1'", timeout=8000)
-    pg.check('#iss-agree'); pg.click('#iss-submit')
+    pg.check('#iss-agree'); preview_ready(pg); pg.click('#iss-submit')
     pg.wait_for_function("document.getElementById('job-state').textContent.startsWith('대기 중')", timeout=5000)
     n0 = len(stub.calls('GET', '/api/jobs/'))
     pg.wait_for_timeout(3000)                              # pollMs(250)가 아니라 2초 간격: 3초에 1~2번
@@ -255,7 +255,7 @@ def test_image_slot_locked_when_closed(browser, stub):
         fill_field(pg, 'dream', 'TEXT ONLY')
         pg.click('#issue'); pg.wait_for_function("document.getElementById('iss-form').dataset.ready === '1'", timeout=8000)
         assert pg.inner_text('#iss-terms-ver') == '(정해지지 않음)'
-        pg.check('#iss-agree'); pg.click('#iss-submit')
+        pg.check('#iss-agree'); preview_ready(pg); pg.click('#iss-submit')
         pg.wait_for_selector('#iss-job:not([hidden])', timeout=5000)
         spec = [x for x in stub.calls('POST') if x[2] == '/api/jobs'][-1][3]
         assert 'terms_version' not in spec and spec['edits']['images'] == []
