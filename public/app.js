@@ -85,19 +85,29 @@ function bar() {
     ${filter}<button class="main push" data-do="${add[0]}">+ ${add[1]}</button></div>`;
 }
 
+/** 큰 금액에 '20억 원'처럼 읽는 말을 붙인다. 1억 미만은 빈 글자. */
+function spoken(n) {
+  if (n < 1e8) return '';
+  const man = Math.floor((n % 1e8) / 1e4);
+  return `${n % 1e4 ? '약 ' : ''}${Math.floor(n / 1e8).toLocaleString('ko-KR')}억${man ? ` ${man.toLocaleString('ko-KR')}만` : ''} 원`;
+}
+
+/** 보낼 돈이 있는 쪽을 먼저, 한 줄씩 보여준다. 0원인 내역은 숨긴다. */
 function settleView() {
-  return state.book.pairs.map((p) => {
-    const head = p.balance === 0
-      ? `<p class="owe">${co(p.a)} ↔ ${co(p.b)}<strong>정산할 돈 없음</strong></p>`
-      : `<p class="owe">${co(p.balance > 0 ? p.b : p.a)} → ${co(p.balance > 0 ? p.a : p.b)}<strong class="num">${won(Math.abs(p.balance))}</strong><span class="sub">보내면 정산이 끝나요</span></p>`;
-    const opening = p.opening === 0 ? '' : `<dt>이전 달에서 넘어온 돈 (${co(p.opening > 0 ? p.b : p.a)} → ${co(p.opening > 0 ? p.a : p.b)})</dt><dd class="num">${won(Math.abs(p.opening))}</dd>`;
-    return `<section class="card">${head}<dl class="sum">${opening}
-      <dt>판매 ${co(p.a)} → ${co(p.b)}</dt><dd class="num">${won(p.aSold)}</dd>
-      <dt>판매 ${co(p.b)} → ${co(p.a)}</dt><dd class="num">${won(p.bSold)}</dd>
-      <dt>입금 ${co(p.a)} → ${co(p.b)}</dt><dd class="num">${won(p.aPaid)}</dd>
-      <dt>입금 ${co(p.b)} → ${co(p.a)}</dt><dd class="num">${won(p.bPaid)}</dd></dl>
-      ${p.unpriced ? `<p class="warn">가격이 아직 안 정해진 거래 ${p.unpriced}건은 빠져 있어요.</p>` : ''}</section>`;
-  }).join('') + `<a href="/api/export.csv${range()}" download>엑셀용 파일(CSV) 받기</a>`;
+  const rows = [...state.book.pairs].sort((x, y) => !x.balance - !y.balance).map((p) => {
+    const n = Math.abs(p.balance);
+    const [from, to] = p.balance > 0 ? [p.b, p.a] : [p.a, p.b];
+    const lines = [
+      ['넘어온 돈', p.opening > 0 ? p.b : p.a, p.opening > 0 ? p.a : p.b, Math.abs(p.opening)],
+      ['판매', p.a, p.b, p.aSold], ['판매', p.b, p.a, p.bSold],
+      ['입금', p.a, p.b, p.aPaid], ['입금', p.b, p.a, p.bPaid],
+    ].filter((l) => l[3]);
+    return `<section class="${n ? '' : 'zero'}"><p class="who">${co(from)} ${n ? '→' : '·'} ${co(to)}</p><p class="amt num">${n ? won(n) : '없음'}</p>
+      ${spoken(n) ? `<p class="say">${spoken(n)}</p>` : ''}
+      ${p.unpriced ? `<p class="wait">가격 미정 ${p.unpriced}건은 빠져 있어요</p>` : ''}
+      ${lines.length ? `<details><summary>내역 보기</summary><dl class="sum">${lines.map(([k, x, y, v]) => `<dt>${k} · ${co(x)} → ${co(y)}</dt><dd class="num">${won(v)}</dd>`).join('')}</dl></details>` : ''}</section>`;
+  });
+  return `<h2>보낼 돈</h2><div class="sheet">${rows.join('')}</div><p><a href="/api/export.csv${range()}" download>엑셀용 파일(CSV) 받기</a></p>`;
 }
 
 const byDay = (rows, draw) => {
