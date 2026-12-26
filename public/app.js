@@ -110,11 +110,17 @@ function settleView() {
   return `<h2>보낼 돈</h2><div class="sheet">${rows.join('')}</div><p><a href="/api/export.csv${range()}" download>엑셀용 파일(CSV) 받기</a></p>`;
 }
 
+/** '12월 26일 토요일'. 올해가 아니면 연도도 붙인다. */
+function dayName(date) {
+  const [y, m, d] = date.split('-').map(Number);
+  const year = y === new Date().getFullYear() ? '' : `${y}년 `;
+  return `${year}${m}월 ${d}일 ${'일월화수목금토'[new Date(y, m - 1, d).getDay()]}요일`;
+}
 const byDay = (rows, draw) => {
   let out = '';
   let day = '';
   for (const r of rows) {
-    if (r.date !== day) { out += `${day ? '</ul>' : ''}<h3 class="day">${r.date.replaceAll('-', '. ')}</h3><ul class="list">`; day = r.date; }
+    if (r.date !== day) { out += `${day ? '</ul>' : ''}<h3 class="day">${dayName(r.date)}</h3><ul class="list">`; day = r.date; }
     out += `<li>${draw(r)}</li>`;
   }
   return out ? `${out}</ul>` : '<p class="empty">이 기간에는 적은 내용이 없어요.</p>';
@@ -123,23 +129,17 @@ const mine = (x, y) => !state.company || String(x) === state.company || String(y
 
 function tradesView() {
   const rows = state.book.trades.filter((t) => mine(t.seller_id, t.buyer_id));
-  let totals = '';
-  if (state.company) {
-    const sum = (k) => rows.filter((t) => String(t[k]) === state.company).reduce((s, t) => s + (t.total ?? 0), 0);
-    totals = `<dl class="card sum"><dt>매출 합계</dt><dd class="num out">${won(sum('seller_id'))}</dd><dt>매입 합계</dt><dd class="num in">${won(sum('buyer_id'))}</dd></dl>`;
-  }
+  const me = Number(state.company);
+  const sum = (k) => won(rows.filter((t) => t[k] === me).reduce((s, t) => s + (t.total ?? 0), 0));
+  const totals = me ? `<div class="tot"><p>매출<b class="num">${sum('seller_id')}</b></p><p>매입<b class="num">${sum('buyer_id')}</b></p></div>` : '';
   return totals + byDay(rows, (t) => {
     const back = t.kind === 'return';
-    let label = back ? '<span class="in">반품</span> · ' : '';
-    if (state.company) {
-      const sells = String(t.seller_id) === state.company;
-      label = `<span class="${sells ? 'out' : 'in'}">${sells ? '매출' : '매입'}${back ? ' 반품' : ''} · ${sells !== back ? '출고' : '입고'}</span> · `;
-    }
     const [src, dst] = back ? [t.buyer_id, t.seller_id] : [t.seller_id, t.buyer_id];
+    // 업체 기준으로 볼 때는 상대 업체만 적는다. 물건이 나가면 출고, 들어오면 입고.
+    let way = `${co(src)} → ${co(dst)}`;
+    if (me) way = src === me ? `출고 → ${co(dst)}` : `입고 ← ${co(src)}`;
     return `<button class="row" data-trade="${t.id}"><b>${esc(t.item)}</b><b class="right num">${t.total === null ? '<span class="in">가격 미정</span>' : won(t.total)}</b>
-      <span class="sub">${label}${co(src)} → ${co(dst)}</span>
-      <span class="sub right num">${t.qty.toLocaleString('ko-KR')}${esc(t.unit)}${t.price === null ? '' : ` × ${won(t.price)}`}</span>
-      ${t.memo ? `<span class="sub">${esc(t.memo)}</span>` : ''}</button>`;
+      <span class="sub">${back ? '반품 · ' : ''}${way}</span><span class="sub right num">${t.qty.toLocaleString('ko-KR')}${esc(t.unit)}</span></button>`;
   });
 }
 
