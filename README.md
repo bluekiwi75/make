@@ -24,6 +24,8 @@ npm start
 화면에 나온 주소(기본 http://localhost:3000)로 들어가 함께 나온 설치 코드로 관리자 계정을 만듭니다.
 
 - 포트 바꾸기: `PORT=8080 npm start`
+- 인터넷 서버에서는 `HOST=127.0.0.1 npm start`로 켜서, HTTPS를 맡은 웹서버를 거쳐서만 들어오게 합니다.
+  웹서버는 `X-Forwarded-Proto: https` 헤더를 넘겨야 합니다.
 - 기록은 `data/` 폴더에 저장됩니다. **프로그램을 끈 뒤 이 폴더를 통째로 복사하면 백업**입니다.
 - 인터넷에 열 때는 반드시 HTTPS를 붙여 주세요(예: Caddy, Nginx, Cloudflare Tunnel).
 

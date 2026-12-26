@@ -374,7 +374,7 @@ export function createApp({ dbFile = ':memory:', setupCode = randomBytes(4).toSt
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT || 3000);
   const app = createApp({ dbFile: process.env.DB_FILE || join(ROOT, 'data', 'ledger.db') });
-  app.server.listen(port, () => {
+  app.server.listen(port, process.env.HOST, () => {
     console.log(`장부가 켜졌어요: http://localhost:${port}`);
     if (app.needsSetup()) console.log(`처음 한 번만 쓰는 설치 코드: ${app.setupCode}`);
   });
