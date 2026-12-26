@@ -1,0 +1,47 @@
+:root {
+  --bg: #f3f5f4; --card: #fff; --ink: #17211d; --sub: #5b6862; --line: #dbe1de;
+  --main: #14614a; --main-ink: #fff; --out: #14614a; --in: #a34a12; --warn-bg: #fff3d6; --warn: #7a5200; --err: #b3261e;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif; word-break: keep-all; overflow-wrap: anywhere; }
+#app { max-width: 860px; margin: 0 auto; padding: 16px 16px 96px; }
+h1 { font-size: 20px; margin: 0; } h2 { font-size: 17px; margin: 28px 0 10px; } p { margin: 0; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; border: 1px solid var(--line); background: var(--card); border-radius: 8px; padding: 9px 14px; min-height: 44px; }
+button.main { background: var(--main); border-color: var(--main); color: var(--main-ink); font-weight: 600; }
+button.plain { border: 0; background: none; color: var(--sub); padding: 8px; }
+button.danger { color: var(--err); }
+:focus-visible { outline: 3px solid #6db79d; outline-offset: 1px; }
+nav { display: flex; border-bottom: 1px solid var(--line); margin: 12px 0 16px; }
+nav button { flex: 1; border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; color: var(--sub); padding: 9px 4px; }
+nav button[aria-current=page] { color: var(--ink); border-color: var(--main); font-weight: 700; }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+.bar input, .bar select { width: auto; }
+.bar .push { margin-left: auto; }
+input, select { width: 100%; min-width: 0; min-height: 44px; padding: 8px 10px; border: 1px solid #b9c3be; border-radius: 8px; background: #fff; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 12px; }
+.sub { color: var(--sub); font-size: 14px; }
+.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.owe { font-size: 17px; } .owe strong { display: block; font-size: 27px; line-height: 1.3; }
+.sum { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; margin: 12px 0 0; padding-top: 12px; border-top: 1px solid var(--line); font-size: 15px; }
+.sum dt { color: var(--sub); } .sum dd { margin: 0; text-align: right; }
+.warn { background: var(--warn-bg); color: var(--warn); border-radius: 8px; padding: 9px 12px; font-size: 14px; margin-top: 12px; }
+.list { list-style: none; margin: 0; padding: 0; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.list li + li { border-top: 1px solid var(--line); }
+.list .row { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; width: 100%; text-align: left; border: 0; border-radius: 0; padding: 12px 16px; background: none; }
+.list button.row:hover { background: #f7faf8; }
+.row .right { text-align: right; } .row b { font-weight: 600; }
+.day { font-size: 14px; color: var(--sub); margin: 18px 0 6px; font-weight: 600; }
+.out { color: var(--out); font-weight: 600; } .in { color: var(--in); font-weight: 600; }
+.empty { text-align: center; color: var(--sub); padding: 36px 16px; background: var(--card); border: 1px dashed #b9c3be; border-radius: 12px; }
+dialog { border: 0; border-radius: 14px; padding: 20px; width: min(480px, calc(100vw - 24px)); max-height: 92dvh; color: var(--ink); }
+dialog::backdrop { background: rgb(15 25 20 / .5); }
+form { display: grid; gap: 12px; } form h2 { margin: 0; }
+label { display: grid; gap: 4px; font-size: 14px; color: var(--sub); } label > * { font-size: 16px; color: var(--ink); }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.calc { background: var(--bg); border-radius: 8px; padding: 10px 12px; }
+.actions { display: flex; gap: 8px; } .actions .main { flex: 1; }
+.err { color: var(--err); font-size: 14px; } .err:empty { display: none; }
+.login { max-width: 360px; margin: 12vh auto 0; }
+.item { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; } .item > :first-child { flex: 1; }

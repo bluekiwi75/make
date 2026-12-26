@@ -1,0 +1,12 @@
+{
+  "name": "three-company-ledger",
+  "version": "1.0.0",
+  "private": true,
+  "description": "세 업체 간 입출고·매입매출·정산 장부",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  }
+}
